@@ -1436,4 +1436,91 @@ example :
 
 end NonVacuityWitnesses
 
+/-! ### Part C: Concrete Mesh Target Host Validation (`mandate_attenuation.rs:78-222`) -/
+
+def mandateAsciiLowerChar (c : Char) : Char :=
+  let n := c.toNat
+  if 65 ≤ n && n ≤ 90 then Char.ofNat (n + 32) else c
+
+def mandateCharsStartsWith : List Char → List Char → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => (x == y) && mandateCharsStartsWith xs ys
+
+def mandateCharsContains (needle : List Char) : List Char → Bool
+  | [] => needle.isEmpty
+  | c :: cs => mandateCharsStartsWith needle (c :: cs) || mandateCharsContains needle cs
+
+def mandateStrContainsLower (hay needle : String) : Bool :=
+  mandateCharsContains (needle.toList.map mandateAsciiLowerChar) (hay.toList.map mandateAsciiLowerChar)
+
+def strHasControlChar (s : String) : Bool :=
+  s.toList.any (fun c => decide (c.toNat < 32) || decide (c.toNat = 127))
+
+def RESTRICTED_MESH_HOST_LITERALS : List String :=
+  [ "169.254.169.254"
+  , "localhost"
+  , "127.0.0.1"
+  , "::1"
+  , "metadata.google.internal"
+  , "168.63.129.16"
+  , "100.100.100.200"
+  ]
+
+def isRestrictedMeshHost (hostPath : String) : Bool :=
+  RESTRICTED_MESH_HOST_LITERALS.any (fun lit => mandateStrContainsLower hostPath lit)
+
+/-- Concrete lexical/SSRF host validator mirroring `validate_mesh_uri` (`mandate_attenuation.rs`). -/
+def validateMeshTargetHost (hostPath : String) : Bool :=
+  !hostPath.isEmpty &&
+  !strHasControlChar hostPath &&
+  !(hostPath.toList.any (fun c => c == '@' || c == '\\')) &&
+  !mandateStrContainsLower hostPath ".." &&
+  !isRestrictedMeshHost hostPath
+
+/-- Smart constructor binding `MeshUri.safeTarget` directly to `validateMeshTargetHost`. -/
+def mkMeshUri (scheme : MeshScheme) (hostPath : String) : MeshUri :=
+  { scheme := scheme
+  , hostPath := hostPath
+  , safeTarget := validateMeshTargetHost hostPath }
+
+/-- **Theorem (`validateMeshTargetHost_blocks_unsafe_targets`)**:
+    1. Empty hosts, control characters, `@` userinfo, `\` backslashes, `..` traversals, and
+       restricted loopback/IMDS targets (`169.254.169.254`, `localhost`, `127.0.0.1`, `::1`,
+       `metadata.google.internal`, `168.63.129.16`, `100.100.100.200`) all fail
+       `validateMeshTargetHost`.
+    2. Any `mkMeshUri scheme hostPath` whose `validateMeshTargetHost hostPath = false` fails
+       `validateMeshUri` and is rejected by `createRootMandate` when present in `allowedServices`. -/
+theorem validateMeshTargetHost_blocks_unsafe_targets :
+    validateMeshTargetHost "" = false ∧
+    validateMeshTargetHost "169.254.169.254/latest/meta-data" = false ∧
+    validateMeshTargetHost "localhost:8080/admin" = false ∧
+    validateMeshTargetHost "127.0.0.1/api" = false ∧
+    validateMeshTargetHost "[::1]/internal" = false ∧
+    validateMeshTargetHost "metadata.google.internal/computeMetadata" = false ∧
+    (∀ h : String, strHasControlChar h = true → validateMeshTargetHost h = false) ∧
+    (∀ h : String, h.toList.any (fun c => c == '@' || c == '\\') = true → validateMeshTargetHost h = false) ∧
+    (∀ h : String, mandateStrContainsLower h ".." = true → validateMeshTargetHost h = false) ∧
+    (∀ (sch : MeshScheme) (h : String),
+      validateMeshTargetHost h = false →
+      validateMeshUri (mkMeshUri sch h) = false ∧
+      ∀ (mid iss : String) (rk : Nat) (ih : String) (ik : Nat)
+        (pub : List MeshUri) (nb exp : Nat) (sig : Bool),
+        ∃ e : MandateError,
+          createRootMandate mid iss rk ih ik [mkMeshUri sch h] pub nb exp sig = .error e) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩
+  · intro h hCtrl; simp [validateMeshTargetHost, hCtrl]
+  · intro h hAt; simp [validateMeshTargetHost, hAt]
+  · intro h hDot; simp [validateMeshTargetHost, hDot]
+  · intro sch h hBad
+    refine ⟨?_, ?_⟩
+    · simp [validateMeshUri, mkMeshUri, hBad]
+    · intro mid iss rk ih ik pub nb exp sig
+      unfold createRootMandate
+      cases hSch : isAllowedScheme sch with
+      | false =>
+        simp [validateUriList, mkMeshUri, hSch]
+      | true =>
+        simp [validateUriList, mkMeshUri, hSch, hBad]
+
 end AgentOctopusFormal

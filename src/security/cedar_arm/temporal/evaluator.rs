@@ -41,9 +41,10 @@ impl<'a> DogwoodEvaluator<'a> {
             TemporalExpr::Formerly { window, body } => {
                 let curr_time = self.get_timepoint_time(curr_idx);
                 let w_secs = window.as_seconds();
+                let upper = curr_idx.min(self.history.len());
                 let mut accumulated = Vec::new();
 
-                for j in 0..self.history.len() {
+                for j in 0..upper {
                     let past_time = self.history[j].timestamp_secs;
                     if past_time <= curr_time && (curr_time - past_time) <= w_secs {
                         let res = self.eval_expr(body, j, env);
@@ -74,17 +75,18 @@ impl<'a> DogwoodEvaluator<'a> {
             } => {
                 let curr_time = self.get_timepoint_time(curr_idx);
                 let w_secs = window.as_seconds();
+                let upper = curr_idx.min(self.history.len());
                 let mut valid_envs = Vec::new();
 
-                // Find anchor j where right held within window
-                for j in 0..self.history.len() {
+                // Find anchor j strictly before curr_idx where right held within window
+                for j in 0..upper {
                     let anchor_time = self.history[j].timestamp_secs;
                     if anchor_time <= curr_time && (curr_time - anchor_time) <= w_secs {
                         let right_matches = self.eval_expr(right, j, env);
                         for r_env in right_matches {
-                            // Check if left held at every intervening step k in (j+1)..history.len()
+                            // Check if left held at every intervening step k in (j+1)..upper
                             let mut continuous = true;
-                            for k in (j + 1)..self.history.len() {
+                            for k in (j + 1)..upper {
                                 let left_matches = self.eval_expr(left, k, &r_env);
                                 if left_matches.is_empty() {
                                     continuous = false;

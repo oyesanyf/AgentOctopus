@@ -6,4 +6,10 @@ import AgentOctopusFormal.CageNoDirectBind
 import AgentOctopusFormal.CedarAndTemporal
 import AgentOctopusFormal.MandateAndQuorum
 import AgentOctopusFormal.IsolationAndPerimeter
+import AgentOctopusFormal.CrossOsSandboxes
+import AgentOctopusFormal.WasmTier1Sandbox
+import AgentOctopusFormal.AbiboPhysicsGateway
+import AgentOctopusFormal.RtAspAndCredentialMasking
+import AgentOctopusFormal.PreExecReaAndLatentShield
+import AgentOctopusFormal.MerkleAuditLog
 import AgentOctopusFormal.NoBreachNoBreakout

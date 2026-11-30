@@ -1,17 +1,19 @@
 import AgentOctopusFormal.NoBreachNoBreakout
 
--- M4 Master Theorems
+-- M4 Master Theorems & Cross-Ring Halting
 #print axioms AgentOctopusFormal.no_breakout
 #print axioms AgentOctopusFormal.no_breach
+#print axioms AgentOctopusFormal.halted_system_blocks_all_execution
 
 -- M4 Isolation & Perimeter Theorems
 #print axioms AgentOctopusFormal.path_join_no_escape
+#print axioms AgentOctopusFormal.concrete_raw_path_scanner_blocks_traversal_ads_nul
 #print axioms AgentOctopusFormal.ssrf_blocks_all_restricted_ranges
 #print axioms AgentOctopusFormal.pre_resume_no_elevated_uncontained_child
 #print axioms AgentOctopusFormal.shield_latch_monotonic
 #print axioms AgentOctopusFormal.sentinel_fail_closed_lockdown
 
--- M1-M3 Top-Level Theorems
+-- M1-M3 Top-Level & Hardened Theorems
 #print axioms AgentOctopusFormal.roleTrustTier_total
 #print axioms AgentOctopusFormal.fsm_no_skip_to_completed
 #print axioms AgentOctopusFormal.quarantined_is_absorbing
@@ -29,11 +31,65 @@ import AgentOctopusFormal.NoBreachNoBreakout
 #print axioms AgentOctopusFormal.seal_single_use_and_ttl
 #print axioms AgentOctopusFormal.cbf_forward_invariance
 #print axioms AgentOctopusFormal.debit_no_leakage
+#print axioms AgentOctopusFormal.sr26_2_confidence_partition
+#print axioms AgentOctopusFormal.selectPhase2Mode_never_commits_on_deny_or_dry_run
+#print axioms AgentOctopusFormal.irreversible_terminal_strictest_authority
+#print axioms AgentOctopusFormal.stageMatchesRequired_covers_all_tiers
 #print axioms AgentOctopusFormal.forbid_dominates_permit
 #print axioms AgentOctopusFormal.tighten_only_monotonic
+#print axioms AgentOctopusFormal.cedar_tighten_trace_monotonic
 #print axioms AgentOctopusFormal.default_deny_unmapped_role
 #print axioms AgentOctopusFormal.no_principal_spoofing
 #print axioms AgentOctopusFormal.spending_cap_enforced
+#print axioms AgentOctopusFormal.supervisor_receipt_blocks_self_approval_and_overlimit
 #print axioms AgentOctopusFormal.temporal_fail_closed
+#print axioms AgentOctopusFormal.temporal_past_window_sound
 #print axioms AgentOctopusFormal.mandate_monotonic_attenuation
+#print axioms AgentOctopusFormal.validateMeshTargetHost_blocks_unsafe_targets
 #print axioms AgentOctopusFormal.quorum_threshold_anti_sybil
+
+-- Cross-OS Tier-2 Kernel Sandboxes & Quarantine Firewall
+#print axioms AgentOctopusFormal.firewall_port_sanitizer_blocks_all_quarantine_ports
+#print axioms AgentOctopusFormal.seccomp_bpf_all_programs_verified_u8_and_in_bounds
+#print axioms AgentOctopusFormal.seccomp_bpf_wrong_arch_kills
+#print axioms AgentOctopusFormal.seccomp_hardened_bpf_sound
+#print axioms AgentOctopusFormal.seccomp_vpatch_socket_family_sound
+#print axioms AgentOctopusFormal.macos_seatbelt_fail_closed_and_kernel_ops_denied
+#print axioms AgentOctopusFormal.bsd_confinement_no_new_privs_and_fail_closed
+
+-- Tier-1 Wasmtime Capability Sandbox
+#print axioms AgentOctopusFormal.clampWasmLinearMemoryBytes_bounds
+#print axioms AgentOctopusFormal.wasm_zero_ambient_authority
+#print axioms AgentOctopusFormal.wasm_resource_bounds_invariant
+#print axioms AgentOctopusFormal.wasm_killswitch_and_epoch_trap
+#print axioms AgentOctopusFormal.wasm_scratch_write_opt_in_and_bounds_checked
+
+-- 7-Law Physics ABIBO Containment & MCP Vault Gateway
+#print axioms AgentOctopusFormal.abibo_law1_relativity_event_horizon
+#print axioms AgentOctopusFormal.abibo_law2_thermodynamics_monotonic_and_anti_laundering
+#print axioms AgentOctopusFormal.abibo_law3_hamiltonian_blocks_trifecta_and_preserves_cbf
+#print axioms AgentOctopusFormal.abibo_law4_quantum_no_cloning_and_zeno_bounds
+#print axioms AgentOctopusFormal.abibo_law5_faraday_cage_zero_charge_when_locked
+#print axioms AgentOctopusFormal.abibo_law6_halflife_deadman_auto_revokes
+#print axioms AgentOctopusFormal.abibo_schema_pin_blocks_rug_pull_and_unpinned
+#print axioms AgentOctopusFormal.abibo_memory_provenance_quarantines_untrusted
+#print axioms AgentOctopusFormal.abibo_nmt_url_loopback_only
+#print axioms AgentOctopusFormal.abibo_gateway_conjunctive_fail_closed
+
+-- Pillar 1 RT-ASP, Credential Masking, Loopback Proxy & Evolution Guard
+#print axioms AgentOctopusFormal.sensitive_stores_and_mandatory_write_deny_blocked
+#print axioms AgentOctopusFormal.child_env_never_contains_registered_plaintext
+#print axioms AgentOctopusFormal.credential_unmask_requires_https_and_approved_host
+#print axioms AgentOctopusFormal.proxy_deny_dominates_allow_and_blocks_wildcards_imds
+#print axioms AgentOctopusFormal.evolution_guard_blocks_self_modification_and_traversal
+
+-- R7 Pre-Spawn REA Binary Gate & R8 Pure-Rust UnifiedSecurityShield
+#print axioms AgentOctopusFormal.byte_cursor_slice_bounds_safe
+#print axioms AgentOctopusFormal.rea_pre_spawn_gate_fail_closed
+#print axioms AgentOctopusFormal.latent_shield_strict_tighten_only
+#print axioms AgentOctopusFormal.latent_shield_fail_closed_non_finite_and_bounds
+
+-- RFC 6962 SHA-256 Merkle Audit Log
+#print axioms AgentOctopusFormal.merkle_rfc6962_domain_separation
+#print axioms AgentOctopusFormal.merkle_proof_completeness
+#print axioms AgentOctopusFormal.merkle_proof_soundness

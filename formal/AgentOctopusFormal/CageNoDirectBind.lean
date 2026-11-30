@@ -2012,4 +2012,114 @@ theorem preReserve_rollback_exact
     dsimp only
     omega
 
+/-! ### Part 6: SR 26-2 Confidence Partition, Phase-2 Mode Safety, Authority Ordering & Stage Matching -/
+
+/-- Models SR 26-2 confidence verdict thresholds (`ftra_stpa.rs` / `pipeline.rs`):
+    - `confidenceBps ≥ 9500` (`SR_26_2_ALLOW_BPS`) → `.Allow`
+    - `7000 ≤ confidenceBps < 9500` (`SR_26_2_APPROVAL_BPS`) → `.RequireApproval`
+    - `confidenceBps < 7000` → `.Deny` -/
+def evaluateSr26_2Confidence (confidenceBps : Nat) : GovernanceVerdictKind :=
+  if SR_26_2_ALLOW_BPS ≤ confidenceBps then
+    .Allow
+  else if SR_26_2_APPROVAL_BPS ≤ confidenceBps then
+    .RequireApproval
+  else
+    .Deny
+
+/-- **Theorem (`sr26_2_confidence_partition`)**:
+    `evaluateSr26_2Confidence` forms an exact monotonic trichotomy over `[0, 7000)`,
+    `[7000, 9500)`, and `[9500, ∞)`. -/
+theorem sr26_2_confidence_partition (c1 c2 : Nat) :
+    (SR_26_2_ALLOW_BPS ≤ c1 → evaluateSr26_2Confidence c1 = .Allow) ∧
+    (SR_26_2_APPROVAL_BPS ≤ c1 ∧ c1 < SR_26_2_ALLOW_BPS →
+      evaluateSr26_2Confidence c1 = .RequireApproval) ∧
+    (c1 < SR_26_2_APPROVAL_BPS → evaluateSr26_2Confidence c1 = .Deny) ∧
+    (c1 ≤ c2 →
+      (evaluateSr26_2Confidence c1 = .Allow → evaluateSr26_2Confidence c2 = .Allow) ∧
+      (evaluateSr26_2Confidence c2 = .Deny → evaluateSr26_2Confidence c1 = .Deny)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hGe
+    unfold evaluateSr26_2Confidence
+    simp [hGe]
+  · rintro ⟨hLo, hHi⟩
+    unfold evaluateSr26_2Confidence
+    have hNotAllow : ¬(SR_26_2_ALLOW_BPS ≤ c1) := Nat.not_le_of_gt hHi
+    simp [hNotAllow, hLo]
+  · intro hLt
+    unfold evaluateSr26_2Confidence
+    have hNotAllow : ¬(SR_26_2_ALLOW_BPS ≤ c1) := by unfold SR_26_2_ALLOW_BPS SR_26_2_APPROVAL_BPS at *; omega
+    have hNotApp : ¬(SR_26_2_APPROVAL_BPS ≤ c1) := Nat.not_le_of_gt hLt
+    simp [hNotAllow, hNotApp]
+  · intro hLe
+    refine ⟨?_, ?_⟩
+    · intro hAllow
+      unfold evaluateSr26_2Confidence at hAllow ⊢
+      split at hAllow
+      · have hGe2 : SR_26_2_ALLOW_BPS ≤ c2 := Nat.le_trans ‹_› hLe
+        simp [hGe2]
+      · split at hAllow <;> cases hAllow
+    · intro hDeny
+      unfold evaluateSr26_2Confidence at hDeny ⊢
+      split at hDeny
+      · cases hDeny
+      · split at hDeny
+        · cases hDeny
+        · rename_i hN1 hN2
+          have h1 : ¬(SR_26_2_ALLOW_BPS ≤ c1) := fun h => hN1 (Nat.le_trans h hLe)
+          have h2 : ¬(SR_26_2_APPROVAL_BPS ≤ c1) := fun h => hN2 (Nat.le_trans h hLe)
+          simp [h1, h2]
+
+/-- **Theorem (`selectPhase2Mode_never_commits_on_deny_or_dry_run`)**:
+    `selectPhase2Mode` returns `.Skip` on `.Deny`, `.Preview` on `.RequireApproval` and `.Defer`,
+    never returns `.Commit` in dry-run mode, and commits only when `isDryRun = false` and
+    the verdict is `.Allow` or `.Narrow`. -/
+theorem selectPhase2Mode_never_commits_on_deny_or_dry_run
+    (isDryRun : Bool) (v : GovernanceVerdictKind) :
+    selectPhase2Mode isDryRun .Deny = .Skip ∧
+    selectPhase2Mode isDryRun .RequireApproval = .Preview ∧
+    selectPhase2Mode isDryRun .Defer = .Preview ∧
+    (isDryRun = true → selectPhase2Mode isDryRun v ≠ .Commit) ∧
+    (selectPhase2Mode isDryRun v = .Commit →
+      isDryRun = false ∧ (v = .Allow ∨ v = .Narrow)) := by
+  refine ⟨rfl, rfl, rfl, ?_, ?_⟩
+  · intro hDry
+    subst hDry
+    cases v <;> decide
+  · intro hCommit
+    cases isDryRun with
+    | true => cases v <;> simp [selectPhase2Mode] at hCommit
+    | false =>
+      cases v <;> simp [selectPhase2Mode] at hCommit ⊢
+
+/-- **Theorem (`irreversible_terminal_strictest_authority`)**:
+    `ActionReversibility.IrreversibleTerminal` demands strictly higher authority (lower rank
+    value = `2`) than every non-terminal reversibility class (`3` or `5`). -/
+theorem irreversible_terminal_strictest_authority (r : ActionReversibility)
+    (hNe : r ≠ .IrreversibleTerminal) :
+    ActionReversibility.IrreversibleTerminal.requiredAuthorityRank < r.requiredAuthorityRank := by
+  cases r with
+  | ReadOnly => decide
+  | Reversible => decide
+  | Compensatable => decide
+  | ConditionalAutonomous => decide
+  | IrreversibleTerminal => exact absurd rfl hNe
+
+/-- **Theorem (`stageMatchesRequired_covers_all_tiers`)**:
+    `stageMatchesRequired` matches every canonical CAGE tier name reflexively, treats `"opa"`
+    and `"cedar"` as symmetric aliases for Tier 3, and rejects unrelated stage names. -/
+theorem stageMatchesRequired_covers_all_tiers :
+    (∀ t : CageTier, stageMatchesRequired t.canonicalName t.canonicalName = true) ∧
+    stageMatchesRequired "opa" "cedar" = true ∧
+    stageMatchesRequired "cedar" "opa" = true ∧
+    (∀ s : String, s ≠ "opa" → s ≠ "cedar" → stageMatchesRequired "opa" s = false) := by
+  refine ⟨?_, rfl, rfl, ?_⟩
+  · intro t
+    cases t <;> rfl
+  · intro s hNoOpa hNoCedar
+    unfold stageMatchesRequired
+    have h1 : ("opa" == s) = false := beq_false_of_ne (Ne.symm hNoOpa)
+    have h2 : (s == "opa") = false := beq_false_of_ne hNoOpa
+    have h3 : (s == "cedar") = false := beq_false_of_ne hNoCedar
+    simp [h1, h2, h3]
+
 end AgentOctopusFormal

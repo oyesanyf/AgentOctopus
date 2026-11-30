@@ -1593,4 +1593,113 @@ example :
 
 end NonVacuityWitnesses
 
+/-! ### Part 6: Concrete Raw-String Path Scanners (`src/security/breakouts/mod.rs:308-369`) -/
+
+def scanHasNull (s : String) : Bool :=
+  strContainsChar s (Char.ofNat 0)
+
+def scanHasColon (s : String) : Bool :=
+  strContainsChar s ':'
+
+def scanStartsWithSep (s : String) : Bool :=
+  match s.toList with
+  | '/' :: _ => true
+  | '\\' :: _ => true
+  | _ => false
+
+def charsHasDotDot : List Char → Bool
+  | '.' :: '.' :: _ => true
+  | _ :: rest => charsHasDotDot rest
+  | [] => false
+
+def scanHasDotDot (s : String) : Bool :=
+  charsHasDotDot s.toList
+
+def charsHasPercentTraversal : List Char → Bool
+  | '%' :: '2' :: 'e' :: _ => true
+  | '%' :: '2' :: 'f' :: _ => true
+  | '%' :: '5' :: 'c' :: _ => true
+  | '%' :: '0' :: '0' :: _ => true
+  | _ :: rest => charsHasPercentTraversal rest
+  | [] => false
+
+def scanHasPercentTraversal (s : String) : Bool :=
+  charsHasPercentTraversal (s.toList.map asciiLowerChar)
+
+/-- Constructs a `SandboxPathInput` directly from concrete lexical scans over `raw`,
+    eliminating caller-supplied boolean assumptions. -/
+def buildSandboxPathInput (raw : String) (comps : List PathComponent) : SandboxPathInput :=
+  { rawTrimmed := raw
+  , components := comps
+  , hasNull := scanHasNull raw
+  , hasColon := scanHasColon raw
+  , startsWithSlashOrBackslash := scanStartsWithSep raw
+  , hasPercentTraversal := scanHasPercentTraversal raw
+  , hasDotDot := scanHasDotDot raw }
+
+/-- **Theorem (`concrete_raw_path_scanner_blocks_traversal_ads_nul`)**:
+    Any raw path string detected by the concrete scanners as containing NUL (`\0`), colon /
+    Windows drive / NTFS ADS (`:`), leading `/` or `\`, parent traversal (`..`), or
+    case-insensitive percent-encoded traversal (`%2e`, `%2f`, `%5c`, `%00`) is unconditionally
+    rejected by `validateSandboxRelativePath (buildSandboxPathInput raw comps)`. -/
+theorem concrete_raw_path_scanner_blocks_traversal_ads_nul
+    (raw : String) (comps : List PathComponent)
+    (hBad :
+      scanHasNull raw = true ∨
+      scanHasColon raw = true ∨
+      scanStartsWithSep raw = true ∨
+      scanHasDotDot raw = true ∨
+      scanHasPercentTraversal raw = true) :
+    ∃ e : PerimeterPathError,
+      validateSandboxRelativePath (buildSandboxPathInput raw comps) = .error e := by
+  unfold validateSandboxRelativePath buildSandboxPathInput
+  by_cases hEmp : raw.isEmpty = true
+  · simp only [eq_true hEmp, ite_true]
+    exact ⟨.EmptyPath, rfl⟩
+  · simp only [eq_false hEmp, ite_false]
+    rcases hBad with hNull | hColon | hSep | hDot | hPct
+    · simp [hNull]
+    · simp [hColon]
+    · simp [hSep]
+    · by_cases hRep : (scanHasNull raw || scanHasColon raw || scanStartsWithSep raw) = true
+      · simp only [eq_true hRep, ite_true]; exact ⟨.ReplacementBlocked, rfl⟩
+      · simp only [eq_false hRep, ite_false, hDot, Bool.or_true, ite_true]
+        exact ⟨.TraversalBlocked, rfl⟩
+    · by_cases hRep : (scanHasNull raw || scanHasColon raw || scanStartsWithSep raw) = true
+      · simp only [eq_true hRep, ite_true]; exact ⟨.ReplacementBlocked, rfl⟩
+      · simp only [eq_false hRep, ite_false, hPct, Bool.true_or, ite_true]
+        exact ⟨.TraversalBlocked, rfl⟩
+
+section ConcreteScannerWitnesses
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput "file.txt:ads" [.normal "file.txt:ads"]) =
+      .error .ReplacementBlocked := by rfl
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput "/etc/passwd" [.rootDir, .normal "etc"]) =
+      .error .ReplacementBlocked := by rfl
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput "../secret" [.parentDir, .normal "secret"]) =
+      .error .TraversalBlocked := by rfl
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput "%2E%2e/secret" [.normal "%2E%2e"]) =
+      .error .TraversalBlocked := by rfl
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput "a%5Cb" [.normal "a%5Cb"]) =
+      .error .TraversalBlocked := by rfl
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput "a%00b" [.normal "a%00b"]) =
+      .error .TraversalBlocked := by rfl
+
+example :
+    validateSandboxRelativePath (buildSandboxPathInput (String.ofList ['a', Char.ofNat 0, 'b']) [.normal "ab"]) =
+      .error .ReplacementBlocked := by rfl
+
+end ConcreteScannerWitnesses
+
 end AgentOctopusFormal

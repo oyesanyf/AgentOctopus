@@ -420,7 +420,14 @@ inductive TemporalEventKind : Type where
   | Response
   | Attempt
   | Custom (name : String)
-  deriving DecidableEq, Repr, BEq
+  deriving DecidableEq, Repr
+
+instance : BEq TemporalEventKind where
+  beq a b := decide (a = b)
+
+instance : LawfulBEq TemporalEventKind where
+  eq_of_beq h := of_decide_eq_true h
+  rfl := decide_eq_true rfl
 
 structure TemporalEvent where
   id : Nat
@@ -502,7 +509,7 @@ def evalAllSpan (lo : Nat) (f : Nat → Bool) : Nat → Bool
   | 0 => true
   | rem + 1 => f lo && evalAllSpan (lo + 1) f rem
 
-def evalSinceAux (events : List TemporalEvent) (currTime wSecs : Nat)
+def evalSinceAux (events : List TemporalEvent) (currTime wSecs upper : Nat)
     (fLeft fRight : Nat → Bool) : Nat → Bool
   | 0 => false
   | n + 1 =>
@@ -511,11 +518,13 @@ def evalSinceAux (events : List TemporalEvent) (currTime wSecs : Nat)
           decide (ev.timestampSecs ≤ currTime) &&
           decide (currTime - ev.timestampSecs ≤ wSecs) &&
           fRight n &&
-          evalAllSpan (n + 1) fLeft (events.length - (n + 1))
+          evalAllSpan (n + 1) fLeft (upper - (n + 1))
       | none => false
-    cond || evalSinceAux events currTime wSecs fLeft fRight n
+    cond || evalSinceAux events currTime wSecs upper fLeft fRight n
 
-/-- Structurally recursive past-only MFOTL evaluator (`temporal/evaluator.rs:31-221`). -/
+/-- Structurally recursive past-only MFOTL evaluator (`temporal/evaluator.rs:31-221`),
+    strictly bounding nested `Formerly` and `Since` scans to `0..Nat.min currIdx events.length`
+    so equal-timestamp later-indexed events cannot leak backward into nested past formulas. -/
 def evalTemporalExpr (events : List TemporalEvent) (nowSecs : Nat) (ctx : TemporalContext) :
     TemporalExpr → Nat → Bool
   | .predicate pred, currIdx =>
@@ -533,7 +542,8 @@ def evalTemporalExpr (events : List TemporalEvent) (nowSecs : Nat) (ctx : Tempor
     !(evalTemporalExpr events nowSecs ctx sub currIdx)
   | .formerly w body, currIdx =>
     let currTime := getTimepointTime events nowSecs currIdx
-    evalAnyPast events currTime w (evalTemporalExpr events nowSecs ctx body) events.length
+    let upper := Nat.min currIdx events.length
+    evalAnyPast events currTime w (evalTemporalExpr events nowSecs ctx body) upper
   | .previous w body, currIdx =>
     match currIdx with
     | 0 => false
@@ -547,10 +557,11 @@ def evalTemporalExpr (events : List TemporalEvent) (nowSecs : Nat) (ctx : Tempor
         evalTemporalExpr events nowSecs ctx body prevIdx
   | .since left w right, currIdx =>
     let currTime := getTimepointTime events nowSecs currIdx
-    evalSinceAux events currTime w
+    let upper := Nat.min currIdx events.length
+    evalSinceAux events currTime w upper
       (evalTemporalExpr events nowSecs ctx left)
       (evalTemporalExpr events nowSecs ctx right)
-      events.length
+      upper
 
 /-- Fail-closed Dogwood temporal policy gate (`temporal/mod.rs:51-68`, `cedar_gate.rs:482-530`). -/
 def evalTemporalGate (clause : TemporalClauseStatus) (trace : TemporalTrace)
@@ -939,5 +950,119 @@ example :
   rfl
 
 end NonVacuityWitnesses
+
+/-! ### Part 7: Multi-Step Tighten-Only Trace, Supervisor Receipt Integration & Past-Window Soundness -/
+
+/-- Multi-step inductive closure of `addTightenOnlyForbidPolicy`, modeling hot-loaded R6 CVE
+    virtual-patch `forbid` rules added over an agent's lifetime. -/
+inductive CedarTightenTrace (ps0 : List CedarPolicy) : List CedarPolicy → Prop where
+  | refl : CedarTightenTrace ps0 ps0
+  | step {ps ps' : List CedarPolicy} (newPolicy : CedarPolicy) :
+      CedarTightenTrace ps0 ps →
+      addTightenOnlyForbidPolicy ps newPolicy = some ps' →
+      CedarTightenTrace ps0 ps'
+
+/-- **Theorem (`cedar_tighten_trace_monotonic`)**:
+    Any request denied by `ps0` remains denied after an arbitrary sequence of hot-loaded
+    `addTightenOnlyForbidPolicy` insertions. -/
+theorem cedar_tighten_trace_monotonic
+    {ps0 psN : List CedarPolicy} (req : CedarRequest)
+    (hTrace : CedarTightenTrace ps0 psN)
+    (hDenied0 : evalPolicySet ps0 req = false) :
+    evalPolicySet psN req = false := by
+  induction hTrace with
+  | refl => exact hDenied0
+  | step newPolicy _ hAdd ih =>
+    exact tighten_only_monotonic _ _ newPolicy req hAdd ih
+
+/-- Connects `evaluateCedarGate` with `verifySupervisorApproval` when a supervisor approval
+    receipt is required for a spending request (`authorization.rs:390-422`). -/
+def evaluateCedarWithSupervisorReceipt
+    (gateEnabled : Bool) (ps : List CedarPolicy)
+    (caller : PrincipalId) (role : ArmRole)
+    (action : CedarAction) (resourceType : CedarEntityType)
+    (resourceId : String) (ctx : CedarContext)
+    (receipt : Option SupervisorApprovalReceipt) : Bool :=
+  match ctx.amountCents with
+  | none =>
+    evaluateCedarGate gateEnabled ps caller role action resourceType resourceId ctx
+  | some amt =>
+    match receipt with
+    | none => false
+    | some r =>
+      verifySupervisorApproval r caller amt &&
+      evaluateCedarGate gateEnabled ps caller role action resourceType resourceId
+        { ctx with approved := true }
+
+/-- **Theorem (`supervisor_receipt_blocks_self_approval_and_overlimit`)**:
+    Under `evaluateCedarWithSupervisorReceipt`, any monetary request lacking a receipt,
+    self-approved (`authorizedSupervisor = caller`), exceeding `receipt.maxAmountCents`,
+    or carrying an invalid signature is unconditionally denied. -/
+theorem supervisor_receipt_blocks_self_approval_and_overlimit
+    (gateEnabled : Bool) (ps : List CedarPolicy)
+    (caller : PrincipalId) (role : ArmRole)
+    (action : CedarAction) (resourceType : CedarEntityType)
+    (resourceId : String) (ctx : CedarContext) (amt : Nat)
+    (hAmt : ctx.amountCents = some amt) :
+    evaluateCedarWithSupervisorReceipt gateEnabled ps caller role action resourceType resourceId ctx none = false ∧
+    (∀ r : SupervisorApprovalReceipt,
+      (r.authorizedSupervisor = caller ∨ amt > r.maxAmountCents ∨ r.signatureValid = false) →
+      evaluateCedarWithSupervisorReceipt gateEnabled ps caller role action resourceType resourceId ctx (some r) = false) := by
+  refine ⟨?_, ?_⟩
+  · simp [evaluateCedarWithSupervisorReceipt, hAmt]
+  · intro r hBad
+    have hV : verifySupervisorApproval r caller amt = false := by
+      have hCore := no_self_approval_or_overlimit r caller amt
+      rcases hBad with hSelf | hOver | hSig
+      · exact hCore.1 hSelf
+      · exact hCore.2.1 hOver
+      · exact hCore.2.2 hSig
+    simp [evaluateCedarWithSupervisorReceipt, hAmt, hV]
+
+private theorem evalAnyPast_true_witness
+    (events : List TemporalEvent) (currTime wSecs : Nat) (f : Nat → Bool) :
+    ∀ n : Nat,
+      evalAnyPast events currTime wSecs f n = true →
+      ∃ idx < n, ∃ ev,
+        getEventAt? events idx = some ev ∧
+        ev.timestampSecs ≤ currTime ∧
+        currTime - ev.timestampSecs ≤ wSecs ∧
+        f idx = true
+  | 0, h => by cases h
+  | n + 1, h => by
+    unfold evalAnyPast at h
+    rw [Bool.or_eq_true] at h
+    rcases h with hHere | hRec
+    · cases hGet : getEventAt? events n with
+      | none => rw [hGet] at hHere; cases hHere
+      | some ev =>
+        rw [hGet] at hHere
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hHere
+        exact ⟨n, Nat.lt_succ_self n, ev, hGet, hHere.1.1, hHere.1.2, hHere.2⟩
+    · obtain ⟨idx, hLt, ev, hGet, hLe, hWin, hF⟩ := evalAnyPast_true_witness events currTime wSecs f n hRec
+      exact ⟨idx, Nat.lt_succ_of_lt hLt, ev, hGet, hLe, hWin, hF⟩
+
+/-- **Theorem (`temporal_past_window_sound`)**:
+    If Dogwood's `evalTemporalExpr` evaluates `.formerly w (.predicate p)` to `true` at
+    `currIdx`, then there exists an actual prior event at index `idx < Nat.min currIdx events.length`
+    whose timestamp lies within `[currTime - w, currTime]` and whose action/kind match `p`. -/
+theorem temporal_past_window_sound
+    (events : List TemporalEvent) (nowSecs : Nat) (ctx : TemporalContext)
+    (w : Nat) (p : EventPredicate) (currIdx : Nat)
+    (hTrue : evalTemporalExpr events nowSecs ctx (.formerly w (.predicate p)) currIdx = true) :
+    ∃ idx < Nat.min currIdx events.length, ∃ ev,
+      getEventAt? events idx = some ev ∧
+      ev.timestampSecs ≤ getTimepointTime events nowSecs currIdx ∧
+      getTimepointTime events nowSecs currIdx - ev.timestampSecs ≤ w ∧
+      ev.action = p.action ∧
+      ev.kind = p.kind := by
+  unfold evalTemporalExpr at hTrue
+  obtain ⟨idx, hLt, ev, hGet, hLe, hWin, hPred⟩ :=
+    evalAnyPast_true_witness events (getTimepointTime events nowSecs currIdx) w
+      (evalTemporalExpr events nowSecs ctx (.predicate p)) (Nat.min currIdx events.length) hTrue
+  unfold evalTemporalExpr at hPred
+  rw [hGet] at hPred
+  simp only [Bool.and_eq_true, beq_iff_eq] at hPred
+  exact ⟨idx, hLt, ev, hGet, hLe, hWin, hPred.1.1.1, hPred.1.1.2⟩
 
 end AgentOctopusFormal
