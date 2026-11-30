@@ -990,7 +990,12 @@ class OctopusGateClient:
             to_close.append(slot.worker)
         return to_close
 
-    def _get_worker(self, session_id: str, force_recycle: bool = False) -> _PersistentMcpProxyWorker:
+    def _get_worker(
+        self,
+        session_id: str,
+        force_recycle: bool = False,
+        mark_in_use: bool = False,
+    ) -> _PersistentMcpProxyWorker:
         if self.octopus_bin is None:
             raise FileNotFoundError("AgentOctopus binary is required when gate_mode != 'none'")
         tid = threading.get_ident()
@@ -1006,6 +1011,8 @@ class OctopusGateClient:
                     need_recycle = True
                     slot.has_activity = False
                 slot.session_id = session_id
+                if mark_in_use:
+                    slot.in_use = True
                 worker = slot.worker
             else:
                 while len(self._slots) >= self.max_workers:
@@ -1020,12 +1027,15 @@ class OctopusGateClient:
                     timeout_s=self.timeout_s,
                     max_age_s=self.worker_ttl_s,
                 )
-                self._slots[tid] = _WorkerSlot(
+                new_slot = _WorkerSlot(
                     thread=threading.current_thread(),
                     worker=worker,
                     session_id=session_id,
                     last_used=now,
                 )
+                if mark_in_use:
+                    new_slot.in_use = True
+                self._slots[tid] = new_slot
             self._workers = [s.worker for s in self._slots.values()]
         for w in to_close:
             w.close()
@@ -1187,9 +1197,8 @@ class OctopusGateClient:
         session_id: str,
         force_recycle: bool = False,
     ) -> GateDecision:
-        worker = self._get_worker(session_id, force_recycle=force_recycle)
-        self._set_slot_activity(in_use=True)
         try:
+            worker = self._get_worker(session_id, force_recycle=force_recycle, mark_in_use=True)
             resp = worker.call_tool(tool_name, args, session_id=session_id)
             self._set_slot_activity(has_activity=True)
             dec = self._parse_mcp_response(resp)
@@ -1250,10 +1259,10 @@ class OctopusGateClient:
             and not command
             and set(args.keys()) == {"raw_args"}
         )
-        if action.tool_name == "unknown_tool" and only_unparsed_raw_args:
+        if only_unparsed_raw_args:
             return GateDecision(
                 allowed=False,
-                rationale="Denied unparseable tool call payload (unknown_tool with unparsed raw_args)",
+                rationale=f"Denied unparseable tool call payload ({action.tool_name} with unparsed raw_args)",
                 denied_by_layer="MalformedToolCallFailClosed",
                 backend="hook-evaluate" if self.gate_mode == "hook" else "mcp-proxy",
             )

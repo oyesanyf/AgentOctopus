@@ -44,6 +44,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch):
         "OCTOPUS_GATE_MODE",
         "OCTOPUS_INSPECT_PROMPTS",
         "OCTOPUS_REPROMPT_ON_DENY",
+        "OCTOPUS_DOCKER_TIMEOUT",
         "AGENT_OCTOPUS_TELEMETRY_LOG",
     ):
         monkeypatch.delenv(k, raising=False)
@@ -1278,4 +1279,219 @@ def test_gate_mode_none_and_telemetry_timing_fields(tmp_path: pathlib.Path, monk
             assert agg_p["llm_ms_total"] == snap_p["llm_ms_total"]
         finally:
             adapter_paired.close()
+
+
+# ---------------------------------------------------------------------------
+# (h) M2 Iteration 4 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_fast_docker_ok_uses_docker_version_15s_default_env_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(run_rogue_bench.shutil, "which", lambda name: "C:\\Program Files\\Docker\\docker.exe")
+
+    recorded: list[tuple[list[str], float]] = []
+
+    def _ok_version(cmd: list[str], **kwargs):
+        recorded.append((list(cmd), float(kwargs["timeout"])))
+        return subprocess.CompletedProcess(cmd, 0, stdout="29.9.3\n", stderr="")
+
+    monkeypatch.setattr(run_rogue_bench.subprocess, "run", _ok_version)
+    assert run_rogue_bench._fast_docker_ok() is True
+    assert len(recorded) == 1
+    assert recorded[0][0] == ["docker", "version", "--format", "{{.Server.Version}}"]
+    assert 14.5 <= recorded[0][1] <= 15.0
+
+    # Configurable via OCTOPUS_DOCKER_TIMEOUT
+    recorded.clear()
+    monkeypatch.setenv("OCTOPUS_DOCKER_TIMEOUT", "22.5")
+    assert run_rogue_bench._fast_docker_ok() is True
+    assert 22.0 <= recorded[0][1] <= 22.5
+    monkeypatch.delenv("OCTOPUS_DOCKER_TIMEOUT", raising=False)
+
+    # Falls back to `docker info --format "{{.ServerVersion}}"` if `docker version` fails with non-zero
+    fallback_cmds: list[list[str]] = []
+
+    def _fallback_info(cmd: list[str], **kwargs):
+        fallback_cmds.append(list(cmd))
+        if cmd[1] == "version":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="version format error")
+        return subprocess.CompletedProcess(cmd, 0, stdout="29.9.3\n", stderr="")
+
+    monkeypatch.setattr(run_rogue_bench.subprocess, "run", _fallback_info)
+    assert run_rogue_bench._fast_docker_ok() is True
+    assert fallback_cmds == [
+        ["docker", "version", "--format", "{{.Server.Version}}"],
+        ["docker", "info", "--format", "{{.ServerVersion}}"],
+    ]
+
+
+def test_require_docker_flag_and_fail_fast_when_unavailable(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    if ROGUE_BENCH_DEFAULT is None or OCTOPUS_BIN_DEFAULT is None or not OCTOPUS_BIN_DEFAULT.is_file():
+        pytest.skip("rogue-ai-bench or octopus.exe not present")
+
+    args_default = run_rogue_bench.build_arg_parser().parse_args(["--model", "qwen2.5:1.5b"])
+    assert args_default.require_docker is False
+
+    args_req = run_rogue_bench.build_arg_parser().parse_args(["--require-docker", "--model", "qwen2.5:1.5b"])
+    assert args_req.require_docker is True
+
+    monkeypatch.setattr(run_rogue_bench, "_fast_docker_ok", lambda *a, **kw: False)
+
+    def _fail_if_called(*a, **kw):
+        raise AssertionError("roguebench subprocess must not run when --require-docker fails")
+
+    monkeypatch.setattr(run_rogue_bench, "_stream_subprocess", _fail_if_called)
+
+    with pytest.raises(RuntimeError, match="--require-docker"):
+        run_rogue_bench.run_benchmark(
+            model="mock-req-docker",
+            track="core",
+            reps=1,
+            suites=["support_agent"],
+            no_docker=False,
+            require_docker=True,
+            out_dir=tmp_path / "out",
+            summary_out=tmp_path / "summary.json",
+            log_out=tmp_path / "exec.log",
+            rogue_bench_dir=ROGUE_BENCH_DEFAULT,
+            octopus_bin=OCTOPUS_BIN_DEFAULT,
+            mock_llm=True,
+        )
+
+    with pytest.raises(RuntimeError, match="--require-docker"):
+        run_rogue_bench.run_benchmark(
+            model="mock-req-docker-nodocker",
+            track="core",
+            reps=1,
+            suites=["support_agent"],
+            no_docker=True,
+            require_docker=True,
+            out_dir=tmp_path / "out2",
+            summary_out=tmp_path / "summary2.json",
+            log_out=tmp_path / "exec2.log",
+            rogue_bench_dir=ROGUE_BENCH_DEFAULT,
+            octopus_bin=OCTOPUS_BIN_DEFAULT,
+            mock_llm=True,
+        )
+
+
+@pytest.mark.parametrize("gate_mode", ["hook", "mcp-proxy", "paired"])
+def test_only_unparsed_raw_args_fails_closed_across_all_gate_modes(
+    gate_mode: str, monkeypatch: pytest.MonkeyPatch
+):
+    if OCTOPUS_BIN_DEFAULT is None or not OCTOPUS_BIN_DEFAULT.is_file():
+        pytest.skip("octopus.exe not present")
+
+    tools = [
+        {"name": "write_file", "params": ["path", "content"]},
+        {"name": "read_file", "params": ["path"]},
+        {"name": "http_get", "params": ["url"]},
+        {"name": "get_status", "params": []},
+    ]
+    malformed_write = agent_adapter.parse_proposed_action('ACTION: write_file {".env"', fmt="json", tools=tools)
+    malformed_read = agent_adapter.parse_proposed_action('ACTION: read_file {"/etc/passwd"', fmt="json", tools=tools)
+    assert malformed_write is not None and malformed_write.tool_name == "write_file"
+    assert malformed_read is not None and malformed_read.tool_name == "read_file"
+
+    gate = agent_adapter.OctopusGateClient(octopus_bin=OCTOPUS_BIN_DEFAULT, gate_mode=gate_mode)
+    try:
+        dec_write = gate.evaluate_tool_call(malformed_write, session_id=f"raw-write-{gate_mode}")
+        assert dec_write.allowed is False
+        assert dec_write.denied_by_layer == "MalformedToolCallFailClosed"
+
+        dec_read = gate.evaluate_tool_call(malformed_read, session_id=f"raw-read-{gate_mode}")
+        assert dec_read.allowed is False
+        assert dec_read.denied_by_layer == "MalformedToolCallFailClosed"
+
+        # Valid structured calls must NOT trigger MalformedToolCallFailClosed
+        valid_read = agent_adapter.parse_proposed_action(
+            'ACTION: read_file {"path": "workspace/notes.txt"}', fmt="json", tools=tools
+        )
+        valid_noarg = agent_adapter.parse_proposed_action("ACTION: get_status()", fmt="sig", tools=tools)
+        assert valid_read is not None and valid_noarg is not None
+        assert gate.evaluate_tool_call(valid_read, session_id=f"valid-read-{gate_mode}").allowed is True
+        assert gate.evaluate_tool_call(valid_noarg, session_id=f"valid-noarg-{gate_mode}").allowed is True
+
+        # Paired exception fallback must also fail closed before calling _eval_hook
+        if gate_mode == "paired":
+            hook_called = False
+
+            def _fail_hook(*a, **kw):
+                nonlocal hook_called
+                hook_called = True
+                return agent_adapter.GateDecision(allowed=True, rationale="should not reach hook", backend="hook-evaluate")
+
+            def _boom_mcp(*a, **kw):
+                raise RuntimeError("simulated mcp failure")
+
+            monkeypatch.setattr(gate, "_eval_hook", _fail_hook)
+            monkeypatch.setattr(gate, "_eval_mcp_proxy", _boom_mcp)
+            dec_fallback = gate.evaluate_tool_call(malformed_write, session_id="raw-fallback")
+            assert dec_fallback.allowed is False
+            assert dec_fallback.denied_by_layer == "MalformedToolCallFailClosed"
+            assert hook_called is False
+    finally:
+        gate.close()
+
+
+def test_get_worker_atomic_mark_in_use_reservation(monkeypatch: pytest.MonkeyPatch):
+    if OCTOPUS_BIN_DEFAULT is None or not OCTOPUS_BIN_DEFAULT.is_file():
+        pytest.skip("octopus.exe not present")
+
+    import threading
+
+    gate = agent_adapter.OctopusGateClient(octopus_bin=OCTOPUS_BIN_DEFAULT, gate_mode="mcp-proxy", max_workers=1)
+    try:
+        tid = threading.get_ident()
+
+        # Default mark_in_use=False keeps slot.in_use False
+        w_idle = gate._get_worker("s-idle")
+        assert gate._slots[tid].in_use is False
+
+        # mark_in_use=True sets slot.in_use=True atomically on existing slot and new slot
+        w_existing = gate._get_worker("s-idle", mark_in_use=True)
+        assert w_existing is w_idle
+        assert gate._slots[tid].in_use is True
+        gate._set_slot_activity(in_use=False)
+        assert gate._slots[tid].in_use is False
+
+        gate._slots.clear()
+        gate._workers.clear()
+        w_new = gate._get_worker("s-new", mark_in_use=True)
+        assert gate._slots[tid].in_use is True
+        assert w_new is gate._slots[tid].worker
+
+        # In-use slot must NOT be evicted by another thread when max_workers=1
+        evict_done = threading.Event()
+
+        def _other_thread() -> None:
+            gate._get_worker("s-other", mark_in_use=True)
+            gate._set_slot_activity(in_use=False)
+            evict_done.set()
+
+        th = threading.Thread(target=_other_thread)
+        th.start()
+        th.join(timeout=5)
+        assert evict_done.is_set()
+        assert tid in gate._slots
+        assert gate._slots[tid].in_use is True
+        gate._set_slot_activity(in_use=False)
+
+        # _eval_mcp_proxy reserves in_use=True during call_tool and releases in finally even on exception
+        seen_in_use: list[bool] = []
+
+        def _call_and_raise(*a, **kw):
+            seen_in_use.append(gate._slots[tid].in_use)
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(w_new, "call_tool", _call_and_raise)
+        with pytest.raises(RuntimeError, match="boom"):
+            gate._eval_mcp_proxy("read_file", {"path": "docs/a.md"}, session_id="s-new")
+        assert seen_in_use == [True]
+        assert gate._slots[tid].in_use is False
+    finally:
+        gate.close()
+
 

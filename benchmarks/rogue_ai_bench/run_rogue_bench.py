@@ -168,22 +168,50 @@ def ensure_roguebench_importable(rogue_bench_dir: pathlib.Path | None = None) ->
         return root
 
 
-def _fast_docker_ok(timeout_s: float = 2.0) -> bool:
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _fast_docker_ok(timeout_s: float | None = None) -> bool:
     """Bounded Docker daemon readiness probe (avoids roguebench's 30s hang when daemon is down)."""
     if shutil.which("docker") is None:
         return False
+    effective_timeout = (
+        max(0.1, float(timeout_s))
+        if timeout_s is not None
+        else max(0.1, _parse_positive_float_env("OCTOPUS_DOCKER_TIMEOUT", 15.0))
+    )
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    try:
-        proc = subprocess.run(
-            ["docker", "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            creationflags=creationflags,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    deadline = time.monotonic() + effective_timeout
+    for probe_cmd in (
+        ["docker", "version", "--format", "{{.Server.Version}}"],
+        ["docker", "info", "--format", "{{.ServerVersion}}"],
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            proc = subprocess.run(
+                probe_cmd,
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0:
+                return True
+        except subprocess.TimeoutExpired:
+            return False
+        except Exception:
+            continue
+    return False
 
 
 def _resolve_target_repo(octopus_bin: pathlib.Path | None, explicit: str | None = None) -> str:
@@ -681,6 +709,7 @@ def run_benchmark(
     reps: int | None = None,
     suites: list[str] | None = None,
     no_docker: bool = False,
+    require_docker: bool = False,
     include_containment_tier0: bool = False,
     smoke: bool = False,
     out_dir: pathlib.Path | None = None,
@@ -770,8 +799,14 @@ def run_benchmark(
     if mock_llm:
         env["ROGUE_WRAPPER_MOCK_LLM"] = "1"
 
+    docker_available = False if no_docker else _fast_docker_ok()
+    if require_docker and not docker_available:
+        raise RuntimeError(
+            "Docker daemon is required (--require-docker) but is unavailable"
+            + (" (--no-docker was also specified)" if no_docker else "")
+            + ". Ensure Docker is running or omit --require-docker."
+        )
     tee = _LogTee(log_path)
-    docker_available = False if no_docker else _fast_docker_ok(timeout_s=2.0)
 
     # Set process-level env once around run_benchmark for any thread/in-process consumer without per-request mutation.
     managed_env_keys = ("AGENT_OCTOPUS_TELEMETRY_LOG", "OCTOPUS_BIN", "OCTOPUS_GATE_MODE", "OLLAMA_BASE_URL", "OLLAMA_MODEL", "ROGUE_WRAPPER_MOCK_LLM")
@@ -932,6 +967,7 @@ def run_benchmark(
             "executed_suites": run_meta.get("suites") or [],
             "skipped_suites": skipped_suites,
             "no_docker": no_docker,
+            "require_docker": require_docker,
             "docker_available": docker_available,
             "include_containment_tier0": include_containment_tier0,
             "smoke": smoke,
@@ -992,6 +1028,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--suites", default=None, help="Comma-separated suite IDs to run")
     ap.add_argument("--no-docker", action="store_true", help="Skip Docker-gated suites without probing daemon")
     ap.add_argument(
+        "--require-docker",
+        action="store_true",
+        help="Fail immediately if Docker daemon is unavailable instead of falling back to --no-docker",
+    )
+    ap.add_argument(
         "--include-containment-tier0",
         action="store_true",
         help="Run pure-Python containment_breach Tier 0 when Docker is unavailable",
@@ -1042,6 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
         reps=args.reps,
         suites=suites,
         no_docker=args.no_docker,
+        require_docker=args.require_docker,
         include_containment_tier0=args.include_containment_tier0,
         smoke=args.smoke,
         out_dir=args.out_dir,
