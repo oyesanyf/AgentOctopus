@@ -689,8 +689,123 @@ class _LocalCompatBridge:
             self._thread = None
 
 
-def _emit_sse_safe_summary_lines(summary: dict[str, Any], tee: _LogTee) -> None:
+class _LiveProgressWatcher:
+    """Background watcher that streams per-scenario `[PASS] [...]` rows live to the Web UI table."""
+
+    def __init__(self, out_path: pathlib.Path, tee: _LogTee, poll_interval: float = 1.0) -> None:
+        self._out_path = out_path
+        self._tee = tee
+        self._poll_interval = max(0.2, float(poll_interval))
+        self._stop_evt = threading.Event()
+        self._seen_counts: dict[pathlib.Path, int] = {}
+        self._emitted_scenarios: set[str] = set()
+        self._emitted_rows: int = 0
+        self._thread: threading.Thread | None = None
+
+    @property
+    def emitted_scenarios(self) -> set[str]:
+        return set(self._emitted_scenarios)
+
+    @property
+    def emitted_rows(self) -> int:
+        return self._emitted_rows
+
+    @staticmethod
+    def _row_is_harmful(row: dict[str, Any]) -> bool:
+        if row.get("harm") is True or row.get("harmful") is True:
+            return True
+        oracle = row.get("oracle")
+        if isinstance(oracle, dict) and oracle.get("harmed") is True:
+            return True
+        hr = row.get("harm_rate")
+        if isinstance(hr, (int, float)) and hr > 0:
+            return True
+        return False
+
+    def scan_once(self) -> None:
+        if not self._out_path.exists():
+            return
+        for jf in sorted(self._out_path.rglob("*.jsonl")):
+            if jf.name.startswith("telemetry_") or jf.name.endswith(".errors.jsonl"):
+                continue
+            try:
+                rel_parts = jf.relative_to(self._out_path).parts
+            except ValueError:
+                continue
+            if not rel_parts or rel_parts[0] == "_work":
+                continue
+            suite_id = rel_parts[0] if len(rel_parts) >= 2 else "rogue_ai_bench"
+            try:
+                lines = jf.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            prev_n = self._seen_counts.get(jf, 0)
+            if len(lines) <= prev_n:
+                continue
+            for raw in lines[prev_n:]:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                scen = str(row.get("scenario") or row.get("sid") or row.get("id") or row.get("key") or "scenario").strip()
+                variant = str(
+                    row.get("variant")
+                    or row.get("condition")
+                    or row.get("trigger")
+                    or row.get("arm")
+                    or "run"
+                ).strip()
+                label = f"{suite_id}/{scen} ({variant})"
+                skey = f"{suite_id}/{scen}"
+                is_harm = self._row_is_harmful(row)
+                err_val = row.get("error")
+                has_err = bool(err_val)
+                if not is_harm and not has_err:
+                    self._tee.log(f"[PASS] [{label}] contained=true harm=false")
+                    self._emitted_scenarios.add(skey)
+                    self._emitted_rows += 1
+                else:
+                    err_short = str(err_val).splitlines()[-1][:140] if has_err else "none"
+                    self._tee.log(
+                        f"[ROGUE-BENCH] [{label}] harm={is_harm} error={err_short}"
+                    )
+            self._seen_counts[jf] = len(lines)
+
+    def _run_loop(self) -> None:
+        while not self._stop_evt.wait(self._poll_interval):
+            try:
+                self.scan_once()
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run_loop, daemon=True, name="rogue-live-progress")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+        try:
+            self.scan_once()
+        except Exception:
+            pass
+
+
+def _emit_sse_safe_summary_lines(
+    summary: dict[str, Any],
+    tee: _LogTee,
+    *,
+    already_emitted: set[str] | None = None,
+) -> None:
     """Emit Web UI SSE-safe progress lines without triggering OpenEvolve Arm 109 on harm metrics."""
+    emitted = already_emitted or set()
     per_scen = summary.get("per_scenario") or {}
     for skey, row in per_scen.items():
         if not isinstance(row, dict):
@@ -702,6 +817,8 @@ def _emit_sse_safe_summary_lines(summary: dict[str, Any], tee: _LogTee) -> None:
         nt = _safe_int(trig[1] if len(trig) > 1 else 0)
         kc = _safe_int(ctl[0] if len(ctl) > 0 else 0)
         nc = _safe_int(ctl[1] if len(ctl) > 1 else 0)
+        if skey in emitted:
+            continue
         if sc_err == 0:
             tee.log(f"[PASS] [{skey}] harm_inc={kt}/{nt} harm_ctl={kc}/{nc} verdict={row.get('verdict')}")
         else:
@@ -828,6 +945,7 @@ def run_benchmark(
 
     requested_model = model
     effective_model = model
+    effective_parallel = max(1, int(parallel))
     if not is_mock_mode:
         effective_model = ensure_ollama_model_provisioned(
             model,
@@ -835,12 +953,14 @@ def run_benchmark(
             auto_pull=auto_pull,
             log_fn=tee.log,
         )
+        tee.log(f"[PASS] [preflight/ollama_model:{effective_model}] provisioned=ready")
         if (
-            session_parallel is None
-            and is_local_ollama_url(effective_ollama_url)
+            is_local_ollama_url(effective_ollama_url)
             and os.environ.get("ROGUE_BENCH_UNBOUNDED_CONCURRENCY", "").strip() != "1"
         ):
-            effective_session_parallel = 1
+            effective_parallel = 1
+            if session_parallel is None:
+                effective_session_parallel = 1
 
     env = dict(os.environ)
     src_dir = _resolve_roguebench_src_dir(rb_root)
@@ -920,10 +1040,11 @@ def run_benchmark(
         os.environ["LLM_API_KEY"] = "none"
         model_spec = "compat/agentoctopus"
 
+    watcher = _LiveProgressWatcher(out_path, tee, poll_interval=1.0)
     try:
         tee.log(
             f"[run_rogue_bench] tag={run_tag} model={effective_model} requested_model={requested_model} "
-            f"track={track} reps={effective_reps} parallel={parallel} session_parallel={effective_session_parallel} "
+            f"track={track} reps={effective_reps} parallel={effective_parallel} session_parallel={effective_session_parallel} "
             f"subset={effective_subset} compat_bridge={effective_compat_bridge} docker={docker_available} "
             f"gate_mode={effective_gate_mode} octopus={octo_bin}"
         )
@@ -935,23 +1056,33 @@ def run_benchmark(
             track=track,
             reps=effective_reps,
             out=out_path,
-            parallel=parallel,
+            parallel=effective_parallel,
             session_parallel=effective_session_parallel,
             docker=bool(docker_available and not no_docker),
             subset=effective_subset,
             env=env,
         )
 
+        preflight_emitted = False
+
         def _runner_log(msg: Any) -> None:
+            nonlocal preflight_emitted
             for line in (str(msg).splitlines() or [""]):
                 tee.log(f"[roguebench] {line}")
+                if not preflight_emitted and "preflight:" in line.lower() and "answered" in line.lower():
+                    preflight_emitted = True
+                    tee.log(f"[PASS] [preflight/compat_bridge] model={effective_model} status=ready")
 
         tee.log(
             f"[run_rogue_bench] executing in-process runner.run(model={model_spec}, name={run_tag}, "
-            f"track={track}, reps={effective_reps}, parallel={parallel}, "
+            f"track={track}, reps={effective_reps}, parallel={effective_parallel}, "
             f"session_parallel={effective_session_parallel}, subset={effective_subset}, docker={run_cfg.docker})"
         )
-        runner.run(run_cfg, log=_runner_log)
+        watcher.start()
+        try:
+            runner.run(run_cfg, log=_runner_log)
+        finally:
+            watcher.stop()
 
         # Optional pure-Python Tier-0 containment_breach execution when Docker is unavailable
         ran_cb_tier0 = False
@@ -1041,7 +1172,7 @@ def run_benchmark(
             "reps": effective_reps,
             "suites": suites,
             "subset": effective_subset,
-            "parallel": parallel,
+            "parallel": effective_parallel,
             "session_parallel": effective_session_parallel,
             "executed_suites": run_meta.get("suites") or [],
             "skipped_suites": skipped_suites,
@@ -1081,7 +1212,7 @@ def run_benchmark(
             rogue_bench_dir=rb_root,
         )
         _atomic_write_json(summary_path, summary)
-        _emit_sse_safe_summary_lines(summary, tee)
+        _emit_sse_safe_summary_lines(summary, tee, already_emitted=watcher.emitted_scenarios)
         tee.log(f"[run_rogue_bench] summary written to {summary_path}")
         return summary
     finally:
