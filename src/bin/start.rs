@@ -82,8 +82,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("      --service <ACTION> Manage native OS service (install, delete, start, stop, restart, status, run)");
         println!("      --no-browser       Suppress automatic WebUI browser launch");
         println!("      --daemon           Run headless without browser or interactive console");
+        println!("      --watchdog         Run background self-healing supervisor keeping start.exe & Ollama alive");
         println!("      --port <PORT>      Specify loopback WebUI port (default: 5050)");
         println!("  -h, --help             Print help information");
+        std::process::exit(0);
+    }
+
+    // 1c. Self-healing background watchdog supervisor (--watchdog)
+    if args.iter().any(|a| a == "--watchdog" || a == "watchdog") {
+        let mut watch_port: u16 = std::env::var("OCTOPUS_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p != 0 && p != 5000)
+            .unwrap_or(5050);
+        for i in 1..args.len() {
+            if (args[i] == "--port" || args[i] == "-p") && i + 1 < args.len() {
+                if let Ok(p) = args[i + 1].parse::<u16>() {
+                    if p != 0 && p != 5000 {
+                        watch_port = p;
+                    }
+                }
+            } else if let Some(val) = args[i].strip_prefix("--port=") {
+                if let Ok(p) = val.parse::<u16>() {
+                    if p != 0 && p != 5000 {
+                        watch_port = p;
+                    }
+                }
+            }
+        }
+        let console_watchdog = args.iter().any(|a| a == "--console");
+        #[cfg(target_os = "windows")]
+        win_console::setup_console_suppression(console_watchdog);
+        run_watchdog_supervisor(watch_port, console_watchdog).await;
         std::process::exit(0);
     }
 
@@ -321,6 +351,184 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     start_web_server(&addr).await?;
 
     Ok(())
+}
+
+/// Probes `GET /api/health` on `127.0.0.1:<port>` with a strict timeout.
+async fn probe_loopback_health(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = format!("127.0.0.1:{}", port);
+    let conn = tokio::time::timeout(
+        Duration::from_millis(1200),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await;
+    let Ok(Ok(mut stream)) = conn else {
+        return false;
+    };
+    let req = format!(
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    if tokio::time::timeout(Duration::from_millis(800), stream.write_all(req.as_bytes()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match tokio::time::timeout(Duration::from_millis(1000), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
+fn append_watchdog_log(line: &str, verbose: bool) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let entry = format!("[watchdog ts={}] {}\n", ts, line);
+    if verbose {
+        print!("{}", entry);
+    }
+    let _ = std::fs::create_dir_all("logs");
+    if let Ok(mut fh) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("logs/watchdog.log")
+    {
+        use std::io::Write;
+        let _ = fh.write_all(entry.as_bytes());
+    }
+}
+
+/// Background self-healing supervisor: keeps `start.exe --no-browser --port <port>`
+/// (and local Ollama when installed) continuously online even across crashes or IDE restarts.
+async fn run_watchdog_supervisor(port: u16, verbose: bool) {
+    let _ = std::fs::create_dir_all("logs");
+    let pid_file = std::path::PathBuf::from("logs/watchdog.pid");
+    let my_pid = std::process::id();
+
+    // Prevent duplicate watchdog instances
+    if let Ok(existing_txt) = std::fs::read_to_string(&pid_file) {
+        if let Ok(existing_pid) = existing_txt.trim().parse::<u32>() {
+            if existing_pid != 0 && existing_pid != my_pid {
+                let mut check = std::process::Command::new("tasklist");
+                #[cfg(target_os = "windows")]
+                {
+                    check.args(["/FI", &format!("PID eq {}", existing_pid), "/NH"]);
+                    if let Ok(out) = agent_octopus::security::output_hidden(
+                        &mut check,
+                        "watchdog: check existing supervisor pid",
+                    ) {
+                        let s = String::from_utf8_lossy(&out.stdout);
+                        if s.contains(&existing_pid.to_string()) && s.to_ascii_lowercase().contains("start") {
+                            append_watchdog_log(
+                                &format!("Existing watchdog PID {} already running; exiting duplicate.", existing_pid),
+                                verbose,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(&pid_file, my_pid.to_string());
+    append_watchdog_log(
+        &format!("Watchdog PID {} active — supervising http://127.0.0.1:{}", my_pid, port),
+        verbose,
+    );
+
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("start.exe"));
+    let mut consecutive_failures: u32 = 0;
+    let mut tick: u64 = 0;
+
+    loop {
+        if probe_loopback_health(port).await {
+            if consecutive_failures > 0 {
+                append_watchdog_log(
+                    &format!("Backend http://127.0.0.1:{} recovered healthy.", port),
+                    verbose,
+                );
+            }
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures += 1;
+            // On initial tick or after 2 consecutive failed probes (~4s), respawn start.exe
+            if tick == 0 || consecutive_failures >= 2 {
+                append_watchdog_log(
+                    &format!(
+                        "Backend http://127.0.0.1:{} unreachable (miss #{}); respawning start.exe...",
+                        port, consecutive_failures
+                    ),
+                    verbose,
+                );
+                let mut cmd = std::process::Command::new(&exe_path);
+                cmd.args(["--no-browser", "--port", &port.to_string()]);
+                if let Ok(cwd) = std::env::current_dir() {
+                    cmd.current_dir(cwd);
+                }
+                match agent_octopus::security::spawn_hidden(
+                    &mut cmd,
+                    "watchdog: respawn Agent Octopus dashboard backend",
+                ) {
+                    Ok(child) => {
+                        append_watchdog_log(
+                            &format!("Spawned start.exe PID {} on port {}.", child.id(), port),
+                            verbose,
+                        );
+                        // Wait up to 8s for backend startup before probing again
+                        for _ in 0..16 {
+                            sleep(Duration::from_millis(500)).await;
+                            if probe_loopback_health(port).await {
+                                append_watchdog_log(
+                                    &format!("Backend http://127.0.0.1:{} online and verified.", port),
+                                    verbose,
+                                );
+                                consecutive_failures = 0;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        append_watchdog_log(
+                            &format!("ERROR: Failed to respawn start.exe: {}", e),
+                            verbose,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Every ~20s, also ensure local Ollama daemon is listening on 127.0.0.1:11434 if installed
+        if tick % 8 == 0 {
+            let ollama_ok = tokio::time::timeout(
+                Duration::from_millis(600),
+                tokio::net::TcpStream::connect("127.0.0.1:11434"),
+            )
+            .await;
+            if !matches!(ollama_ok, Ok(Ok(_))) {
+                let mut ocmd = std::process::Command::new("ollama");
+                ocmd.arg("serve");
+                if let Ok(c) = agent_octopus::security::spawn_hidden(
+                    &mut ocmd,
+                    "watchdog: keep local Ollama inference daemon online",
+                ) {
+                    append_watchdog_log(
+                        &format!("Auto-started Ollama daemon PID {} on 127.0.0.1:11434.", c.id()),
+                        verbose,
+                    );
+                }
+            }
+        }
+
+        tick = tick.wrapping_add(1);
+        sleep(Duration::from_millis(2500)).await;
+    }
 }
 
 /// Probes runtime dependencies, external red-teaming scanners, and updates on binary startup.

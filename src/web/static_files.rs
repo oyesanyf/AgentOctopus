@@ -5141,18 +5141,68 @@ with urllib.request.urlopen(req) as resp:
 
   let completedNormally = false;
   let healthFailures = 0;
+  let wasBackendOffline = false;
+  let watcherAutoRetryCount = 0;
+
+  async function waitForBackendRecovery(maxWaitMs = 10000) {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      try {
+        const hRes = await fetchWithTimeout('/api/health', {}, 1500);
+        if (hRes.ok) {
+          return true;
+        }
+      } catch (_) {}
+      await new Promise(r => setTimeout(r, 1200));
+    }
+    return false;
+  }
+
+  function triggerSafeSessionRefresh(retrySuiteName = null) {
+    try {
+      const now = Date.now();
+      const lastReload = parseInt(sessionStorage.getItem('octopus_last_auto_reload') || '0', 10);
+      if (now - lastReload < 8000) {
+        return false;
+      }
+      sessionStorage.setItem('octopus_last_auto_reload', String(now));
+      if (retrySuiteName) {
+        sessionStorage.setItem('octopus_auto_retry_suite', retrySuiteName);
+      }
+      window.location.reload();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearOfflineTableNotice() {
+    const tbody = document.getElementById('test-table-body');
+    if (tbody && tbody.textContent && tbody.textContent.includes('TEST RUNNER OFFLINE')) {
+      tbody.innerHTML = '';
+      const pStatus = document.getElementById('progress-status');
+      if (pStatus) {
+        pStatus.innerHTML = '✅ <span style="color: var(--success); font-weight: 700;">Watchdog reconnected to Agent Octopus — Ready</span>';
+      }
+    }
+  }
 
   async function checkEngineHealth() {
     const badge = document.getElementById('engine-status-badge');
     const text = document.getElementById('engine-status-text');
-    const timeoutMs = isRunning ? 2500 : 400;
+    const timeoutMs = isRunning ? 4000 : 1500;
 
     try {
       const res = await fetchWithTimeout('/api/status', {}, timeoutMs);
       if (res.ok) {
+        const recovered = wasBackendOffline || healthFailures > 0;
         healthFailures = 0;
+        wasBackendOffline = false;
         if (badge) badge.classList.remove('offline');
         if (text) text.textContent = '🛡️ RUNTIME PROTECTION IS RUNNING (24/7 ACTIVE)';
+        if (recovered) {
+          clearOfflineTableNotice();
+        }
         
         try {
           const data = await res.json();
@@ -5190,25 +5240,46 @@ with urllib.request.urlopen(req) as resp:
         fetchRlDefenseStatus();
         return true;
       } else if (res.status === 401) {
+        // Backend likely restarted via watchdog and rotated its in-memory session table; auto-refresh cleanly!
+        try {
+          const hRes = await fetchWithTimeout('/api/health', {}, 1500);
+          if (hRes.ok && !isRunning && triggerSafeSessionRefresh(null)) {
+            return false;
+          }
+        } catch (_) {}
         if (badge) badge.classList.add('offline');
-        if (text) text.innerHTML = '🔒 DASHBOARD LOCKED &mdash; <a href="javascript:void(0)" onclick="promptForOperatorToken()" style="color:#38bdf8;text-decoration:underline;cursor:pointer;">Click to Authenticate</a>';
+        if (text) text.innerHTML = '🔒 SESSION EXPIRED &mdash; <a href="javascript:void(0)" onclick="window.location.reload()" style="color:#38bdf8;text-decoration:underline;cursor:pointer;">Click to Reconnect</a>';
         return false;
       } else {
         throw new Error('Non-200 status code');
       }
     } catch (e) {
       healthFailures++;
-      if (healthFailures >= 3) {
+      wasBackendOffline = true;
+      if (healthFailures < 5) {
+        if (badge) badge.classList.remove('offline');
+        if (text) text.textContent = '🔄 WATCHER RECONNECTING TO AGENT OCTOPUS (auto-recovery active)...';
+      } else {
         if (badge) badge.classList.add('offline');
-        if (text) text.textContent = '⚠️ RUNTIME PROTECTION OFFLINE (start.exe NOT RUNNING)';
+        if (text) text.textContent = '⚠️ RUNTIME PROTECTION OFFLINE (waiting for watchdog restart...)';
       }
       return false;
     }
   }
 
-  // Periodic health check every 2.5 seconds
+  // Periodic health watcher every 2.5 seconds
   setInterval(checkEngineHealth, 2500);
   setTimeout(checkEngineHealth, 300);
+  setTimeout(() => {
+    try {
+      const pendingRetry = sessionStorage.getItem('octopus_auto_retry_suite');
+      if (pendingRetry) {
+        sessionStorage.removeItem('octopus_auto_retry_suite');
+        appendTerminal(`[WATCHER] Session auto-recovered after backend restart; resuming suite '${pendingRetry}'...`, 'info');
+        runSuite(pendingRetry);
+      }
+    } catch (_) {}
+  }, 900);
 
   function runSelectedSuite() {
     try {
@@ -5250,23 +5321,33 @@ with urllib.request.urlopen(req) as resp:
     currentRunningSuite = suiteName;
 
     try {
-      // Pre-flight check: verify start.exe is actively responding
+      // Pre-flight check: verify start.exe is actively responding (with watchdog recovery wait)
       let isOnline = false;
       let isAuthError = false;
-      try {
-        const pingRes = await fetchWithTimeout('/api/status', {}, 2000);
-        if (pingRes.ok) {
-          isOnline = true;
-        } else if (pingRes.status === 401) {
-          isAuthError = true;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const pingRes = await fetchWithTimeout('/api/status', {}, 2000);
+          if (pingRes.ok) {
+            isOnline = true;
+            isAuthError = false;
+            break;
+          } else if (pingRes.status === 401) {
+            isAuthError = true;
+            break;
+          }
+        } catch (_) {
+          // Wait briefly in case watchdog is restarting start.exe
+          const recovered = await waitForBackendRecovery(3000);
+          if (!recovered && attempt === 2) {
+            isOnline = false;
+          }
         }
-      } catch (_) {
-        // If fetch timed out under heavy load, still proceed since the web client is connected
-        isOnline = true;
       }
       if (isAuthError) {
-        handleRunError('Authentication Required: Dashboard session is unauthenticated (HTTP 401). Please access via the bootstrap URL from your terminal / logs/dashboard_url.txt, or enter your operator token.');
-        promptForOperatorToken();
+        if (triggerSafeSessionRefresh(suiteName)) {
+          return;
+        }
+        handleRunError('Session expired after backend restart. Reloading to re-authenticate...');
         return;
       }
       if (!isOnline) {
@@ -5319,10 +5400,42 @@ with urllib.request.urlopen(req) as resp:
         }
       };
 
-      activeEventSource.onerror = function() {
+      activeEventSource.onerror = async function() {
         if (!completedNormally) {
+          if (activeEventSource) {
+            activeEventSource.close();
+            activeEventSource = null;
+          }
+          appendTerminal('[WATCHER] Connection interrupted — checking Agent Octopus watchdog recovery...', 'info');
+          const pStatus = document.getElementById('progress-status');
+          if (pStatus) {
+            pStatus.innerHTML = '🔄 <span style="color: #38bdf8; font-weight: 700;">Watcher reconnecting to Agent Octopus backend...</span>';
+          }
+          const recovered = await waitForBackendRecovery(12000);
+          if (recovered) {
+            // Check if session cookie rotated after watchdog restarted start.exe
+            let statusOk = false;
+            try {
+              const sRes = await fetchWithTimeout('/api/status', {}, 2000);
+              statusOk = sRes.ok;
+              if (sRes.status === 401 && totalCount === 0 && watcherAutoRetryCount < 1) {
+                watcherAutoRetryCount++;
+                if (triggerSafeSessionRefresh(suiteName)) {
+                  return;
+                }
+              }
+            } catch (_) {}
+            if (statusOk && totalCount === 0 && watcherAutoRetryCount < 1) {
+              watcherAutoRetryCount++;
+              appendTerminal('[WATCHER] Backend auto-recovered — automatically restarting suite...', 'info');
+              finishRun();
+              setTimeout(() => runSuite(suiteName), 300);
+              return;
+            }
+          }
           handleRunError('Test runner connection closed unexpectedly or start.exe is not running.');
         } else {
+          watcherAutoRetryCount = 0;
           appendTerminal('[STREAM] Connection closed cleanly.', 'info');
           finishRun();
         }

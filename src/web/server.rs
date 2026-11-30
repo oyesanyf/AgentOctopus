@@ -3742,8 +3742,10 @@ async fn handle_sse_test_stream(
         // =====================================================================
         // PHASE 1: Multi-Framework Adversarial Red-Teaming Matrix (Python)
         // =====================================================================
-        let mut py_cmd = Command::new("python");
+        let py_exe = resolve_python_executable();
+        let mut py_cmd = Command::new(&py_exe);
         py_cmd.arg("-u");
+        py_cmd.env("PYTHONUTF8", "1");
         py_cmd.env("PYTHONUNBUFFERED", "1");
         py_cmd.current_dir(&root);
 
@@ -3959,8 +3961,10 @@ async fn handle_sse_test_stream(
             }
         }
     } else if is_python {
-        let mut py_cmd = Command::new("python");
+        let py_exe = resolve_python_executable();
+        let mut py_cmd = Command::new(&py_exe);
         py_cmd.arg("-u");
+        py_cmd.env("PYTHONUTF8", "1");
         py_cmd.env("PYTHONUNBUFFERED", "1");
         py_cmd.current_dir(&root);
 
