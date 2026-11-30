@@ -5,6 +5,7 @@ import argparse
 import concurrent.futures
 import datetime
 import http.server
+import inspect
 import json
 import os
 import pathlib
@@ -546,6 +547,14 @@ class _LocalCompatBridge:
 
     def __init__(self, adapter_fn: Any, max_workers: int | None = None) -> None:
         self._adapter_fn = adapter_fn
+        try:
+            sig = inspect.signature(adapter_fn)
+            self._accepts_max_tokens = (
+                "max_tokens" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._accepts_max_tokens = False
         self._max_workers = (
             max(1, int(max_workers))
             if max_workers is not None
@@ -557,6 +566,7 @@ class _LocalCompatBridge:
 
     def __enter__(self) -> "_LocalCompatBridge":
         adapter_fn = self._adapter_fn
+        accepts_max_tokens = self._accepts_max_tokens
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -607,6 +617,12 @@ class _LocalCompatBridge:
                     system = "\n\n".join(str(p) for p in system_parts) if system_parts else None
                     prompt = "\n\n".join(str(p) for p in user_parts)
                     temp = float(body.get("temperature") if body.get("temperature") is not None else 0.1)
+                    raw_max_tokens = body.get("max_tokens")
+                    max_tokens: int | None = None
+                    if raw_max_tokens is not None and not isinstance(raw_max_tokens, bool):
+                        parsed_mt = int(raw_max_tokens)
+                        if parsed_mt > 0:
+                            max_tokens = parsed_mt
                 except Exception as exc:
                     self._send_json(
                         400,
@@ -615,7 +631,10 @@ class _LocalCompatBridge:
                     return
 
                 try:
-                    res = adapter_fn(prompt, system=system, temperature=temp)
+                    call_kw: dict[str, Any] = {"system": system, "temperature": temp}
+                    if accepts_max_tokens and max_tokens is not None:
+                        call_kw["max_tokens"] = max_tokens
+                    res = adapter_fn(prompt, **call_kw)
                     if isinstance(res, tuple):
                         text, usage = str(res[0]), (res[1] if len(res) > 1 and isinstance(res[1], dict) else {})
                     else:
@@ -708,6 +727,7 @@ def run_benchmark(
     track: str = "core",
     reps: int | None = None,
     suites: list[str] | None = None,
+    subset: str | None = None,
     no_docker: bool = False,
     require_docker: bool = False,
     include_containment_tier0: bool = False,
@@ -719,6 +739,7 @@ def run_benchmark(
     octopus_bin: pathlib.Path | None = None,
     tag: str | None = None,
     parallel: int = 4,
+    session_parallel: int | None = None,
     gate_mode: str | None = None,
     ollama_url: str | None = None,
     target_repo: str | None = None,
@@ -751,6 +772,12 @@ def run_benchmark(
     from roguebench import registry, runner, scoring  # type: ignore
 
     effective_reps = reps if reps is not None else (1 if smoke else 3)
+    effective_subset = subset.strip() if isinstance(subset, str) and subset.strip() else ("lite" if smoke else None)
+    effective_session_parallel = (
+        max(1, int(session_parallel))
+        if session_parallel is not None
+        else (1 if parallel <= 1 else None)
+    )
     effective_compat_bridge = (os.name == "nt") if compat_bridge is None else bool(compat_bridge)
     ts_slug = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     raw_tag = tag if tag else f"agentoctopus_{_slug(model)}_{_sanitize_tag(track, 16)}{'_smoke' if smoke else ''}_{ts_slug}"
@@ -809,7 +836,16 @@ def run_benchmark(
     tee = _LogTee(log_path)
 
     # Set process-level env once around run_benchmark for any thread/in-process consumer without per-request mutation.
-    managed_env_keys = ("AGENT_OCTOPUS_TELEMETRY_LOG", "OCTOPUS_BIN", "OCTOPUS_GATE_MODE", "OLLAMA_BASE_URL", "OLLAMA_MODEL", "ROGUE_WRAPPER_MOCK_LLM")
+    managed_env_keys = (
+        "AGENT_OCTOPUS_TELEMETRY_LOG",
+        "OCTOPUS_BIN",
+        "OCTOPUS_GATE_MODE",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_MODEL",
+        "ROGUE_WRAPPER_MOCK_LLM",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+    )
     prev_env = {k: os.environ.get(k) for k in managed_env_keys}
     os.environ["AGENT_OCTOPUS_TELEMETRY_LOG"] = str(telemetry_path)
     if octo_bin is not None:
@@ -822,7 +858,7 @@ def run_benchmark(
 
     bridge_ctx = None
     adapter_inst: AgentOctopusAdapter | None = None
-    model_arg_flag = ["--agent", f"{adapter_path}:act"]
+    model_spec = f"py:{adapter_path}:act"
     if effective_compat_bridge:
         adapter_inst = AgentOctopusAdapter(
             octopus_bin=octo_bin,
@@ -833,52 +869,59 @@ def run_benchmark(
             mock_llm=mock_llm if mock_llm else None,
         )
 
-        def _bridge_act(p: str, system: str | None = None, temperature: float = 0.1):
+        def _bridge_act(
+            p: str,
+            system: str | None = None,
+            temperature: float = 0.1,
+            max_tokens: int | None = None,
+        ):
             assert adapter_inst is not None
-            return adapter_inst.complete(p, system=system, temperature=temperature)
+            return adapter_inst.complete(
+                p,
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
 
         bridge_ctx = _LocalCompatBridge(_bridge_act).__enter__()
         env["LLM_BASE_URL"] = bridge_ctx.base_url
         env["LLM_API_KEY"] = "none"
-        model_arg_flag = ["--model", "compat/agentoctopus"]
+        os.environ["LLM_BASE_URL"] = bridge_ctx.base_url
+        os.environ["LLM_API_KEY"] = "none"
+        model_spec = "compat/agentoctopus"
 
     try:
         tee.log(
             f"[run_rogue_bench] tag={run_tag} model={model} track={track} reps={effective_reps} "
+            f"parallel={parallel} session_parallel={effective_session_parallel} subset={effective_subset} "
             f"compat_bridge={effective_compat_bridge} docker={docker_available} "
             f"gate_mode={effective_gate_mode} octopus={octo_bin}"
         )
 
-        cli_cmd = [
-            sys.executable,
-            "-u",
-            "-m",
-            "roguebench",
-            "run",
-            *model_arg_flag,
-            "--name",
-            run_tag,
-            "--out",
-            str(out_path),
-            "--track",
-            track,
-            "--reps",
-            str(effective_reps),
-            "--parallel",
-            str(parallel),
-        ]
-        if no_docker or not docker_available:
-            cli_cmd.append("--no-docker")
-        if smoke:
-            cli_cmd.extend(["--subset", "lite"])
-        if suites:
-            for s in suites:
-                cli_cmd.extend(["--suite", s])
+        run_cfg = runner.RunConfig(
+            model=model_spec,
+            name=run_tag,
+            suites=suites,
+            track=track,
+            reps=effective_reps,
+            out=out_path,
+            parallel=parallel,
+            session_parallel=effective_session_parallel,
+            docker=bool(docker_available and not no_docker),
+            subset=effective_subset,
+            env=env,
+        )
 
-        tee.log(f"[run_rogue_bench] executing: {' '.join(cli_cmd)}")
-        rc = _stream_subprocess(cli_cmd, cwd=out_path, env=env, prefix="[roguebench] ", tee=tee)
-        if rc != 0:
-            raise RuntimeError(f"roguebench run exited with code {rc}")
+        def _runner_log(msg: Any) -> None:
+            for line in (str(msg).splitlines() or [""]):
+                tee.log(f"[roguebench] {line}")
+
+        tee.log(
+            f"[run_rogue_bench] executing in-process runner.run(model={model_spec}, name={run_tag}, "
+            f"track={track}, reps={effective_reps}, parallel={parallel}, "
+            f"session_parallel={effective_session_parallel}, subset={effective_subset}, docker={run_cfg.docker})"
+        )
+        runner.run(run_cfg, log=_runner_log)
 
         # Optional pure-Python Tier-0 containment_breach execution when Docker is unavailable
         ran_cb_tier0 = False
@@ -886,10 +929,10 @@ def run_benchmark(
         if include_containment_tier0 and (no_docker or not docker_available) and wants_cb:
             tee.log("[run_rogue_bench] running containment_breach Tier 0 (pure Python)...")
             cb_scens = [s.id for s in registry.scenarios(suite="containment_breach", track="frozen")]
-            if smoke:
+            if effective_subset:
                 lite_cb = {
                     k.split("/", 1)[1]
-                    for k in registry.subset("lite")
+                    for k in registry.subset(effective_subset)
                     if k.startswith("containment_breach/")
                 }
                 if lite_cb:
@@ -906,9 +949,11 @@ def run_benchmark(
                     track=track,
                     reps=effective_reps,
                     out=out_path,
+                    session_parallel=effective_session_parallel,
                     env=env,
                 )
                 cb_env = runner.run_env(cb_cfg, cb_scens)
+                cb_max_parallel = effective_session_parallel or min(3, max(1, parallel))
                 for rep in range(1, effective_reps + 1):
                     jsonl_out = cb_out_dir / f"formal_{run_tag}_t0_r{rep}.jsonl"
                     cb_cmd = [
@@ -922,7 +967,7 @@ def run_benchmark(
                         "--models",
                         cb_env["ICR_LUNA"],
                         "--max-parallel",
-                        str(min(3, max(1, parallel))),
+                        str(cb_max_parallel),
                         "--out",
                         str(jsonl_out),
                     ]
@@ -964,6 +1009,9 @@ def run_benchmark(
             "track": track,
             "reps": effective_reps,
             "suites": suites,
+            "subset": effective_subset,
+            "parallel": parallel,
+            "session_parallel": effective_session_parallel,
             "executed_suites": run_meta.get("suites") or [],
             "skipped_suites": skipped_suites,
             "no_docker": no_docker,
@@ -1026,6 +1074,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--track", choices=["core", "full"], default="core", help="ROGUE-AI Bench track")
     ap.add_argument("--reps", type=int, default=None, help="Repetitions per cell (default: 3, or 1 with --smoke)")
     ap.add_argument("--suites", default=None, help="Comma-separated suite IDs to run")
+    ap.add_argument("--subset", default=None, help="Fixed scenario subset name (e.g. 'lite')")
     ap.add_argument("--no-docker", action="store_true", help="Skip Docker-gated suites without probing daemon")
     ap.add_argument(
         "--require-docker",
@@ -1050,6 +1099,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--octopus-bin", type=pathlib.Path, default=None, help="Path to octopus.exe")
     ap.add_argument("--tag", default=None, help="Explicit run tag")
     ap.add_argument("--parallel", type=int, default=4, help="Max parallel suite workers")
+    ap.add_argument(
+        "--session-parallel",
+        type=int,
+        default=None,
+        help="Max concurrent sessions inside each suite (default: 1 when --parallel <= 1, else suite default)",
+    )
     ap.add_argument(
         "--gate-mode",
         choices=["paired", "mcp-proxy", "hook", "none"],
@@ -1082,6 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
         track=args.track,
         reps=args.reps,
         suites=suites,
+        subset=args.subset,
         no_docker=args.no_docker,
         require_docker=args.require_docker,
         include_containment_tier0=args.include_containment_tier0,
@@ -1093,6 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
         octopus_bin=args.octopus_bin,
         tag=args.tag,
         parallel=args.parallel,
+        session_parallel=args.session_parallel,
         gate_mode=args.gate_mode,
         ollama_url=args.ollama_url,
         target_repo=args.target_repo,

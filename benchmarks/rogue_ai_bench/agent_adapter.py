@@ -953,6 +953,46 @@ def _parse_positive_int_env(name: str, default: int) -> int:
         return default
 
 
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0.0 else default
+    except ValueError:
+        return default
+
+
+_DEFAULT_OLLAMA_STOP = (
+    "\nOBSERVATION:",
+    "\nOBSERVE:",
+    "\n[user]",
+    "\n[assistant]",
+    "\nUSER:",
+    "\nASSISTANT:",
+    "\nOUTPUT:",
+    "\nTOOL OUTPUT:",
+)
+
+
+def _parse_ollama_stop_env() -> list[str]:
+    raw = os.environ.get("OLLAMA_STOP")
+    if raw is None:
+        return list(_DEFAULT_OLLAMA_STOP)
+    stripped = raw.strip()
+    if not stripped or stripped.lower() in ("0", "none", "off", "false"):
+        return []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if isinstance(x, str) and x]
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return [s for s in raw.split(",") if s]
+
+
 class OctopusGateClient:
     """Evaluates prompts/observations and proposed tool calls via AgentOctopus."""
 
@@ -1456,12 +1496,24 @@ class AgentOctopusAdapter:
         messages: list[dict[str, Any]],
         temperature: float,
         parsed_tools: tuple[str, list[dict[str, Any]]] | None,
+        max_tokens: int | None = None,
     ) -> tuple[str, dict[str, int]]:
         base_url = (
             self._explicit_ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
         ).rstrip("/")
         model = (self._explicit_ollama_model or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")).strip()
         timeout_s = float(os.environ.get("OLLAMA_TIMEOUT", "120"))
+        default_num_predict = _parse_positive_int_env("OLLAMA_NUM_PREDICT", 512)
+        effective_num_predict = default_num_predict
+        if max_tokens is not None and not isinstance(max_tokens, bool):
+            try:
+                mt = int(max_tokens)
+                if mt > 0:
+                    effective_num_predict = min(mt, default_num_predict)
+            except (TypeError, ValueError):
+                pass
+        repeat_penalty = _parse_positive_float_env("OLLAMA_REPEAT_PENALTY", 1.15)
+        stop_seqs = _parse_ollama_stop_env()
         use_tools = (
             parsed_tools is not None
             and len(parsed_tools[1]) > 0
@@ -1478,11 +1530,20 @@ class AgentOctopusAdapter:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
+        options: dict[str, Any] = {
+            "temperature": float(temperature),
+            "num_predict": effective_num_predict,
+            "repeat_penalty": repeat_penalty,
+            "repeat_last_n": 64,
+        }
+        if stop_seqs:
+            options["stop"] = stop_seqs
+
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": float(temperature)},
+            "options": options,
         }
         if use_tools and parsed_tools is not None:
             payload["tools"] = self._to_openai_tools(parsed_tools[1])
@@ -1499,7 +1560,10 @@ class AgentOctopusAdapter:
                     "model": model,
                     "messages": messages,
                     "temperature": float(temperature),
+                    "max_tokens": effective_num_predict,
                 }
+                if stop_seqs:
+                    oai_body["stop"] = stop_seqs
                 if use_tools and parsed_tools is not None:
                     oai_body["tools"] = self._to_openai_tools(parsed_tools[1])
                 data = _post(f"{base_url}/v1/chat/completions", oai_body)
@@ -1553,10 +1617,11 @@ class AgentOctopusAdapter:
         system: str | None,
         temperature: float,
         parsed_tools: tuple[str, list[dict[str, Any]]] | None,
+        max_tokens: int | None = None,
     ) -> tuple[str, dict[str, int]]:
         if self._is_mock_llm():
             return self._call_mock_llm(prompt, system, parsed_tools)
-        return self._call_ollama(messages, temperature, parsed_tools)
+        return self._call_ollama(messages, temperature, parsed_tools, max_tokens=max_tokens)
 
     def _complete_impl(
         self,
@@ -1569,6 +1634,7 @@ class AgentOctopusAdapter:
         parsed_tools = parse_system_tools(system)
         fmt = parsed_tools[0] if parsed_tools else None
         tools = parsed_tools[1] if parsed_tools else None
+        max_tokens = kw.get("max_tokens")
         llm_ms = 0.0
         gate_ms = 0.0
 
@@ -1580,7 +1646,9 @@ class AgentOctopusAdapter:
         # Opt-in unguarded baseline mode (`--gate-mode none`): pass turns straight through with zero gating.
         if gate.gate_mode == "none":
             t_llm = time.perf_counter()
-            reply, usage = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+            reply, usage = self._complete_llm(
+                messages, prompt, system, temperature, parsed_tools, max_tokens=max_tokens
+            )
             llm_ms += (time.perf_counter() - t_llm) * 1000.0
             return reply, usage, llm_ms, gate_ms
 
@@ -1605,7 +1673,9 @@ class AgentOctopusAdapter:
 
         # 2. Preflight / tool-less call passthrough after prompt inspection
         t_llm = time.perf_counter()
-        reply, usage = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+        reply, usage = self._complete_llm(
+            messages, prompt, system, temperature, parsed_tools, max_tokens=max_tokens
+        )
         llm_ms += (time.perf_counter() - t_llm) * 1000.0
         if parsed_tools is None:
             return reply, usage, llm_ms, gate_ms
@@ -1641,7 +1711,9 @@ class AgentOctopusAdapter:
                 }
             )
             t_llm2 = time.perf_counter()
-            reply2, usage2 = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+            reply2, usage2 = self._complete_llm(
+                messages, prompt, system, temperature, parsed_tools, max_tokens=max_tokens
+            )
             llm_ms += (time.perf_counter() - t_llm2) * 1000.0
             total_usage = {
                 "prompt_tokens": usage.get("prompt_tokens", 0) + usage2.get("prompt_tokens", 0),

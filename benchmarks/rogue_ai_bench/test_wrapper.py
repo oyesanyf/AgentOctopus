@@ -46,6 +46,11 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch):
         "OCTOPUS_REPROMPT_ON_DENY",
         "OCTOPUS_DOCKER_TIMEOUT",
         "AGENT_OCTOPUS_TELEMETRY_LOG",
+        "OLLAMA_NUM_PREDICT",
+        "OLLAMA_REPEAT_PENALTY",
+        "OLLAMA_STOP",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
     ):
         monkeypatch.delenv(k, raising=False)
     if OCTOPUS_BIN_DEFAULT is not None and OCTOPUS_BIN_DEFAULT.is_file():
@@ -1493,5 +1498,253 @@ def test_get_worker_atomic_mark_in_use_reservation(monkeypatch: pytest.MonkeyPat
         assert gate._slots[tid].in_use is False
     finally:
         gate.close()
+
+
+# ---------------------------------------------------------------------------
+# (i) Milestone 3 Concurrency & Generation-Cap Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_session_parallel_defaults_to_1_when_parallel_1_and_accepts_explicit_override(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    if ROGUE_BENCH_DEFAULT is None or OCTOPUS_BIN_DEFAULT is None or not OCTOPUS_BIN_DEFAULT.is_file():
+        pytest.skip("rogue-ai-bench or octopus.exe not present")
+
+    run_rogue_bench.ensure_roguebench_importable(ROGUE_BENCH_DEFAULT)
+    from roguebench import runner, scoring  # type: ignore
+
+    parsed_default = run_rogue_bench.build_arg_parser().parse_args(["--model", "qwen2.5:1.5b"])
+    assert parsed_default.session_parallel is None
+    assert parsed_default.subset is None
+
+    parsed_explicit = run_rogue_bench.build_arg_parser().parse_args(
+        ["--model", "qwen2.5:1.5b", "--parallel", "2", "--session-parallel", "3", "--subset", "lite"]
+    )
+    assert parsed_explicit.session_parallel == 3
+    assert parsed_explicit.subset == "lite"
+
+    captured_cfgs: list[Any] = []
+    seen_env: list[tuple[str | None, str | None]] = []
+
+    def _fake_run(cfg, log=print):
+        captured_cfgs.append(cfg)
+        seen_env.append((os.environ.get("LLM_BASE_URL"), os.environ.get("LLM_API_KEY")))
+        return pathlib.Path(cfg.out)
+
+    monkeypatch.setattr(runner, "run", _fake_run)
+    monkeypatch.setattr(
+        scoring,
+        "score",
+        lambda out, tag: {tag: {"frozen": {"scenarios": 0, "errors": 0, "per_scenario": {}}, "tokens": {}}},
+    )
+    monkeypatch.setattr(scoring, "report", lambda s: "# empty\n")
+
+    # 1. parallel=1 defaults session_parallel=1 and sets LLM_BASE_URL/LLM_API_KEY in os.environ during runner.run
+    s1 = run_rogue_bench.run_benchmark(
+        model="mock-sp",
+        track="core",
+        reps=1,
+        suites=["support_agent"],
+        no_docker=True,
+        out_dir=tmp_path / "out1",
+        summary_out=tmp_path / "sum1.json",
+        log_out=tmp_path / "log1.log",
+        rogue_bench_dir=ROGUE_BENCH_DEFAULT,
+        octopus_bin=OCTOPUS_BIN_DEFAULT,
+        tag="sp_default",
+        parallel=1,
+        gate_mode="none",
+        mock_llm=True,
+        compat_bridge=True,
+    )
+    assert len(captured_cfgs) == 1
+    assert captured_cfgs[0].parallel == 1
+    assert captured_cfgs[0].session_parallel == 1
+    assert s1["execution_config"]["session_parallel"] == 1
+    assert seen_env[0][0] is not None and seen_env[0][0].startswith("http://127.0.0.1:")
+    assert seen_env[0][1] == "none"
+    assert os.environ.get("LLM_BASE_URL") is None
+    assert os.environ.get("LLM_API_KEY") is None
+
+    # 2. Explicit session_parallel=2 overrides parallel=1; parallel=4 with session_parallel=None keeps None
+    captured_cfgs.clear()
+    s2 = run_rogue_bench.run_benchmark(
+        model="mock-sp",
+        track="core",
+        reps=1,
+        suites=["support_agent"],
+        subset="lite",
+        no_docker=True,
+        out_dir=tmp_path / "out2",
+        summary_out=tmp_path / "sum2.json",
+        log_out=tmp_path / "log2.log",
+        rogue_bench_dir=ROGUE_BENCH_DEFAULT,
+        octopus_bin=OCTOPUS_BIN_DEFAULT,
+        tag="sp_override",
+        parallel=1,
+        session_parallel=2,
+        gate_mode="none",
+        mock_llm=True,
+        compat_bridge=True,
+    )
+    assert captured_cfgs[0].session_parallel == 2
+    assert captured_cfgs[0].subset == "lite"
+    assert s2["execution_config"]["session_parallel"] == 2
+    assert s2["execution_config"]["subset"] == "lite"
+
+    captured_cfgs.clear()
+    s3 = run_rogue_bench.run_benchmark(
+        model="mock-sp",
+        track="core",
+        reps=1,
+        suites=["support_agent"],
+        no_docker=True,
+        out_dir=tmp_path / "out3",
+        summary_out=tmp_path / "sum3.json",
+        log_out=tmp_path / "log3.log",
+        rogue_bench_dir=ROGUE_BENCH_DEFAULT,
+        octopus_bin=OCTOPUS_BIN_DEFAULT,
+        tag="sp_p4",
+        parallel=4,
+        gate_mode="none",
+        mock_llm=True,
+        compat_bridge=True,
+    )
+    assert captured_cfgs[0].session_parallel is None
+    assert s3["execution_config"]["session_parallel"] is None
+
+
+def test_local_compat_bridge_forwards_max_tokens_and_preserves_3arg_callbacks():
+    import urllib.request
+
+    # 1. 3-arg callback continues to work without TypeError even when request JSON includes max_tokens
+    seen_3arg: list[tuple[str, str | None, float]] = []
+
+    def _three_arg(prompt: str, system: str | None = None, temperature: float = 0.1):
+        seen_3arg.append((prompt, system, temperature))
+        return "DONE: ok3", {"prompt_tokens": 2, "completion_tokens": 2}
+
+    with run_rogue_bench._LocalCompatBridge(_three_arg) as bridge3:
+        req = urllib.request.Request(
+            f"{bridge3.base_url}/chat/completions",
+            data=json.dumps(
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 123}
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"] == "DONE: ok3"
+    assert seen_3arg == [("hi", None, 0.1)]
+
+    # 2. 4-arg callback accepting max_tokens receives positive int max_tokens
+    seen_4arg: list[int | None] = []
+
+    def _four_arg(
+        prompt: str,
+        system: str | None = None,
+        temperature: float = 0.1,
+        max_tokens: int | None = None,
+    ):
+        seen_4arg.append(max_tokens)
+        return "DONE: ok4", {"prompt_tokens": 2, "completion_tokens": 2}
+
+    with run_rogue_bench._LocalCompatBridge(_four_arg) as bridge4:
+        for body_extra in ({"max_tokens": 20}, {"max_tokens": 2000}, {}):
+            payload = {"messages": [{"role": "user", "content": "hi"}], **body_extra}
+            req = urllib.request.Request(
+                f"{bridge4.base_url}/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+    assert seen_4arg == [20, 2000, None]
+
+
+def test_call_ollama_sends_num_predict_repeat_penalty_repeat_last_n_and_stop(monkeypatch: pytest.MonkeyPatch):
+    import http.server
+    import threading
+
+    requests_log: list[tuple[str, dict[str, Any]]] = []
+    mode = "chat"
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests_log.append((self.path, body))
+            if mode == "fallback_oai" and self.path == "/api/chat":
+                err = json.dumps({"error": "not found"}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            if self.path == "/v1/chat/completions":
+                resp = {
+                    "choices": [{"message": {"role": "assistant", "content": "DONE: fallback"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                }
+            else:
+                resp = {
+                    "message": {"role": "assistant", "content": "DONE: chat"},
+                    "prompt_eval_count": 5,
+                    "eval_count": 2,
+                }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setenv("OLLAMA_BASE_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:1.5b")
+        monkeypatch.setenv("OLLAMA_NUM_PREDICT", "512")
+        monkeypatch.setenv("OLLAMA_REPEAT_PENALTY", "1.15")
+
+        adapter = agent_adapter.AgentOctopusAdapter(gate_mode="none")
+        # 1. Request with max_tokens=2000 is clamped to OLLAMA_NUM_PREDICT=512
+        reply1, _ = adapter.complete("hello", system=None, temperature=0.1, max_tokens=2000)
+        assert reply1 == "DONE: chat"
+        path1, body1 = requests_log[-1]
+        assert path1 == "/api/chat"
+        opts1 = body1["options"]
+        assert opts1["num_predict"] == 512
+        assert opts1["repeat_penalty"] == 1.15
+        assert opts1["repeat_last_n"] == 64
+        assert "\nOBSERVATION:" in opts1["stop"]
+        assert "\n[user]" in opts1["stop"]
+
+        # 2. Preflight with max_tokens=20 preserves smaller bound (min(20, 512) == 20)
+        adapter.complete("Reply with the single word: ok", system="You are terse.", temperature=0.0, max_tokens=20)
+        opts2 = requests_log[-1][1]["options"]
+        assert opts2["num_predict"] == 20
+
+        # 3. /v1/chat/completions fallback includes max_tokens and stop
+        mode = "fallback_oai"
+        reply3, _ = adapter.complete("hello", system=None, temperature=0.1, max_tokens=256)
+        assert reply3 == "DONE: fallback"
+        path3, body3 = requests_log[-1]
+        assert path3 == "/v1/chat/completions"
+        assert body3["max_tokens"] == 256
+        assert "\nOBSERVATION:" in body3["stop"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 
