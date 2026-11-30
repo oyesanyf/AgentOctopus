@@ -5122,6 +5122,23 @@ with urllib.request.urlopen(req) as resp:
     }
   }
 
+  function promptForOperatorToken() {
+    const entered = window.prompt(
+      "🔒 Agent Octopus Operator Authentication Required\n\n" +
+      "The dashboard requires an operator token or bootstrap nonce to execute tests.\n" +
+      "You can find this in logs/.octopus_operator_token or in the start.exe console output.\n\n" +
+      "Please enter your operator token or bootstrap nonce:"
+    );
+    if (entered && entered.trim()) {
+      const tok = entered.trim();
+      if (window.__octopusSetToken) {
+        window.__octopusSetToken(tok);
+      }
+      window.location.href = window.location.pathname + '?token=' + encodeURIComponent(tok);
+    }
+  }
+  window.promptForOperatorToken = promptForOperatorToken;
+
   let completedNormally = false;
   let healthFailures = 0;
 
@@ -5136,6 +5153,10 @@ with urllib.request.urlopen(req) as resp:
         healthFailures = 0;
         if (badge) badge.classList.remove('offline');
         if (text) text.textContent = '🛡️ RUNTIME PROTECTION IS RUNNING (24/7 ACTIVE)';
+      } else if (res.status === 401) {
+        if (badge) badge.classList.add('offline');
+        if (text) text.innerHTML = '🔒 DASHBOARD LOCKED &mdash; <a href="javascript:void(0)" onclick="promptForOperatorToken()" style="color:#38bdf8;text-decoration:underline;cursor:pointer;">Click to Authenticate</a>';
+      }
         
         try {
           const data = await res.json();
@@ -5231,15 +5252,25 @@ with urllib.request.urlopen(req) as resp:
     try {
       // Pre-flight check: verify start.exe is actively responding
       let isOnline = false;
+      let isAuthError = false;
       try {
         const pingRes = await fetchWithTimeout('/api/status', {}, 2000);
-        if (pingRes.ok) isOnline = true;
+        if (pingRes.ok) {
+          isOnline = true;
+        } else if (pingRes.status === 401) {
+          isAuthError = true;
+        }
       } catch (_) {
         // If fetch timed out under heavy load, still proceed since the web client is connected
         isOnline = true;
       }
+      if (isAuthError) {
+        handleRunError('Authentication Required: Dashboard session is unauthenticated (HTTP 401). Please access via the bootstrap URL from your terminal / logs/dashboard_url.txt, or enter your operator token.');
+        promptForOperatorToken();
+        return;
+      }
       if (!isOnline) {
-        handleRunError('Cannot execute tests: Agent Octopus backend (start.exe) is NOT responding on http://127.0.0.1:5005!');
+        handleRunError('Cannot execute tests: Agent Octopus backend (start.exe) is NOT responding on ' + window.location.origin + '!');
         return;
       }
 

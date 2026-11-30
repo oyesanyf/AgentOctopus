@@ -246,10 +246,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let addr = format!("127.0.0.1:{}", selected_port);
-    let dashboard_url = format!("http://127.0.0.1:{}", selected_port);
+    let fallback_port = selected_port;
+    let bootstrap_nonce = agent_octopus::web::request_guard::issue_bootstrap_nonce();
+    let operator_token = agent_octopus::web::request_guard::dashboard_token();
+    let bootstrap_url = format!("http://127.0.0.1:{}/?bootstrap={}", selected_port, bootstrap_nonce);
+    let token_url = format!("http://127.0.0.1:{}/?token={}", selected_port, operator_token);
+    let direct_url = format!("http://127.0.0.1:{}", selected_port);
+
+    let _ = std::fs::create_dir_all("logs");
+    let _ = std::fs::write("logs/dashboard_url.txt", format!("{}\n{}\n{}\n", bootstrap_url, token_url, direct_url));
+    let _ = std::fs::write("logs/active_port.txt", selected_port.to_string());
 
     if console_requested {
-        println!("  [+] Web Dashboard URL: {}", dashboard_url);
+        println!("  [+] Web Dashboard URL: {}", bootstrap_url);
+        println!("  [+] Token Auth URL:    {}", token_url);
+        println!("  [+] Loopback Origin:   {}", direct_url);
+        println!("  [+] Operator Token:    {}", operator_token);
         if !no_browser_cli {
             println!("  [+] Launching your web browser...");
         }
@@ -262,8 +274,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Wait until the loopback Web UI TCP listener is actually accepting connections before
     // opening the user's default browser (prevents ERR_CONNECTION_REFUSED during cold starts
     // such as right after an MSI installation). Never spawns any cmd.exe shell window.
-    let fallback_port = selected_port;
-    let bootstrap_nonce = agent_octopus::web::request_guard::issue_bootstrap_nonce();
+    let browser_bootstrap_nonce = bootstrap_nonce.clone();
     tokio::spawn(async move {
         if no_browser_cli
             || std::env::var("OCTOPUS_NO_BROWSER").is_ok()
@@ -294,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let url_for_browser = format!(
                 "http://127.0.0.1:{}/?bootstrap={}",
-                active_port, bootstrap_nonce
+                active_port, browser_bootstrap_nonce
             );
             #[cfg(target_os = "windows")]
             {

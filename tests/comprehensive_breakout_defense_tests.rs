@@ -582,6 +582,19 @@ fn test_ao_find_05_dashboard_html_token_scraping_blocked_and_single_use_bootstra
         Err(GuardRejection::Unauthorized),
         "Session CSRF token without matching HttpOnly session cookie must be rejected"
     );
+
+    // 5C. Direct operator token in query (`?token=<tok>`) also mints an authenticated session
+    let token_query = format!("token={}", dashboard_token());
+    let token_get = GuardRequest {
+        method: "GET",
+        path: "/",
+        query: &token_query,
+        headers: "GET / HTTP/1.1\r\nHost: 127.0.0.1:5005\r\n",
+        local_port: 5005,
+    };
+    let (direct_csrf, direct_cookie) = resolve_index_session_token(&token_get);
+    assert_eq!(direct_csrf.len(), 64, "Direct token must mint session CSRF token");
+    assert!(direct_cookie.is_some(), "Direct token must issue Set-Cookie header");
 }
 
 // ============================================================================

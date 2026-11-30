@@ -214,7 +214,7 @@ pub fn resolve_index_session_token(req: &GuardRequest<'_>) -> (String, Option<St
         }
     }
 
-    // 2. Check single-use bootstrap nonce in query (`?bootstrap=<nonce>`) or authoritative header
+    // 2. Check single-use bootstrap nonce in query (`?bootstrap=<nonce>`), direct operator token (`?token=<tok>`), or authoritative header
     let bootstrap_ok = if let Some(presented_nonce) = query_param(req.query, "bootstrap") {
         if !presented_nonce.is_empty() {
             if let Ok(mut guard) = bootstrap_nonce_store().lock() {
@@ -234,6 +234,8 @@ pub fn resolve_index_session_token(req: &GuardRequest<'_>) -> (String, Option<St
         } else {
             false
         }
+    } else if let Some(presented_tok) = query_param(req.query, "token") {
+        !presented_tok.is_empty() && constant_time_str_eq(presented_tok, dashboard_token())
     } else if let Some(hdr_tok) = header_value(req.headers, TOKEN_HEADER) {
         !hdr_tok.is_empty() && constant_time_str_eq(hdr_tok, dashboard_token())
     } else {
@@ -460,12 +462,15 @@ pub fn inject_token_into_index(index_html: &str, token: &str) -> String {
             "<meta name=\"octopus-token\" content=\"{}\">",
             "<script>(function(){{",
             "var t=document.querySelector('meta[name=\"octopus-token\"]').content;",
+            "if(!t){{try{{t=sessionStorage.getItem('octopus_token')||localStorage.getItem('octopus_token')||'';}}catch(e){{}}}}",
+            "if(t){{try{{sessionStorage.setItem('octopus_token',t);localStorage.setItem('octopus_token',t);}}catch(e){{}}}}",
+            "window.__octopusSetToken=function(tok){{if(tok){{t=tok;try{{sessionStorage.setItem('octopus_token',tok);localStorage.setItem('octopus_token',tok);}}catch(e){{}}}}}};",
             "var of=window.fetch;",
             "window.fetch=function(i,o){{o=Object.assign({{}},o||{{}});",
             "var h=new Headers(o.headers||((typeof Request!=='undefined'&&i instanceof Request)?i.headers:undefined));",
-            "h.set('X-Octopus-Token',t);o.headers=h;return of.call(this,i,o);}};",
+            "if(t){{h.set('X-Octopus-Token',t);}}o.headers=h;return of.call(this,i,o);}};",
             "var OE=window.EventSource;if(OE){{var W=function(u,c){{var x=new URL(u,location.href);",
-            "if(x.origin===location.origin){{x.searchParams.set('token',t);}}return new OE(x.toString(),c);}};",
+            "if(x.origin===location.origin&&t){{x.searchParams.set('token',t);}}return new OE(x.toString(),c);}};",
             "W.prototype=OE.prototype;W.CONNECTING=0;W.OPEN=1;W.CLOSED=2;window.EventSource=W;}}",
             "}})();</script>"
         ),
