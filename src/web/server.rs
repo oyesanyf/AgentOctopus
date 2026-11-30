@@ -43,13 +43,13 @@ use super::api::{
     handle_research_schedule_get, handle_research_schedule_update, handle_research_search,
     handle_research_status, handle_research_validate, handle_research_verify_accuracy,
     handle_resilience_metrics, handle_rl_defense_latest_cycle, handle_rl_defense_status,
-    handle_rl_defense_train_cycle, handle_rl_evaluate_action, handle_runtime_activity_stream,
-    handle_sentinel_reset_lockdown, handle_sentinel_simulate_breach,
-    handle_session_bootstrap_nonce, handle_siquery_edr_status, handle_siquery_protect_sweep,
-    handle_siquery_query, handle_siquery_tables, handle_status, handle_update_egress_domains,
-    handle_validate_sisyphean, handle_vassilev_proof, is_kernel_scan_disabled,
-    resolve_kernel_scan_initial_delay_secs, resolve_kernel_scan_interval_secs, KernelScanSummary,
-    WebState,
+    handle_rl_defense_train_cycle, handle_rl_evaluate_action, handle_rogue_bench_log,
+    handle_rogue_bench_summary, handle_runtime_activity_stream, handle_sentinel_reset_lockdown,
+    handle_sentinel_simulate_breach, handle_session_bootstrap_nonce, handle_siquery_edr_status,
+    handle_siquery_protect_sweep, handle_siquery_query, handle_siquery_tables, handle_status,
+    handle_update_egress_domains, handle_validate_sisyphean, handle_vassilev_proof,
+    is_kernel_scan_disabled, resolve_kernel_scan_initial_delay_secs,
+    resolve_kernel_scan_interval_secs, KernelScanSummary, WebState, ROGUE_BENCH_MAX_SUMMARY_BYTES,
 };
 use super::static_files::INDEX_HTML;
 use super::strict_http::{validate_complete_body, validate_header};
@@ -1021,6 +1021,47 @@ async fn handle_connection(
                 json_body
             );
             stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/rogue-bench/summary") => {
+            let root = resolve_workspace_root();
+            let (status_code, json_body) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_rogue_bench_summary(&root)
+                })) {
+                    Ok(body) => ("200 OK", body),
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        api_error_payload(
+                            "INTERNAL_SERVER_ERROR",
+                            "Internal fault in /api/rogue-bench/summary",
+                        ),
+                    ),
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/rogue-bench/log") => {
+            let root = resolve_workspace_root();
+            let sanitized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_rogue_bench_log(&root)
+            }))
+            .unwrap_or_else(|_| {
+                "(Internal fault reading ROGUE-AI Bench execution log.)".to_string()
+            });
+            let content = sanitized.into_bytes();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"rogue_bench_execution.log\"\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                content.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&content).await?;
         }
 
         ("GET", "/api/download-run-log") => {
@@ -3510,6 +3551,53 @@ async fn stream_command_output(
     Ok(is_success)
 }
 
+fn resolve_workspace_root() -> std::path::PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    if exe_dir.ends_with("target/release")
+        || exe_dir.ends_with("target\\release")
+        || exe_dir.ends_with("target/debug")
+        || exe_dir.ends_with("target\\debug")
+    {
+        exe_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or(&exe_dir)
+            .to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    }
+}
+
+fn resolve_python_executable() -> String {
+    if let Ok(env_py) = std::env::var("PYTHON_EXE") {
+        let trimmed = env_py.trim();
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            return trimmed.to_string();
+        }
+    }
+    if cfg!(windows) {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let candidates = [
+                format!("{local_app_data}\\Python\\pythoncore-3.14-64\\python.exe"),
+                format!("{local_app_data}\\Programs\\Python\\Python313\\python.exe"),
+                format!("{local_app_data}\\Programs\\Python\\Python312\\python.exe"),
+                format!("{local_app_data}\\Programs\\Python\\Python311\\python.exe"),
+            ];
+            for cand in candidates {
+                if std::path::Path::new(&cand).is_file() {
+                    return cand;
+                }
+            }
+        }
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    }
+}
+
 /// Streams live test output and test progression to the browser using Server-Sent Events (SSE).
 async fn handle_sse_test_stream(
     stream: &mut TcpStream,
@@ -3548,6 +3636,7 @@ async fn handle_sse_test_stream(
         "collusion",
     ];
     let is_all = suite_name == "all";
+    let is_rogue_bench = suite_name == "rogue_ai_bench" || suite_name == "rogue_ai_bench_smoke";
     let is_python = is_all || python_suites.contains(&suite_name);
     let is_strix = suite_name == "strix_llm_adversarial"
         || suite_name == "adversarial"
@@ -3556,6 +3645,9 @@ async fn handle_sse_test_stream(
 
     let estimated_total = match suite_name {
         "all" => 2250,
+        "rogue_ai_bench" => 110,
+        "rogue_ai_bench_smoke" => 10,
+        "lean_formal_coupling_tests" => 17,
         "strix_llm_adversarial" | "adversarial" | "multi_framework" => 2110,
         "pyrit" => 600,
         "garak" => 35,
@@ -3602,6 +3694,11 @@ async fn handle_sse_test_stream(
     // Send initial status event with robust serde JSON
     let spawn_msg = if is_all {
         format!("[SPAWN] Starting Unified Policy 'ALL' - Executing Complete Test Matrix Across All 19 Frameworks & 13 Perimeters (Phase 1) followed by Native Rust Integration Test Matrix (Phase 2)...")
+    } else if is_rogue_bench {
+        format!(
+            "[SPAWN] Starting ROGUE-AI Bench ({}) routing tool calls through AgentOctopus capability & CAGE gates...",
+            suite_name
+        )
     } else if is_pyrit {
         format!("[SPAWN] Starting Microsoft PyRIT AI Red-Teaming & Risk Suite (600 variations)...")
     } else if is_strix {
@@ -3628,23 +3725,7 @@ async fn handle_sse_test_stream(
     stream.write_all(init_event.as_bytes()).await?;
     stream.flush().await?;
 
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let root = if exe_dir.ends_with("target/release")
-        || exe_dir.ends_with("target\\release")
-        || exe_dir.ends_with("target/debug")
-        || exe_dir.ends_with("target\\debug")
-    {
-        exe_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(&exe_dir)
-            .to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-    };
+    let root = resolve_workspace_root();
 
     let mut passed = 0;
     let mut failed = 0;
@@ -3764,6 +3845,111 @@ async fn handle_sse_test_stream(
         );
         let _ = stream.write_all(lib_event.as_bytes()).await;
         let _ = stream.flush().await;
+    } else if is_rogue_bench {
+        let runner_path = root
+            .join("benchmarks")
+            .join("rogue_ai_bench")
+            .join("run_rogue_bench.py");
+        let summary_path = root
+            .join("benchmarks")
+            .join("rogue_ai_bench")
+            .join("results")
+            .join("latest_summary.json");
+        let runner_valid = std::fs::symlink_metadata(&runner_path)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !runner_valid {
+            let err_event = format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "type": "error",
+                    "line": "[ROGUE-BENCH] Runner script benchmarks/rogue_ai_bench/run_rogue_bench.py is not installed yet (or is not a regular file)."
+                })
+            );
+            let _ = stream.write_all(err_event.as_bytes()).await;
+            let _ = stream.flush().await;
+            return Ok(());
+        }
+
+        let py_exe = resolve_python_executable();
+        let model_tag = std::env::var("OCTOPUS_ROGUE_BENCH_MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "qwen2.5:3b".to_string());
+        let reps_arg = std::env::var("OCTOPUS_ROGUE_BENCH_REPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| (1..=20).contains(&n))
+            .unwrap_or(3)
+            .to_string();
+
+        let mut rb_cmd = Command::new(&py_exe);
+        rb_cmd.current_dir(&root);
+        rb_cmd.env("PYTHONUTF8", "1");
+        rb_cmd.env("PYTHONUNBUFFERED", "1");
+        rb_cmd.arg("-u");
+        rb_cmd.arg(&runner_path);
+        rb_cmd.args([
+            "--model",
+            &model_tag,
+            "--track",
+            "core",
+            "--include-containment-tier0",
+        ]);
+        rb_cmd.arg("--summary-out");
+        rb_cmd.arg(&summary_path);
+        if suite_name == "rogue_ai_bench_smoke" {
+            rb_cmd.arg("--smoke");
+        } else {
+            rb_cmd.args(["--reps", &reps_arg]);
+        }
+
+        let run_ok = stream_command_output(
+            stream,
+            rb_cmd,
+            true,
+            suite_name,
+            estimated_total,
+            &mut passed,
+            &mut failed,
+            state,
+        )
+        .await
+        .unwrap_or(false);
+
+        if passed == 0 && failed == 0 {
+            let summary_ok = std::fs::symlink_metadata(&summary_path)
+                .map(|m| {
+                    m.is_file()
+                        && !m.file_type().is_symlink()
+                        && (m.len() as usize) <= ROGUE_BENCH_MAX_SUMMARY_BYTES
+                })
+                .unwrap_or(false);
+            if summary_ok {
+                if let Ok(raw) = std::fs::read_to_string(&summary_path) {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        let scored = parsed
+                            .pointer("/overall/scenarios_scored")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        let errs = parsed
+                            .pointer("/overall/errors")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        if scored > 0 || errs > 0 {
+                            passed = scored;
+                            failed = errs;
+                        } else if run_ok {
+                            passed = 1;
+                        }
+                    }
+                } else if run_ok {
+                    passed = 1;
+                }
+            } else if run_ok {
+                passed = 1;
+            }
+        }
     } else if is_python {
         let mut py_cmd = Command::new("python");
         py_cmd.arg("-u");
@@ -3834,6 +4020,7 @@ async fn handle_sse_test_stream(
             "comprehensive_breakout_defense_tests" => "comprehensive_breakout_defense_tests",
             "agentmesh_integration_tests" => "agentmesh_integration_tests",
             "agentmesh_m1_adversarial_stress_tests" => "agentmesh_m1_adversarial_stress_tests",
+            "lean_formal_coupling_tests" => "lean_formal_coupling_tests",
             _ => {
                 let err_event = format!(
                     "data: {}\n\n",

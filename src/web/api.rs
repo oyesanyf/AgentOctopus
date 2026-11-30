@@ -588,6 +588,183 @@ pub fn handle_live_tests(state: &WebState, since_id: usize) -> String {
     json_val.to_string()
 }
 
+/// Hard fail-closed byte ceiling for reading `latest_summary.json` from disk (4 MiB).
+pub const ROGUE_BENCH_MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads the canonical ROGUE-AI Bench summary report (`benchmarks/rogue_ai_bench/results/latest_summary.json`)
+/// and runner availability from `root` with strict symlink and file-size bounds.
+pub fn handle_rogue_bench_summary(root: &std::path::Path) -> String {
+    let runner_rel = "benchmarks/rogue_ai_bench/run_rogue_bench.py";
+    let summary_rel = "benchmarks/rogue_ai_bench/results/latest_summary.json";
+    let log_rel = "benchmarks/rogue_ai_bench/logs/rogue_bench_execution.log";
+
+    let runner_path = root
+        .join("benchmarks")
+        .join("rogue_ai_bench")
+        .join("run_rogue_bench.py");
+    let summary_path = root
+        .join("benchmarks")
+        .join("rogue_ai_bench")
+        .join("results")
+        .join("latest_summary.json");
+    let log_path = root
+        .join("benchmarks")
+        .join("rogue_ai_bench")
+        .join("logs")
+        .join("rogue_bench_execution.log");
+
+    let runner_available = std::fs::symlink_metadata(&runner_path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let log_available = std::fs::symlink_metadata(&log_path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    match std::fs::symlink_metadata(&summary_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return json!({
+                    "status": "error",
+                    "runner_available": runner_available,
+                    "summary_available": false,
+                    "log_available": log_available,
+                    "runner_path": runner_rel,
+                    "summary_path": summary_rel,
+                    "log_path": log_rel,
+                    "error": "Refusing to read symlink or non-regular ROGUE-AI Bench summary file",
+                    "summary": serde_json::Value::Null
+                })
+                .to_string();
+            }
+            if meta.len() as usize > ROGUE_BENCH_MAX_SUMMARY_BYTES {
+                return json!({
+                    "status": "error",
+                    "runner_available": runner_available,
+                    "summary_available": false,
+                    "log_available": log_available,
+                    "runner_path": runner_rel,
+                    "summary_path": summary_rel,
+                    "log_path": log_rel,
+                    "error": format!(
+                        "ROGUE-AI Bench summary exceeds {} byte safety cap",
+                        ROGUE_BENCH_MAX_SUMMARY_BYTES
+                    ),
+                    "summary": serde_json::Value::Null
+                })
+                .to_string();
+            }
+            match std::fs::read_to_string(&summary_path) {
+                Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(parsed) => json!({
+                        "status": "results_loaded",
+                        "runner_available": runner_available,
+                        "summary_available": true,
+                        "log_available": log_available,
+                        "runner_path": runner_rel,
+                        "summary_path": summary_rel,
+                        "log_path": log_rel,
+                        "summary": parsed
+                    })
+                    .to_string(),
+                    Err(e) => json!({
+                        "status": "parse_error",
+                        "runner_available": runner_available,
+                        "summary_available": false,
+                        "log_available": log_available,
+                        "runner_path": runner_rel,
+                        "summary_path": summary_rel,
+                        "log_path": log_rel,
+                        "error": format!("Invalid ROGUE-AI Bench summary JSON: {}", e),
+                        "summary": serde_json::Value::Null
+                    })
+                    .to_string(),
+                },
+                Err(e) => json!({
+                    "status": "error",
+                    "runner_available": runner_available,
+                    "summary_available": false,
+                    "log_available": log_available,
+                    "runner_path": runner_rel,
+                    "summary_path": summary_rel,
+                    "log_path": log_rel,
+                    "error": format!("Failed to read ROGUE-AI Bench summary: {}", e),
+                    "summary": serde_json::Value::Null
+                })
+                .to_string(),
+            }
+        }
+        Err(_) => json!({
+            "status": if runner_available { "ready" } else { "pending_runner" },
+            "runner_available": runner_available,
+            "summary_available": false,
+            "log_available": log_available,
+            "runner_path": runner_rel,
+            "summary_path": summary_rel,
+            "log_path": log_rel,
+            "summary": serde_json::Value::Null
+        })
+        .to_string(),
+    }
+}
+
+/// Hard fail-closed byte ceiling for reading `rogue_bench_execution.log` from disk (4 MiB).
+pub const ROGUE_BENCH_MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads and sanitizes `benchmarks/rogue_ai_bench/logs/rogue_bench_execution.log`
+/// with symlink refusal and bounded tail reading for oversized logs.
+pub fn handle_rogue_bench_log(root: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let log_path = root
+        .join("benchmarks")
+        .join("rogue_ai_bench")
+        .join("logs")
+        .join("rogue_bench_execution.log");
+
+    let raw_str = match std::fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                "(Refusing to read symlink or non-regular ROGUE-AI Bench execution log.)"
+                    .to_string()
+            } else if meta.len() as usize <= ROGUE_BENCH_MAX_LOG_BYTES {
+                std::fs::read_to_string(&log_path).unwrap_or_else(|_| {
+                    "(Failed to read ROGUE-AI Bench execution log from disk.)".to_string()
+                })
+            } else {
+                match std::fs::File::open(&log_path) {
+                    Ok(mut file) => {
+                        let start = meta.len().saturating_sub(ROGUE_BENCH_MAX_LOG_BYTES as u64);
+                        if file.seek(SeekFrom::Start(start)).is_ok() {
+                            let mut buf = Vec::with_capacity(ROGUE_BENCH_MAX_LOG_BYTES);
+                            if file
+                                .take(ROGUE_BENCH_MAX_LOG_BYTES as u64)
+                                .read_to_end(&mut buf)
+                                .is_ok()
+                            {
+                                format!(
+                                    "[TRUNCATED TO LAST {} BYTES OF {} BYTE LOG]\n{}",
+                                    buf.len(),
+                                    meta.len(),
+                                    String::from_utf8_lossy(&buf)
+                                )
+                            } else {
+                                "(Failed to read ROGUE-AI Bench execution log tail.)".to_string()
+                            }
+                        } else {
+                            "(Failed to seek ROGUE-AI Bench execution log.)".to_string()
+                        }
+                    }
+                    Err(_) => "(Failed to open ROGUE-AI Bench execution log.)".to_string(),
+                }
+            }
+        }
+        Err(_) => "(No ROGUE-AI Bench execution log found on disk yet. Run ROGUE-AI Bench first.)"
+            .to_string(),
+    };
+
+    crate::security::LogSanitizer::sanitize_text(&raw_str)
+}
+
 pub async fn handle_evaluate_cedar(state: &WebState, body: &str) -> Result<String, String> {
     let req: EvaluateCedarRequest = serde_json::from_str(body)
         .map_err(|e| json_error_payload("INVALID_JSON", &format!("Invalid JSON request: {}", e)))?;

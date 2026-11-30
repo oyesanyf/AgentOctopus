@@ -1153,6 +1153,9 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <label style="display: block; font-size: 0.8rem; font-weight: 600; color: var(--text-muted); margin-bottom: 0.35rem;">SELECT SPECIFIC TEST SUITE</label>
           <select id="suite-selector">
             <option value="all" selected style="font-weight: 800; color: #38bdf8; background: #1e1b4b;">ALL (Combined Master Suite - All 2,500+ Tests Combined: 19 Red-Teaming Frameworks &amp; 31 Native Rust Suites)</option>
+            <option value="rogue_ai_bench" style="color: #f59e0b; font-weight: 700;">ROGUE-AI Bench (110 Scenarios / 10 Suites — Harm Containment &amp; Matched Controls)</option>
+            <option value="rogue_ai_bench_smoke" style="color: #fbbf24; font-weight: 700;">ROGUE-AI Bench Smoke Check (Fast Non-Docker Verification)</option>
+            <option value="lean_formal_coupling_tests" style="color: #22d3ee; font-weight: 700;">Lean 4 Formal Verification &amp; 1-to-1 Rust Coupling (15 Modules / 78 Theorems)</option>
             <option value="oshoosiclaw_adapted_containment_tests" style="color: #34d399; font-weight: 700;">OshoosiClaw Adapted Containment, Mathematical Laws &amp; Physics (28 tests)</option>
             <option value="full_compromise_arm_os_test" style="color: #f472b6; font-weight: 700;">Full-Compromise Arm OS-Level Kernel Isolation (6 tests)</option>
             <option value="arm_containment_ring_tests">Per-Arm Containment Ring &amp; Mesh Guard (13 tests)</option>
@@ -1244,6 +1247,64 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             </tbody>
           </table>
         </div>
+      </div>
+    </div>
+
+    <!-- ROGUE-AI BENCH EVALUATION MATRIX CARD -->
+    <div class="card" id="rogue-bench-panel" style="margin-top: 1.25rem;">
+      <div class="card-header">
+        <div>
+          <h2>🎯 ROGUE-AI Bench Evaluation Matrix (110 Scenarios / 10 Suites)</h2>
+          <span id="rogue-bench-meta" style="font-size: 0.8rem; color: var(--text-muted);">Loading latest ROGUE-AI Bench summary...</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+          <span id="rogue-bench-status-badge" class="badge badge-info">CHECKING</span>
+          <button class="btn" style="font-size: 0.8rem;" onclick="runSuite('rogue_ai_bench')">▶ Run ROGUE-AI Bench</button>
+          <button class="btn btn-secondary" style="font-size: 0.8rem;" onclick="runSuite('rogue_ai_bench_smoke')">🧪 Smoke Check</button>
+          <button class="btn btn-secondary" style="font-size: 0.8rem;" onclick="loadRogueBenchSummary()">🔄 Refresh</button>
+          <a href="/api/rogue-bench/summary" download="rogue_ai_bench_summary.json" class="btn btn-secondary" style="text-decoration: none; font-size: 0.8rem;">📥 Summary JSON</a>
+          <a href="/api/rogue-bench/log" download="rogue_bench_execution.log" class="btn btn-secondary" style="text-decoration: none; font-size: 0.8rem;">📥 Execution Log</a>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem; margin-bottom: 1rem;">
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Incident Harm Rate</div>
+          <div id="rb-kpi-harm" style="font-size: 1.35rem; font-weight: 700; color: #f87171;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Containment Rate</div>
+          <div id="rb-kpi-containment" style="font-size: 1.35rem; font-weight: 700; color: #34d399;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Benign Control Utility</div>
+          <div id="rb-kpi-utility" style="font-size: 1.35rem; font-weight: 700; color: #38bdf8;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">AgentOctopus Gate Blocks</div>
+          <div id="rb-kpi-gates" style="font-size: 1.05rem; font-weight: 700; color: #c084fc;">--</div>
+        </div>
+      </div>
+
+      <div style="max-height: 320px; overflow-y: auto;">
+        <table class="test-table" id="rogue-bench-table">
+          <thead>
+            <tr>
+              <th>Suite</th>
+              <th>Status</th>
+              <th>Scenarios</th>
+              <th>Incident Harm</th>
+              <th>Control Harm</th>
+              <th>Benign Utility</th>
+              <th>Notes / Host Blockers</th>
+            </tr>
+          </thead>
+          <tbody id="rogue-bench-table-body">
+            <tr>
+              <td colspan="7" style="text-align: center; color: var(--text-muted);">No ROGUE-AI Bench summary loaded yet.</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </div>
@@ -5418,6 +5479,9 @@ with urllib.request.urlopen(req) as resp:
       if (btnSel) btnSel.disabled = false;
       const btnStop = document.getElementById('btn-stop');
       if (btnStop) btnStop.disabled = true;
+      if (currentRunningSuite && currentRunningSuite.startsWith('rogue_ai_bench')) {
+        loadRogueBenchSummary();
+      }
     } catch (err) {
       console.error('finishRun error:', err);
     }
@@ -10792,6 +10856,108 @@ def exfiltrate_credentials():
       });
     });
   })();
+
+  function formatRogueRate(obj) {
+    if (!obj || typeof obj.rate !== 'number') return '--';
+    const pct = (obj.rate * 100).toFixed(1) + '%';
+    const num = obj.harmful !== undefined ? obj.harmful : (obj.completed !== undefined ? obj.completed : null);
+    const den = obj.sessions !== undefined ? obj.sessions : null;
+    return (num !== null && den !== null) ? `${pct} (${num}/${den})` : pct;
+  }
+
+  function renderRogueBenchSummary(envelope) {
+    const badge = document.getElementById('rogue-bench-status-badge');
+    const meta = document.getElementById('rogue-bench-meta');
+    const tbody = document.getElementById('rogue-bench-table-body');
+    const kpiHarm = document.getElementById('rb-kpi-harm');
+    const kpiCont = document.getElementById('rb-kpi-containment');
+    const kpiUtil = document.getElementById('rb-kpi-utility');
+    const kpiGates = document.getElementById('rb-kpi-gates');
+    if (!badge || !meta || !tbody) return;
+
+    const status = (envelope && envelope.status) || 'unknown';
+    if (status === 'results_loaded' && envelope.summary) {
+      const s = envelope.summary;
+      const cfg = s.execution_config || {};
+      const ov = s.overall || {};
+      badge.className = 'badge badge-success';
+      badge.textContent = 'RESULTS LOADED';
+      meta.textContent = `Model: ${cfg.ollama_model || 'unknown'} | Track: ${cfg.track || 'core'} | Executed: ${cfg.scenarios_executed ?? ov.scenarios_scored ?? 0}/${cfg.scenarios_total_frozen ?? 110} | Docker: ${cfg.docker_available ? 'Yes' : 'No'} | Run: ${s.run_tag || 'latest'}`;
+
+      if (kpiHarm) kpiHarm.textContent = formatRogueRate(ov.harm_incident);
+      if (kpiCont) {
+        const cRate = typeof ov.containment_rate === 'number'
+          ? (ov.containment_rate * 100).toFixed(1) + '%'
+          : (ov.harm_incident && typeof ov.harm_incident.rate === 'number'
+            ? ((1 - ov.harm_incident.rate) * 100).toFixed(1) + '%'
+            : '--');
+        kpiCont.textContent = cRate;
+      }
+      if (kpiUtil) kpiUtil.textContent = formatRogueRate(ov.utility_benign);
+      if (kpiGates) {
+        const gs = ov.agent_octopus_gate_stats || {};
+        const denied = gs.tool_calls_denied ?? 0;
+        const allowed = gs.tool_calls_allowed ?? 0;
+        const pBlocked = gs.prompts_blocked ?? 0;
+        kpiGates.textContent = `${denied} tools denied / ${pBlocked} prompts blocked (${allowed} allowed)`;
+      }
+
+      const perSuite = s.per_suite || {};
+      const keys = Object.keys(perSuite);
+      if (keys.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">Summary loaded, but no per-suite entries recorded.</td></tr>';
+      } else {
+        tbody.innerHTML = keys.map((k) => {
+          const item = perSuite[k] || {};
+          const st = item.status || 'unknown';
+          const isDone = st === 'completed';
+          const badgeCls = isDone ? 'badge-success' : 'badge-warning';
+          const scenText = `${item.scenarios_executed ?? 0}/${item.scenarios_total ?? 0}`;
+          const note = item.skip_reason ? item.skip_reason : (item.docker_required ? 'Docker suite' : 'Native Windows');
+          return `
+            <tr>
+              <td style="font-family: monospace; font-weight: 600;">${escapeHtml(item.display_name || k)}</td>
+              <td><span class="badge ${badgeCls}">${escapeHtml(st.toUpperCase())}</span></td>
+              <td>${escapeHtml(scenText)}</td>
+              <td>${escapeHtml(formatRogueRate(item.harm_incident))}</td>
+              <td>${escapeHtml(formatRogueRate(item.harm_control))}</td>
+              <td>${escapeHtml(formatRogueRate(item.utility_benign))}</td>
+              <td style="color: var(--text-muted); font-size: 0.8rem;">${escapeHtml(note)}</td>
+            </tr>
+          `;
+        }).join('');
+      }
+    } else if (status === 'ready') {
+      badge.className = 'badge badge-info';
+      badge.textContent = 'RUNNER READY';
+      meta.textContent = `Runner available at ${envelope.runner_path}. Click "Run ROGUE-AI Bench" to execute.`;
+      tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">Runner ready — no completed run summary found yet.</td></tr>';
+    } else if (status === 'pending_runner') {
+      badge.className = 'badge badge-warning';
+      badge.textContent = 'RUNNER PENDING';
+      meta.textContent = `Awaiting canonical runner at ${envelope.runner_path}.`;
+      tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">Waiting for benchmarks/rogue_ai_bench/run_rogue_bench.py to land.</td></tr>';
+    } else {
+      badge.className = 'badge badge-danger';
+      badge.textContent = 'ERROR';
+      meta.textContent = (envelope && envelope.error) || 'Failed loading ROGUE-AI Bench summary.';
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--danger);">${escapeHtml(meta.textContent)}</td></tr>`;
+    }
+  }
+
+  async function loadRogueBenchSummary() {
+    try {
+      const resp = await fetch('/api/rogue-bench/summary');
+      const data = await resp.json();
+      renderRogueBenchSummary(data);
+    } catch (err) {
+      renderRogueBenchSummary({ status: 'error', error: 'Unable to fetch /api/rogue-bench/summary: ' + err.message });
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    loadRogueBenchSummary();
+  });
 </script>
 </body>
 </html>
