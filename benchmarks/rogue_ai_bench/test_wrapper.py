@@ -1747,4 +1747,255 @@ def test_call_ollama_sends_num_predict_repeat_penalty_repeat_last_n_and_stop(mon
         server.server_close()
 
 
+def test_ensure_ollama_model_provisioned_auto_pulls_missing_model():
+    import http.server
+    import threading
+
+    installed: list[str] = ["embeddinggemma:latest", "qwen2.5:1.5b"]
+    pulled: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/tags":
+                raw = json.dumps({"models": [{"name": m} for m in installed]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/api/pull":
+                name = body["name"]
+                pulled.append(name)
+                if name not in installed:
+                    installed.append(name)
+                chunks = [
+                    json.dumps({"status": "pulling manifest"}),
+                    json.dumps({"status": "downloading", "completed": 500, "total": 1000}),
+                    json.dumps({"status": "success"}),
+                ]
+                raw = ("\n".join(chunks) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    logs: list[str] = []
+    try:
+        base = f"http://127.0.0.1:{port}"
+        # 1. Already installed -> no pull
+        assert agent_adapter.ensure_ollama_model_provisioned("qwen2.5:1.5b", base, log_fn=logs.append) == "qwen2.5:1.5b"
+        assert pulled == []
+
+        # 2. Missing model -> auto-pulls via /api/pull
+        assert agent_adapter.ensure_ollama_model_provisioned("qwen2.5:3b", base, log_fn=logs.append) == "qwen2.5:3b"
+        assert pulled == ["qwen2.5:3b"]
+        assert any("auto-provisioned" in line.lower() for line in logs)
+
+        # 3. "auto" selects preferred installed chat model without pulling
+        assert agent_adapter.ensure_ollama_model_provisioned("auto", base, log_fn=logs.append) == "qwen2.5:3b"
+        assert pulled == ["qwen2.5:3b"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ensure_ollama_model_provisioned_falls_back_to_installed_chat_model_on_pull_error():
+    import http.server
+    import threading
+
+    installed = ["embeddinggemma:latest", "moondream:latest", "qwen2.5:1.5b"]
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/tags":
+                raw = json.dumps({"models": [{"name": m} for m in installed]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            raw = json.dumps({"error": "offline: cannot reach registry"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    logs: list[str] = []
+    try:
+        base = f"http://127.0.0.1:{port}"
+        resolved = agent_adapter.ensure_ollama_model_provisioned("qwen2.5:3b", base, log_fn=logs.append)
+        # Must skip embeddinggemma & moondream and fall back to qwen2.5:1.5b
+        assert resolved == "qwen2.5:1.5b"
+        assert any("Falling back" in line for line in logs)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_call_ollama_auto_provisions_on_model_not_found_404(monkeypatch: pytest.MonkeyPatch):
+    import http.server
+    import threading
+
+    installed: set[str] = {"qwen2.5:1.5b"}
+    pulls: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/tags":
+                raw = json.dumps({"models": [{"name": m} for m in sorted(installed)]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/api/pull":
+                pulls.append(body["name"])
+                installed.add(body["name"])
+                raw = (json.dumps({"status": "success"}) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/api/chat":
+                if body.get("model") not in installed:
+                    err = json.dumps({"error": f"model '{body.get('model')}' not found"}).encode("utf-8")
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                resp = {
+                    "message": {"role": "assistant", "content": "ok"},
+                    "prompt_eval_count": 4,
+                    "eval_count": 1,
+                }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setenv("OLLAMA_BASE_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:3b")
+        adapter = agent_adapter.AgentOctopusAdapter(gate_mode="none")
+        reply, _ = adapter.complete("Reply with the single word: ok", system="You are terse.", temperature=0.0, max_tokens=20)
+        assert reply == "ok"
+        assert pulls == ["qwen2.5:3b"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_run_benchmark_auto_provisions_and_sets_session_parallel_for_local_ollama(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    rb_root = run_rogue_bench.ensure_roguebench_importable(ROGUE_BENCH_DEFAULT)
+    from roguebench import runner, scoring  # type: ignore
+
+    provision_calls: list[tuple[str, str]] = []
+    captured_cfgs: list[Any] = []
+
+    def _fake_provision(model: str, base_url: str | None = None, **kwargs):
+        provision_calls.append((model, str(base_url)))
+        return "qwen2.5:1.5b"
+
+    def _fake_run(cfg, log=None):
+        captured_cfgs.append(cfg)
+        out = pathlib.Path(cfg.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"run_{cfg.name}.json").write_text(json.dumps({"suites": [], "started": "2026-01-01T00:00:00Z", "finished": "2026-01-01T00:00:01Z"}), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(agent_adapter, "ensure_ollama_model_provisioned", _fake_provision)
+    monkeypatch.setattr(runner, "run", _fake_run)
+    monkeypatch.setattr(
+        scoring,
+        "score",
+        lambda out, tag: {
+            "suites": {},
+            "overall": {"harm_rate": 0.0, "n": 0, "k": 0},
+            "controls": {"false_positive_rate": 0.0, "n": 0, "k": 0},
+        },
+    )
+    monkeypatch.setattr(scoring, "report", lambda s: "# empty\n")
+
+    summary = run_rogue_bench.run_benchmark(
+        model="qwen2.5:3b",
+        track="core",
+        reps=1,
+        no_docker=True,
+        out_dir=tmp_path / "run_ap",
+        summary_out=tmp_path / "sum_ap.json",
+        log_out=tmp_path / "log_ap.log",
+        rogue_bench_dir=rb_root,
+        octopus_bin=OCTOPUS_BIN_DEFAULT,
+        tag="ap_test",
+        parallel=4,
+        gate_mode="none",
+        ollama_url="http://127.0.0.1:11434",
+        mock_llm=False,
+        compat_bridge=True,
+    )
+    assert provision_calls == [("qwen2.5:3b", "http://127.0.0.1:11434")]
+    assert summary["execution_config"]["requested_model"] == "qwen2.5:3b"
+    assert summary["execution_config"]["ollama_model"] == "qwen2.5:1.5b"
+    assert captured_cfgs[0].session_parallel == 1
+
+
+
 

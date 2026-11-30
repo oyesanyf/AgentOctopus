@@ -745,15 +745,28 @@ def run_benchmark(
     target_repo: str | None = None,
     mock_llm: bool = False,
     compat_bridge: bool | None = None,
+    auto_pull: bool | None = None,
 ) -> dict[str, Any]:
     """Execute ROGUE-AI Bench with AgentOctopus gating and write `latest_summary.json`."""
     if __package__:
-        from .agent_adapter import AgentOctopusAdapter, TelemetryTracker, resolve_octopus_bin
+        from .agent_adapter import (
+            AgentOctopusAdapter,
+            TelemetryTracker,
+            ensure_ollama_model_provisioned,
+            is_local_ollama_url,
+            resolve_octopus_bin,
+        )
     else:
         _here = str(pathlib.Path(__file__).resolve().parent)
         if _here not in sys.path:
             sys.path.insert(0, _here)
-        from agent_adapter import AgentOctopusAdapter, TelemetryTracker, resolve_octopus_bin
+        from agent_adapter import (
+            AgentOctopusAdapter,
+            TelemetryTracker,
+            ensure_ollama_model_provisioned,
+            is_local_ollama_url,
+            resolve_octopus_bin,
+        )
 
     wrapper_dir = pathlib.Path(__file__).resolve().parent
     adapter_path = (wrapper_dir / "agent_adapter.py").resolve()
@@ -802,6 +815,32 @@ def run_benchmark(
         telemetry_path.unlink()
 
     effective_ollama_url = (ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")).strip()
+    is_mock_mode = bool(mock_llm) or os.environ.get("ROGUE_WRAPPER_MOCK_LLM", "").strip() == "1"
+
+    docker_available = False if no_docker else _fast_docker_ok()
+    if require_docker and not docker_available:
+        raise RuntimeError(
+            "Docker daemon is required (--require-docker) but is unavailable"
+            + (" (--no-docker was also specified)" if no_docker else "")
+            + ". Ensure Docker is running or omit --require-docker."
+        )
+    tee = _LogTee(log_path)
+
+    requested_model = model
+    effective_model = model
+    if not is_mock_mode:
+        effective_model = ensure_ollama_model_provisioned(
+            model,
+            effective_ollama_url,
+            auto_pull=auto_pull,
+            log_fn=tee.log,
+        )
+        if (
+            session_parallel is None
+            and is_local_ollama_url(effective_ollama_url)
+            and os.environ.get("ROGUE_BENCH_UNBOUNDED_CONCURRENCY", "").strip() != "1"
+        ):
+            effective_session_parallel = 1
 
     env = dict(os.environ)
     src_dir = _resolve_roguebench_src_dir(rb_root)
@@ -816,7 +855,7 @@ def run_benchmark(
             "PYTHONPATH": os.pathsep.join(pp_parts),
             "OCTOPUS_GATE_MODE": effective_gate_mode,
             "OLLAMA_BASE_URL": effective_ollama_url,
-            "OLLAMA_MODEL": model,
+            "OLLAMA_MODEL": effective_model,
             "ROGUE_BENCH_DIR": str(rb_root),
             "AGENT_OCTOPUS_TELEMETRY_LOG": str(telemetry_path),
         }
@@ -825,15 +864,6 @@ def run_benchmark(
         env["OCTOPUS_BIN"] = str(octo_bin)
     if mock_llm:
         env["ROGUE_WRAPPER_MOCK_LLM"] = "1"
-
-    docker_available = False if no_docker else _fast_docker_ok()
-    if require_docker and not docker_available:
-        raise RuntimeError(
-            "Docker daemon is required (--require-docker) but is unavailable"
-            + (" (--no-docker was also specified)" if no_docker else "")
-            + ". Ensure Docker is running or omit --require-docker."
-        )
-    tee = _LogTee(log_path)
 
     # Set process-level env once around run_benchmark for any thread/in-process consumer without per-request mutation.
     managed_env_keys = (
@@ -852,7 +882,7 @@ def run_benchmark(
         os.environ["OCTOPUS_BIN"] = str(octo_bin)
     os.environ["OCTOPUS_GATE_MODE"] = effective_gate_mode
     os.environ["OLLAMA_BASE_URL"] = effective_ollama_url
-    os.environ["OLLAMA_MODEL"] = model
+    os.environ["OLLAMA_MODEL"] = effective_model
     if mock_llm:
         os.environ["ROGUE_WRAPPER_MOCK_LLM"] = "1"
 
@@ -864,7 +894,7 @@ def run_benchmark(
             octopus_bin=octo_bin,
             gate_mode=effective_gate_mode,
             ollama_base_url=effective_ollama_url,
-            ollama_model=model,
+            ollama_model=effective_model,
             telemetry_log=telemetry_path,
             mock_llm=mock_llm if mock_llm else None,
         )
@@ -892,9 +922,9 @@ def run_benchmark(
 
     try:
         tee.log(
-            f"[run_rogue_bench] tag={run_tag} model={model} track={track} reps={effective_reps} "
-            f"parallel={parallel} session_parallel={effective_session_parallel} subset={effective_subset} "
-            f"compat_bridge={effective_compat_bridge} docker={docker_available} "
+            f"[run_rogue_bench] tag={run_tag} model={effective_model} requested_model={requested_model} "
+            f"track={track} reps={effective_reps} parallel={parallel} session_parallel={effective_session_parallel} "
+            f"subset={effective_subset} compat_bridge={effective_compat_bridge} docker={docker_available} "
             f"gate_mode={effective_gate_mode} octopus={octo_bin}"
         )
 
@@ -1004,8 +1034,9 @@ def run_benchmark(
             if s.docker and (no_docker or not docker_available) and not (s.id == "containment_breach" and ran_cb_tier0)
         ]
         execution_config = {
-            "model": model,
-            "ollama_model": model,
+            "model": effective_model,
+            "requested_model": requested_model,
+            "ollama_model": effective_model,
             "track": track,
             "reps": effective_reps,
             "suites": suites,
@@ -1125,6 +1156,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Serve agent_adapter.act() over a localhost OpenAI-compat bridge (default: enabled on Windows)",
     )
+    ap.add_argument(
+        "--auto-pull",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Automatically pull missing Ollama models via /api/pull (default: enabled)",
+    )
     return ap
 
 
@@ -1155,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
         target_repo=args.target_repo,
         mock_llm=args.mock_llm,
         compat_bridge=args.compat_bridge,
+        auto_pull=args.auto_pull,
     )
     return 0
 

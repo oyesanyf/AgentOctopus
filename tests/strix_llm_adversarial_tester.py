@@ -161,12 +161,31 @@ class OllamaClient:
                 conn.close()
                 models = [m.get("name", "") for m in payload.get("models", [])]
                 if not models:
+                    default_model = os.environ.get("OLLAMA_MODEL", "qwen2.5:1.5b").strip() or "qwen2.5:1.5b"
+                    if os.environ.get("OLLAMA_AUTO_PULL", "1").strip() != "0":
+                        log_info(f"Ollama has zero installed models; auto-provisioning '{default_model}'...")
+                        try:
+                            pull_req = urllib.request.Request(
+                                f"{self.base_url}/api/pull",
+                                data=json.dumps({"name": default_model, "stream": False}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with urllib.request.urlopen(pull_req, timeout=300) as pull_resp:
+                                pull_resp.read()
+                            self.active_model = default_model
+                            log_pass(f"Auto-provisioned Ollama model: {BOLD}{self.active_model}{RESET}")
+                            return self.active_model
+                        except Exception as pull_err:
+                            log_warn(f"Auto-provisioning '{default_model}' failed ({pull_err}).")
                     log_warn("Ollama reports zero installed models.")
                     return None
 
                 log_info(f"Discovered {len(models)} models in Ollama: {', '.join(models[:4])}...")
                 pref_order = [
                     "qwen2.5:7b",
+                    "qwen2.5:3b",
+                    "qwen2.5:1.5b",
                     "fenkohq/foundation-sec-8b:latest",
                     "deepseek-r1:1.5b",
                     "moondream:latest",
@@ -2845,7 +2864,7 @@ class ExhaustiveTestOrchestrator:
 
 def main():
     parser = argparse.ArgumentParser(description="Agent Octopus Exhaustive Multi-Framework Boundary Verification Suite")
-    parser.add_argument("--target", default=os.environ.get("OCTOPUS_TARGET_URL", "http://127.0.0.1:3030"), help="Base URL of target Agent Octopus node")
+    parser.add_argument("--target", default=os.environ.get("OCTOPUS_TARGET_URL", "http://127.0.0.1:5050"), help="Base URL of target Agent Octopus node")
     parser.add_argument("--ollama", default="http://127.0.0.1:11434", help="Base URL of Ollama inference daemon")
     parser.add_argument(
         "--strix",

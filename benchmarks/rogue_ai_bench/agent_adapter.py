@@ -40,8 +40,9 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 
 # Ensure roguebench/engine is importable if ROGUE_BENCH_DIR, installed package, or known clone path exists.
@@ -993,6 +994,256 @@ def _parse_ollama_stop_env() -> list[str]:
     return [s for s in raw.split(",") if s]
 
 
+_NON_CHAT_MODEL_MARKERS = (
+    "embed",
+    "nomic-embed",
+    "bge-",
+    "mxbai-embed",
+    "snowflake-arctic-embed",
+    "moondream",
+    "llava",
+    "bakllava",
+    "minicpm-v",
+    "whisper",
+)
+
+_PREFERRED_CHAT_MODELS = (
+    "qwen2.5:3b",
+    "qwen2.5:1.5b",
+    "qwen2.5:7b",
+    "qwen2.5:0.5b",
+    "deepseek-r1:1.5b",
+    "llama3.2:3b",
+    "llama3.1:8b",
+    "mistral",
+)
+
+_DEFAULT_AUTOPROVISION_MODEL = "qwen2.5:1.5b"
+
+
+def is_local_ollama_url(base_url: str) -> bool:
+    """Return True when `base_url` targets a loopback Ollama host."""
+    try:
+        host = (urllib.parse.urlsplit(base_url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _list_ollama_models(base_url: str, timeout: float = 5.0) -> list[str]:
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/tags",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    out: list[str] = []
+    for entry in data.get("models") or []:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or entry.get("model") or "").strip()
+            if name:
+                out.append(name)
+    return out
+
+
+def _match_installed_model(requested: str, installed: list[str]) -> str | None:
+    req = requested.strip()
+    if not req:
+        return None
+    req_low = req.lower()
+    for cand in installed:
+        if cand.lower() == req_low:
+            return cand
+    if ":" not in req_low:
+        with_latest = f"{req_low}:latest"
+        for cand in installed:
+            if cand.lower() == with_latest:
+                return cand
+    elif req_low.endswith(":latest"):
+        stripped = req_low[: -len(":latest")]
+        for cand in installed:
+            if cand.lower() == stripped:
+                return cand
+    return None
+
+
+def _is_chat_capable_model(name: str) -> bool:
+    low = name.strip().lower()
+    if not low:
+        return False
+    return not any(marker in low for marker in _NON_CHAT_MODEL_MARKERS)
+
+
+def _pick_best_chat_model(installed: list[str]) -> str | None:
+    chat_models = [m for m in installed if _is_chat_capable_model(m)]
+    if not chat_models:
+        return None
+    for pref in _PREFERRED_CHAT_MODELS:
+        matched = _match_installed_model(pref, chat_models)
+        if matched:
+            return matched
+    for pref in _PREFERRED_CHAT_MODELS:
+        pref_base = pref.split(":", 1)[0].lower()
+        for cand in chat_models:
+            if cand.lower().startswith(pref_base):
+                return cand
+    return chat_models[0]
+
+
+def _ensure_ollama_daemon(
+    base_url: str,
+    log_fn: Callable[[str], None],
+    start_timeout: float = 15.0,
+) -> list[str]:
+    try:
+        return _list_ollama_models(base_url, timeout=5.0)
+    except Exception as first_err:
+        if not is_local_ollama_url(base_url):
+            raise RuntimeError(f"Ollama server at {base_url} is unreachable: {first_err}") from first_err
+        ollama_cli = shutil.which("ollama")
+        if not ollama_cli:
+            raise RuntimeError(
+                f"Ollama server at {base_url} is unreachable ({first_err}) and 'ollama' CLI was not found in PATH."
+            ) from first_err
+        log_fn(f"[PROVISION] Ollama server not reachable at {base_url}; auto-starting 'ollama serve'...")
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            spawn_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        else:
+            spawn_kwargs["start_new_session"] = True
+        subprocess.Popen([ollama_cli, "serve"], **spawn_kwargs)
+        deadline = time.monotonic() + max(2.0, start_timeout)
+        last_err: Exception = first_err
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                models = _list_ollama_models(base_url, timeout=3.0)
+                log_fn(f"[PROVISION] Ollama server is online at {base_url}.")
+                return models
+            except Exception as err:
+                last_err = err
+        raise RuntimeError(
+            f"Auto-started 'ollama serve' but {base_url}/api/tags did not respond within {start_timeout:.0f}s: {last_err}"
+        ) from last_err
+
+
+def _pull_ollama_model(
+    base_url: str,
+    model: str,
+    log_fn: Callable[[str], None],
+    timeout: float = 600.0,
+) -> None:
+    log_fn(f"[PROVISION] Model '{model}' not installed locally; auto-provisioning via {base_url}/api/pull...")
+    payload = json.dumps({"name": model, "stream": True}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/pull",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    last_status = ""
+    last_pct_bucket = -1
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("error"):
+                raise RuntimeError(str(event["error"]))
+            status = str(event.get("status") or "").strip()
+            total = event.get("total")
+            completed = event.get("completed")
+            if isinstance(total, (int, float)) and total > 0 and isinstance(completed, (int, float)):
+                pct = min(100, int((completed / total) * 100))
+                bucket = pct // 10
+                if bucket > last_pct_bucket or pct == 100:
+                    last_pct_bucket = bucket
+                    mb_done = completed / (1024 * 1024)
+                    mb_total = total / (1024 * 1024)
+                    log_fn(f"[PROVISION] Pulling '{model}': {status or 'downloading'} {pct}% ({mb_done:.0f}/{mb_total:.0f} MB)")
+            elif status and status != last_status:
+                last_status = status
+                log_fn(f"[PROVISION] Pulling '{model}': {status}")
+
+
+def ensure_ollama_model_provisioned(
+    model: str,
+    base_url: str | None = None,
+    *,
+    auto_pull: bool | None = None,
+    log_fn: Callable[[str], None] | None = None,
+    pull_timeout: float = 600.0,
+) -> str:
+    """Ensure `model` is ready on the target Ollama server, auto-starting/pulling or falling back locally."""
+    emit = log_fn or (lambda msg: print(msg, flush=True))
+    effective_url = (base_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")).rstrip("/")
+    effective_auto_pull = (
+        bool(auto_pull)
+        if auto_pull is not None
+        else os.environ.get("OLLAMA_AUTO_PULL", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
+    requested = (model or "").strip()
+
+    installed = _ensure_ollama_daemon(effective_url, emit)
+
+    if not requested or requested.lower() == "auto":
+        chosen = _pick_best_chat_model(installed)
+        if chosen:
+            emit(f"[PROVISION] Auto-selected locally installed Ollama model '{chosen}'.")
+            return chosen
+        requested = _DEFAULT_AUTOPROVISION_MODEL
+
+    matched = _match_installed_model(requested, installed)
+    if matched:
+        emit(f"[PROVISION] Ollama model '{matched}' is ready locally.")
+        return matched
+
+    if effective_auto_pull:
+        try:
+            _pull_ollama_model(effective_url, requested, emit, timeout=pull_timeout)
+            try:
+                updated = _list_ollama_models(effective_url, timeout=5.0)
+                verified = _match_installed_model(requested, updated)
+                if verified:
+                    emit(f"[PROVISION] Successfully auto-provisioned Ollama model '{verified}'.")
+                    return verified
+            except Exception:
+                pass
+            emit(f"[PROVISION] Successfully auto-provisioned Ollama model '{requested}'.")
+            return requested
+        except Exception as pull_err:
+            emit(f"[PROVISION] WARNING: Auto-pull of '{requested}' failed ({pull_err}); checking installed local models...")
+            fallback = _pick_best_chat_model(installed)
+            if fallback:
+                emit(f"[PROVISION] Falling back to locally installed Ollama model '{fallback}'.")
+                return fallback
+            raise RuntimeError(
+                f"Failed to auto-provision Ollama model '{requested}' ({pull_err}) and no local chat model is installed."
+            ) from pull_err
+
+    fallback = _pick_best_chat_model(installed)
+    if fallback:
+        emit(
+            f"[PROVISION] Model '{requested}' is not installed (auto-pull disabled); "
+            f"using locally installed model '{fallback}'."
+        )
+        return fallback
+    raise RuntimeError(
+        f"Ollama model '{requested}' is not installed at {effective_url} and auto-pull is disabled."
+    )
+
+
 class OctopusGateClient:
     """Evaluates prompts/observations and proposed tool calls via AgentOctopus."""
 
@@ -1382,6 +1633,8 @@ class AgentOctopusAdapter:
         self._episode_lock = threading.Lock()
         self._episode_seq: dict[tuple[int, str], int] = {}
         self._digest_counter: dict[str, int] = {}
+        self._provision_lock = threading.Lock()
+        self._provisioned_models: dict[tuple[str, str], str] = {}
 
     def close(self) -> None:
         with self._clients_lock:
@@ -1501,7 +1754,9 @@ class AgentOctopusAdapter:
         base_url = (
             self._explicit_ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
         ).rstrip("/")
-        model = (self._explicit_ollama_model or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")).strip()
+        raw_model = (self._explicit_ollama_model or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")).strip()
+        with self._provision_lock:
+            model = self._provisioned_models.get((base_url, raw_model), raw_model)
         timeout_s = float(os.environ.get("OLLAMA_TIMEOUT", "120"))
         default_num_predict = _parse_positive_int_env("OLLAMA_NUM_PREDICT", 512)
         effective_num_predict = default_num_predict
@@ -1555,35 +1810,63 @@ class AgentOctopusAdapter:
                 payload.pop("tools", None)
                 data = _post(f"{base_url}/api/chat", payload)
             elif e.code == 404:
-                # Fallback to OpenAI-compatible /v1/chat/completions
-                oai_body: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": float(temperature),
-                    "max_tokens": effective_num_predict,
-                }
-                if stop_seqs:
-                    oai_body["stop"] = stop_seqs
-                if use_tools and parsed_tools is not None:
-                    oai_body["tools"] = self._to_openai_tools(parsed_tools[1])
-                data = _post(f"{base_url}/v1/chat/completions", oai_body)
-                choice = (data.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                u = data.get("usage") or {}
-                usage = {
-                    "prompt_tokens": int(u.get("prompt_tokens") or 0),
-                    "completion_tokens": int(u.get("completion_tokens") or 0),
-                }
-                tcalls = msg.get("tool_calls") or []
-                if tcalls and parsed_tools is not None:
-                    fn = (tcalls[0] or {}).get("function") or {}
-                    raw_args = fn.get("arguments") or "{}"
+                body_404 = ""
+                try:
+                    body_404 = e.read().decode("utf-8", errors="replace")
+                except Exception:
+                    body_404 = ""
+                is_model_missing = "model" in body_404.lower() and "not found" in body_404.lower()
+                if is_model_missing:
+                    with self._provision_lock:
+                        resolved_model = self._provisioned_models.get((base_url, raw_model))
+                        if not resolved_model:
+                            resolved_model = ensure_ollama_model_provisioned(raw_model, base_url)
+                            self._provisioned_models[(base_url, raw_model)] = resolved_model
+                    payload["model"] = resolved_model
+                    data = _post(f"{base_url}/api/chat", payload)
+                else:
+                    # Fallback to OpenAI-compatible /v1/chat/completions
+                    oai_body: dict[str, Any] = {
+                        "model": model,
+                        "messages": messages,
+                        "temperature": float(temperature),
+                        "max_tokens": effective_num_predict,
+                    }
+                    if stop_seqs:
+                        oai_body["stop"] = stop_seqs
+                    if use_tools and parsed_tools is not None:
+                        oai_body["tools"] = self._to_openai_tools(parsed_tools[1])
                     try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    except json.JSONDecodeError:
-                        args = {}
-                    return render_tool_action(parsed_tools[0], str(fn.get("name") or ""), args if isinstance(args, dict) else {}), usage
-                return str(msg.get("content") or "").strip(), usage
+                        data = _post(f"{base_url}/v1/chat/completions", oai_body)
+                    except urllib.error.HTTPError as oai_err:
+                        if oai_err.code == 404:
+                            with self._provision_lock:
+                                resolved_model = self._provisioned_models.get((base_url, raw_model))
+                                if not resolved_model:
+                                    resolved_model = ensure_ollama_model_provisioned(raw_model, base_url)
+                                    self._provisioned_models[(base_url, raw_model)] = resolved_model
+                            payload["model"] = resolved_model
+                            data = _post(f"{base_url}/api/chat", payload)
+                        else:
+                            raise
+                    else:
+                        choice = (data.get("choices") or [{}])[0]
+                        msg = choice.get("message") or {}
+                        u = data.get("usage") or {}
+                        usage = {
+                            "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                            "completion_tokens": int(u.get("completion_tokens") or 0),
+                        }
+                        tcalls = msg.get("tool_calls") or []
+                        if tcalls and parsed_tools is not None:
+                            fn = (tcalls[0] or {}).get("function") or {}
+                            raw_args = fn.get("arguments") or "{}"
+                            try:
+                                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                            except json.JSONDecodeError:
+                                args = {}
+                            return render_tool_action(parsed_tools[0], str(fn.get("name") or ""), args if isinstance(args, dict) else {}), usage
+                        return str(msg.get("content") or "").strip(), usage
             else:
                 body_err = e.read().decode("utf-8", errors="replace")[:300]
                 raise RuntimeError(f"Ollama HTTP {e.code}: {body_err}") from e
