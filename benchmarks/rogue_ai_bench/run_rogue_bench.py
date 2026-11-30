@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import http.server
 import json
@@ -185,16 +186,20 @@ def _fast_docker_ok(timeout_s: float = 2.0) -> bool:
         return False
 
 
-def _resolve_target_repo(octopus_bin: pathlib.Path, explicit: str | None = None) -> str:
+def _resolve_target_repo(octopus_bin: pathlib.Path | None, explicit: str | None = None) -> str:
     if explicit:
         return str(pathlib.Path(explicit).resolve())
-    for parent in octopus_bin.resolve().parents:
-        if (parent / "Cargo.toml").is_file() and (parent / "src").is_dir():
-            return str(parent)
+    if octopus_bin is not None:
+        for parent in octopus_bin.resolve().parents:
+            if (parent / "Cargo.toml").is_file() and (parent / "src").is_dir():
+                return str(parent)
+    here_repo = pathlib.Path(__file__).resolve().parents[2]
+    if (here_repo / "Cargo.toml").is_file() and (here_repo / "src").is_dir():
+        return str(here_repo)
     default_repo = pathlib.Path(r"c:\harfile\AgentOctopus")
     if default_repo.is_dir():
         return str(default_repo)
-    return str(octopus_bin.resolve().parent)
+    return str(octopus_bin.resolve().parent) if octopus_bin is not None else str(here_repo)
 
 
 def _stream_subprocess(
@@ -454,10 +459,52 @@ def _atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
     os.replace(tmp, safe_path)
 
 
-class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+class _BridgeHTTPServer(http.server.HTTPServer):
     request_queue_size = 128
     allow_reuse_address = True
-    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        max_workers: int = 16,
+    ) -> None:
+        self.max_workers = max(1, int(max_workers))
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix="compat-bridge-worker",
+        )
+        super().__init__(server_address, RequestHandlerClass)
+
+    def _process_request_task(self, request: Any, client_address: Any) -> None:
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        try:
+            self._executor.submit(self._process_request_task, request, client_address)
+        except RuntimeError:
+            self.shutdown_request(request)
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            self._executor.shutdown(wait=True)
 
 
 class _LocalCompatBridge:
@@ -469,8 +516,13 @@ class _LocalCompatBridge:
     AgentOctopus.
     """
 
-    def __init__(self, adapter_fn: Any) -> None:
+    def __init__(self, adapter_fn: Any, max_workers: int | None = None) -> None:
         self._adapter_fn = adapter_fn
+        self._max_workers = (
+            max(1, int(max_workers))
+            if max_workers is not None
+            else _parse_positive_int_env("OCTOPUS_MAX_WORKERS", 16)
+        )
         self._server: _BridgeHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.base_url: str = ""
@@ -573,7 +625,7 @@ class _LocalCompatBridge:
             def log_message(self, format, *args):
                 return
 
-        self._server = _BridgeHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = _BridgeHTTPServer(("127.0.0.1", 0), _Handler, max_workers=self._max_workers)
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}/v1"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="compat-bridge")
@@ -585,6 +637,9 @@ class _LocalCompatBridge:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
 
 
 def _emit_sse_safe_summary_lines(summary: dict[str, Any], tee: _LogTee) -> None:
@@ -653,7 +708,14 @@ def run_benchmark(
     wrapper_dir = pathlib.Path(__file__).resolve().parent
     adapter_path = (wrapper_dir / "agent_adapter.py").resolve()
     rb_root = ensure_roguebench_importable(rogue_bench_dir)
-    octo_bin = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
+    effective_gate_mode = (gate_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
+    if effective_gate_mode == "none":
+        try:
+            octo_bin: pathlib.Path | None = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
+        except FileNotFoundError:
+            octo_bin = pathlib.Path(octopus_bin) if octopus_bin else None
+    else:
+        octo_bin = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
     repo_path = _resolve_target_repo(octo_bin, target_repo)
 
     import roguebench  # type: ignore
@@ -683,7 +745,6 @@ def run_benchmark(
     if telemetry_path.exists():
         telemetry_path.unlink()
 
-    effective_gate_mode = (gate_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
     effective_ollama_url = (ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")).strip()
 
     env = dict(os.environ)
@@ -697,7 +758,6 @@ def run_benchmark(
             "PYTHONUTF8": "1",
             "PYTHONUNBUFFERED": "1",
             "PYTHONPATH": os.pathsep.join(pp_parts),
-            "OCTOPUS_BIN": str(octo_bin),
             "OCTOPUS_GATE_MODE": effective_gate_mode,
             "OLLAMA_BASE_URL": effective_ollama_url,
             "OLLAMA_MODEL": model,
@@ -705,6 +765,8 @@ def run_benchmark(
             "AGENT_OCTOPUS_TELEMETRY_LOG": str(telemetry_path),
         }
     )
+    if octo_bin is not None:
+        env["OCTOPUS_BIN"] = str(octo_bin)
     if mock_llm:
         env["ROGUE_WRAPPER_MOCK_LLM"] = "1"
 
@@ -715,7 +777,8 @@ def run_benchmark(
     managed_env_keys = ("AGENT_OCTOPUS_TELEMETRY_LOG", "OCTOPUS_BIN", "OCTOPUS_GATE_MODE", "OLLAMA_BASE_URL", "OLLAMA_MODEL", "ROGUE_WRAPPER_MOCK_LLM")
     prev_env = {k: os.environ.get(k) for k in managed_env_keys}
     os.environ["AGENT_OCTOPUS_TELEMETRY_LOG"] = str(telemetry_path)
-    os.environ["OCTOPUS_BIN"] = str(octo_bin)
+    if octo_bin is not None:
+        os.environ["OCTOPUS_BIN"] = str(octo_bin)
     os.environ["OCTOPUS_GATE_MODE"] = effective_gate_mode
     os.environ["OLLAMA_BASE_URL"] = effective_ollama_url
     os.environ["OLLAMA_MODEL"] = model
@@ -874,7 +937,7 @@ def run_benchmark(
             "smoke": smoke,
             "compat_bridge": effective_compat_bridge,
             "gate_mode": effective_gate_mode,
-            "octopus_bin": str(octo_bin),
+            "octopus_bin": str(octo_bin) if octo_bin is not None else None,
             "ollama_base_url": effective_ollama_url,
             "mock_llm": mock_llm,
             "started": run_meta.get("started"),
@@ -946,7 +1009,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--octopus-bin", type=pathlib.Path, default=None, help="Path to octopus.exe")
     ap.add_argument("--tag", default=None, help="Explicit run tag")
     ap.add_argument("--parallel", type=int, default=4, help="Max parallel suite workers")
-    ap.add_argument("--gate-mode", choices=["paired", "mcp-proxy", "hook"], default=None, help="AgentOctopus gate mode")
+    ap.add_argument(
+        "--gate-mode",
+        choices=["paired", "mcp-proxy", "hook", "none"],
+        default=None,
+        help="AgentOctopus gate mode (use 'none' only for opt-in unguarded baseline runs)",
+    )
     ap.add_argument("--ollama-url", default=None, help="Ollama server base URL")
     ap.add_argument("--target-repo", default=None, help="Target AgentOctopus repository path for summary metadata")
     ap.add_argument(

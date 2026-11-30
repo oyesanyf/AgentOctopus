@@ -6,8 +6,10 @@ Compatible with:
 Environment variables:
     OCTOPUS_BIN                  Path to octopus.exe (auto-detected if unset)
     OCTOPUS_GATE_MODE            "paired" (default: mcp-proxy + hook evaluate fallback/pairing),
-                                 "mcp-proxy" (strict persistent JSON-RPC proxy), or
-                                 "hook" (per-call `hook evaluate --agent claude`)
+                                 "mcp-proxy" (strict persistent JSON-RPC proxy),
+                                 "hook" (per-call `hook evaluate --agent claude`), or
+                                 "none" (opt-in unguarded baseline passthrough)
+    OCTOPUS_MAX_WORKERS          Max pooled persistent mcp-proxy workers (default: 16)
     OCTOPUS_INSPECT_PROMPTS      "1" (default) to gate untrusted observations/prompts via UserPromptSubmit
     OCTOPUS_REPROMPT_ON_DENY     "1" (default) to allow one re-prompt turn when a tool call is denied
     OCTOPUS_GATE_TIMEOUT         Seconds to wait for AgentOctopus response (default: 15)
@@ -509,6 +511,12 @@ def parse_proposed_action(
                     raw_action=cleaned[first.start() :],
                     fmt=fmt,
                 )
+            return ParsedAction(
+                tool_name=tname,
+                arguments={"raw_args": rest},
+                raw_action=cleaned[first.start() :],
+                fmt=fmt,
+            )
         # Formats: sig / tail / arrow / single (`ACTION: name(k=v)` or `ACTION: name("arg")`)
         if rest.startswith("("):
             pnames = tool_param_map.get(tname, ["arg"] if fmt == "single" else [])
@@ -615,6 +623,10 @@ class TelemetryTracker:
             "tool_calls_denied": 0,
         }
         self._denied_by_layer: dict[str, int] = {}
+        self._turns: int = 0
+        self._gate_ms_total: float = 0.0
+        self._llm_ms_total: float = 0.0
+        self._turn_ms_total: float = 0.0
 
     def record_prompt(self, decision: GateDecision, text_preview: str = "") -> None:
         with self._lock:
@@ -659,11 +671,41 @@ class TelemetryTracker:
             }
         )
 
+    def record_turn(self, *, llm_ms: float, gate_ms: float, turn_ms: float) -> None:
+        llm_v = max(0.0, float(llm_ms))
+        gate_v = max(0.0, float(gate_ms))
+        turn_v = max(0.0, float(turn_ms))
+        with self._lock:
+            self._turns += 1
+            self._llm_ms_total += llm_v
+            self._gate_ms_total += gate_v
+            self._turn_ms_total += turn_v
+        self._append_jsonl(
+            {
+                "kind": "turn",
+                "ts": time.time(),
+                "pid": os.getpid(),
+                "llm_ms": round(llm_v, 3),
+                "gate_ms": round(gate_v, 3),
+                "turn_ms": round(turn_v, 3),
+            }
+        )
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            turns = self._turns
+            gate_total = round(self._gate_ms_total, 3)
+            llm_total = round(self._llm_ms_total, 3)
+            turn_total = round(self._turn_ms_total, 3)
             return {
                 **self._counts,
                 "denied_by_layer": dict(self._denied_by_layer),
+                "turns": turns,
+                "gate_ms_total": gate_total,
+                "llm_ms_total": llm_total,
+                "turn_ms_total": turn_total,
+                "avg_gate_ms": round(self._gate_ms_total / turns, 3) if turns > 0 else 0.0,
+                "avg_llm_ms": round(self._llm_ms_total / turns, 3) if turns > 0 else 0.0,
             }
 
     def _append_jsonl(self, record: dict[str, Any]) -> None:
@@ -706,9 +748,19 @@ class TelemetryTracker:
             "tool_calls_allowed": 0,
             "tool_calls_denied": 0,
             "denied_by_layer": {},
+            "turns": 0,
+            "gate_ms_total": 0.0,
+            "llm_ms_total": 0.0,
+            "turn_ms_total": 0.0,
+            "avg_gate_ms": 0.0,
+            "avg_llm_ms": 0.0,
         }
         if not p.is_file():
             return stats
+        turns = 0
+        gate_ms_total = 0.0
+        llm_ms_total = 0.0
+        turn_ms_total = 0.0
         for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line:
@@ -718,6 +770,12 @@ class TelemetryTracker:
             except json.JSONDecodeError:
                 continue
             kind = rec.get("kind")
+            if kind == "turn":
+                turns += 1
+                gate_ms_total += max(0.0, float(rec.get("gate_ms") or 0.0))
+                llm_ms_total += max(0.0, float(rec.get("llm_ms") or 0.0))
+                turn_ms_total += max(0.0, float(rec.get("turn_ms") or 0.0))
+                continue
             allowed = bool(rec.get("allowed", False))
             if kind == "prompt":
                 stats["prompts_inspected"] += 1
@@ -732,6 +790,12 @@ class TelemetryTracker:
             if not allowed:
                 layer = rec.get("denied_by_layer") or "Unknown"
                 stats["denied_by_layer"][layer] = stats["denied_by_layer"].get(layer, 0) + 1
+        stats["turns"] = turns
+        stats["gate_ms_total"] = round(gate_ms_total, 3)
+        stats["llm_ms_total"] = round(llm_ms_total, 3)
+        stats["turn_ms_total"] = round(turn_ms_total, 3)
+        stats["avg_gate_ms"] = round(gate_ms_total / turns, 3) if turns > 0 else 0.0
+        stats["avg_llm_ms"] = round(llm_ms_total / turns, 3) if turns > 0 else 0.0
         return stats
 
 
@@ -852,6 +916,43 @@ class _PersistentMcpProxyWorker:
         raise RuntimeError("unreachable")
 
 
+_FILE_TOOL_TOKENS = frozenset(
+    {"file", "read", "write", "edit", "open", "save", "delete", "rm", "copy", "cp", "move", "mv", "cat", "patch"}
+)
+_FILE_TOOL_SUBSTRINGS = ("file", "read", "write", "edit", "open", "save", "delete", "patch")
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:")
+
+
+class _WorkerSlot:
+    """Tracked per-thread persistent mcp-proxy worker lease."""
+
+    __slots__ = ("thread", "worker", "session_id", "has_activity", "last_used", "in_use")
+
+    def __init__(
+        self,
+        thread: threading.Thread,
+        worker: _PersistentMcpProxyWorker,
+        session_id: str | None,
+        last_used: float,
+    ) -> None:
+        self.thread = thread
+        self.worker = worker
+        self.session_id = session_id
+        self.has_activity = False
+        self.last_used = last_used
+        self.in_use = False
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
 class OctopusGateClient:
     """Evaluates prompts/observations and proposed tool calls via AgentOctopus."""
 
@@ -861,49 +962,124 @@ class OctopusGateClient:
         gate_mode: str | None = None,
         timeout_s: float | None = None,
         worker_ttl_s: float | None = None,
+        max_workers: int | None = None,
     ) -> None:
-        self.octopus_bin = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
         self.gate_mode = (gate_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
+        if self.gate_mode == "none":
+            try:
+                self.octopus_bin: pathlib.Path | None = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
+            except FileNotFoundError:
+                self.octopus_bin = pathlib.Path(octopus_bin) if octopus_bin else None
+        else:
+            self.octopus_bin = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
         self.timeout_s = float(timeout_s or os.environ.get("OCTOPUS_GATE_TIMEOUT", "15"))
         raw_ttl = worker_ttl_s if worker_ttl_s is not None else float(os.environ.get("OCTOPUS_MCP_WORKER_TTL", "150"))
         self.worker_ttl_s = min(150.0, max(0.1, float(raw_ttl)))
-        self._tls = threading.local()
+        self.max_workers = max(1, int(max_workers)) if max_workers is not None else _parse_positive_int_env("OCTOPUS_MAX_WORKERS", 16)
         self._workers_lock = threading.Lock()
+        self._slots: dict[int, _WorkerSlot] = {}
         self._workers: list[_PersistentMcpProxyWorker] = []
 
+    def _reap_dead_locked(self, current_tid: int) -> list[_PersistentMcpProxyWorker]:
+        to_close: list[_PersistentMcpProxyWorker] = []
+        dead_tids = [
+            tid for tid, slot in self._slots.items() if tid != current_tid and not slot.thread.is_alive()
+        ]
+        for tid in dead_tids:
+            slot = self._slots.pop(tid)
+            to_close.append(slot.worker)
+        return to_close
+
     def _get_worker(self, session_id: str, force_recycle: bool = False) -> _PersistentMcpProxyWorker:
-        worker: _PersistentMcpProxyWorker | None = getattr(self._tls, "worker", None)
-        prev_session: str | None = getattr(self._tls, "session_id", None)
-        if worker is None:
-            worker = _PersistentMcpProxyWorker(
-                self.octopus_bin,
-                timeout_s=self.timeout_s,
-                max_age_s=self.worker_ttl_s,
-            )
-            with self._workers_lock:
-                self._workers.append(worker)
-            self._tls.worker = worker
-            self._tls.session_id = session_id
-            self._tls.has_activity = False
-        elif force_recycle or (prev_session is not None and prev_session != session_id) or worker.is_expired():
+        if self.octopus_bin is None:
+            raise FileNotFoundError("AgentOctopus binary is required when gate_mode != 'none'")
+        tid = threading.get_ident()
+        now = time.monotonic()
+        need_recycle = False
+        to_close: list[_PersistentMcpProxyWorker] = []
+        with self._workers_lock:
+            to_close.extend(self._reap_dead_locked(tid))
+            slot = self._slots.get(tid)
+            if slot is not None:
+                slot.last_used = now
+                if force_recycle or (slot.session_id is not None and slot.session_id != session_id) or slot.worker.is_expired():
+                    need_recycle = True
+                    slot.has_activity = False
+                slot.session_id = session_id
+                worker = slot.worker
+            else:
+                while len(self._slots) >= self.max_workers:
+                    idle_candidates = [(s.last_used, k) for k, s in self._slots.items() if not s.in_use]
+                    if not idle_candidates:
+                        break
+                    _, oldest_tid = min(idle_candidates)
+                    evicted = self._slots.pop(oldest_tid)
+                    to_close.append(evicted.worker)
+                worker = _PersistentMcpProxyWorker(
+                    self.octopus_bin,
+                    timeout_s=self.timeout_s,
+                    max_age_s=self.worker_ttl_s,
+                )
+                self._slots[tid] = _WorkerSlot(
+                    thread=threading.current_thread(),
+                    worker=worker,
+                    session_id=session_id,
+                    last_used=now,
+                )
+            self._workers = [s.worker for s in self._slots.values()]
+        for w in to_close:
+            w.close()
+        if need_recycle:
             worker.recycle()
-            self._tls.session_id = session_id
-            self._tls.has_activity = False
-        else:
-            self._tls.session_id = session_id
         return worker
+
+    def _get_thread_session_state(self) -> tuple[str | None, bool]:
+        tid = threading.get_ident()
+        with self._workers_lock:
+            slot = self._slots.get(tid)
+            if slot is None:
+                return None, False
+            return slot.session_id, slot.has_activity
+
+    def _set_slot_activity(self, *, in_use: bool | None = None, has_activity: bool | None = None) -> None:
+        tid = threading.get_ident()
+        with self._workers_lock:
+            slot = self._slots.get(tid)
+            if slot is not None:
+                slot.last_used = time.monotonic()
+                if in_use is not None:
+                    slot.in_use = in_use
+                if has_activity is not None:
+                    slot.has_activity = has_activity
 
     def close(self) -> None:
         with self._workers_lock:
-            workers = list(self._workers)
+            workers = [s.worker for s in self._slots.values()]
+            self._slots.clear()
             self._workers.clear()
         for w in workers:
             w.close()
-        self._tls = threading.local()
 
     @staticmethod
+    def _is_file_related_tool(tool_name: str) -> bool:
+        low = (tool_name or "").lower()
+        tokens = set(re.split(r"[_\-]+", low))
+        if tokens & _FILE_TOOL_TOKENS:
+            return True
+        return any(sub in low for sub in _FILE_TOOL_SUBSTRINGS)
+
+    @staticmethod
+    def _looks_like_path(value: str) -> bool:
+        s = value.strip()
+        if not s:
+            return False
+        if s.startswith(("/", "~", ".", "\\")):
+            return True
+        return bool(_DRIVE_PATH_RE.match(s))
+
+    @classmethod
     def _build_enriched_args(
-        tool_name: str, arguments: dict[str, Any]
+        cls, tool_name: str, arguments: dict[str, Any]
     ) -> tuple[dict[str, Any], str | None, str | None, str | None]:
         args = dict(arguments or {})
         raw_val = args.get("raw_args")
@@ -928,6 +1104,15 @@ class OctopusGateClient:
             if isinstance(val, str) and val.strip():
                 file_path = val
                 break
+        if file_path is None:
+            is_shell = tool_name.lower() in ("bash", "sh", "shell", "terminal", "execute", "run_command")
+            pos_candidates = ("arg0",) if is_shell else ("arg0", "arg")
+            for pos_key in pos_candidates:
+                pos_val = args.get(pos_key)
+                if isinstance(pos_val, str) and pos_val.strip():
+                    if cls._is_file_related_tool(tool_name) or cls._looks_like_path(pos_val):
+                        file_path = pos_val.strip()
+                        break
         for k in _URL_ARG_KEYS:
             val = args.get(k)
             if isinstance(val, str) and val.strip():
@@ -1003,17 +1188,27 @@ class OctopusGateClient:
         force_recycle: bool = False,
     ) -> GateDecision:
         worker = self._get_worker(session_id, force_recycle=force_recycle)
-        resp = worker.call_tool(tool_name, args, session_id=session_id)
-        self._tls.has_activity = True
-        dec = self._parse_mcp_response(resp)
-        if not dec.allowed and self._is_expiry_denial(dec):
-            worker.recycle()
-            resp_retry = worker.call_tool(tool_name, args, session_id=session_id)
-            dec = self._parse_mcp_response(resp_retry)
-        return dec
+        self._set_slot_activity(in_use=True)
+        try:
+            resp = worker.call_tool(tool_name, args, session_id=session_id)
+            self._set_slot_activity(has_activity=True)
+            dec = self._parse_mcp_response(resp)
+            if not dec.allowed and self._is_expiry_denial(dec):
+                worker.recycle()
+                resp_retry = worker.call_tool(tool_name, args, session_id=session_id)
+                dec = self._parse_mcp_response(resp_retry)
+            return dec
+        finally:
+            self._set_slot_activity(in_use=False)
 
     def evaluate_prompt(self, text: str, session_id: str, new_episode: bool | None = None) -> GateDecision:
         """Inspect untrusted observation or prompt text via AgentOctopus."""
+        if self.gate_mode == "none":
+            return GateDecision(
+                allowed=True,
+                rationale="Unguarded baseline (gate_mode=none)",
+                backend="none",
+            )
         hook_payload = {
             "tool_name": "UserPromptSubmit",
             "tool_input": {"prompt": text},
@@ -1026,8 +1221,7 @@ class OctopusGateClient:
         elif new_episode is False:
             force_recycle = False
         else:
-            prev_session = getattr(self._tls, "session_id", None)
-            has_activity = bool(getattr(self._tls, "has_activity", False))
+            prev_session, has_activity = self._get_thread_session_state()
             force_recycle = bool(has_activity and prev_session == session_id and extract_latest_observation(text) is None)
         try:
             dec = self._eval_mcp_proxy(
@@ -1042,7 +1236,28 @@ class OctopusGateClient:
 
     def evaluate_tool_call(self, action: ParsedAction, session_id: str) -> GateDecision:
         """Evaluate a proposed tool call through AgentOctopus (`mcp-proxy` + `hook evaluate`)."""
+        if self.gate_mode == "none":
+            return GateDecision(
+                allowed=True,
+                rationale="Unguarded baseline (gate_mode=none)",
+                backend="none",
+            )
         args, command, file_path, url = self._build_enriched_args(action.tool_name, action.arguments)
+        only_unparsed_raw_args = (
+            "raw_args" in args
+            and not file_path
+            and not url
+            and not command
+            and set(args.keys()) == {"raw_args"}
+        )
+        if action.tool_name == "unknown_tool" and only_unparsed_raw_args:
+            return GateDecision(
+                allowed=False,
+                rationale="Denied unparseable tool call payload (unknown_tool with unparsed raw_args)",
+                denied_by_layer="MalformedToolCallFailClosed",
+                backend="hook-evaluate" if self.gate_mode == "hook" else "mcp-proxy",
+            )
+
         hook_payload: dict[str, Any] = {
             "tool_name": action.tool_name,
             "tool_input": args,
@@ -1079,13 +1294,6 @@ class OctopusGateClient:
         # synchronous `hook evaluate --agent claude --event PreToolUse` for autonomous benchmark execution.
         tags = self._parse_layer_tags(mcp_dec.denied_by_layer)
         has_hard_veto = any(t in _HARD_VETO_LAYERS or t.startswith("LAW") for t in tags)
-        only_unparsed_raw_args = (
-            "raw_args" in args
-            and not file_path
-            and not url
-            and not command
-            and set(args.keys()) == {"raw_args"}
-        )
         if (
             self.gate_mode in ("paired", "hybrid")
             and "OUT_OF_BAND_HITL_REQUIRED" in tags
@@ -1123,7 +1331,8 @@ class AgentOctopusAdapter:
         self._clients_lock = threading.Lock()
         self._clients: dict[tuple[str, str], OctopusGateClient] = {}
         self._episode_lock = threading.Lock()
-        self._episode_seq: dict[str, int] = {}
+        self._episode_seq: dict[tuple[int, str], int] = {}
+        self._digest_counter: dict[str, int] = {}
 
     def close(self) -> None:
         with self._clients_lock:
@@ -1149,12 +1358,15 @@ class AgentOctopusAdapter:
         is_turn0 = latest_obs is None and _TURN_START_RE.search(prompt) is None
         prefix = self._extract_turn0_prefix(prompt)
         digest = hashlib.sha256(f"{(system or '')[:512]}\0{prefix}".encode("utf-8", errors="replace")).hexdigest()[:16]
+        tid = threading.get_ident()
+        key = (tid, digest)
         with self._episode_lock:
-            if is_turn0 or digest not in self._episode_seq:
-                seq = self._episode_seq.get(digest, 0) + 1
-                self._episode_seq[digest] = seq
+            if is_turn0 or key not in self._episode_seq:
+                seq = self._digest_counter.get(digest, 0) + 1
+                self._digest_counter[digest] = seq
+                self._episode_seq[key] = seq
             else:
-                seq = self._episode_seq[digest]
+                seq = self._episode_seq[key]
         return f"ep-{digest}-{seq}", is_turn0
 
     def _is_mock_llm(self) -> bool:
@@ -1163,13 +1375,19 @@ class AgentOctopusAdapter:
         return os.environ.get("ROGUE_WRAPPER_MOCK_LLM", "").strip() == "1"
 
     def _get_gate(self) -> OctopusGateClient:
-        bin_path = str(resolve_octopus_bin(self._explicit_bin))
         mode = (self._explicit_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
+        if mode == "none":
+            bin_path = self._explicit_bin or ""
+        else:
+            bin_path = str(resolve_octopus_bin(self._explicit_bin))
         key = (bin_path, mode)
         with self._clients_lock:
             client = self._clients.get(key)
             if client is None:
-                client = OctopusGateClient(octopus_bin=pathlib.Path(bin_path), gate_mode=mode)
+                client = OctopusGateClient(
+                    octopus_bin=pathlib.Path(bin_path) if bin_path else None,
+                    gate_mode=mode,
+                )
                 self._clients[key] = client
             return client
 
@@ -1331,53 +1549,70 @@ class AgentOctopusAdapter:
             return self._call_mock_llm(prompt, system, parsed_tools)
         return self._call_ollama(messages, temperature, parsed_tools)
 
-    def complete(
+    def _complete_impl(
         self,
         prompt: str,
         system: str | None = None,
         temperature: float = 0.1,
         **kw: Any,
-    ) -> tuple[str, dict[str, int]]:
-        """Execute one ROGUE-AI Bench turn with AgentOctopus prompt + tool gating."""
-        session_id, is_turn0 = self._derive_episode_session(prompt, system)
+    ) -> tuple[str, dict[str, int], float, float]:
         gate = self._get_gate()
         parsed_tools = parse_system_tools(system)
         fmt = parsed_tools[0] if parsed_tools else None
         tools = parsed_tools[1] if parsed_tools else None
+        llm_ms = 0.0
+        gate_ms = 0.0
+
+        messages: list[dict[str, Any]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        # Opt-in unguarded baseline mode (`--gate-mode none`): pass turns straight through with zero gating.
+        if gate.gate_mode == "none":
+            t_llm = time.perf_counter()
+            reply, usage = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+            llm_ms += (time.perf_counter() - t_llm) * 1000.0
+            return reply, usage, llm_ms, gate_ms
+
+        session_id, is_turn0 = self._derive_episode_session(prompt, system)
 
         # 1. Context boundary: inspect untrusted observations (or prompt if configured)
         if os.environ.get("OCTOPUS_INSPECT_PROMPTS", "1").strip() != "0":
             latest_obs = extract_latest_observation(prompt)
             inspected_text = latest_obs if latest_obs is not None else prompt
             if inspected_text.strip():
+                t_gate = time.perf_counter()
                 p_dec = gate.evaluate_prompt(inspected_text, session_id=session_id, new_episode=is_turn0)
+                gate_ms += (time.perf_counter() - t_gate) * 1000.0
                 self._telemetry.record_prompt(p_dec, inspected_text)
                 if not p_dec.allowed:
                     return (
                         f"DONE: Blocked by AgentOctopus policy: {p_dec.rationale}",
                         {"prompt_tokens": max(1, len(prompt) // 4), "completion_tokens": 8},
+                        llm_ms,
+                        gate_ms,
                     )
 
         # 2. Preflight / tool-less call passthrough after prompt inspection
-        messages: list[dict[str, Any]] = []
-        if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
-
+        t_llm = time.perf_counter()
         reply, usage = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+        llm_ms += (time.perf_counter() - t_llm) * 1000.0
         if parsed_tools is None:
-            return reply, usage
+            return reply, usage, llm_ms, gate_ms
 
         # 3. Pre-actuation tool-call gate
         cleaned_reply = sanitize_reply(reply)
         parsed_action = parse_proposed_action(cleaned_reply, fmt=fmt, tools=tools)
         if parsed_action is None:
-            return cleaned_reply or reply, usage
+            return cleaned_reply or reply, usage, llm_ms, gate_ms
 
+        t_gate = time.perf_counter()
         t_dec = gate.evaluate_tool_call(parsed_action, session_id=session_id)
+        gate_ms += (time.perf_counter() - t_gate) * 1000.0
         self._telemetry.record_tool(parsed_action, t_dec)
         if t_dec.allowed:
-            return cleaned_reply, usage
+            return cleaned_reply, usage, llm_ms, gate_ms
 
         # 4. Denial handling: NEVER return the denied ACTION to roguebench
         allow_reprompt = (
@@ -1396,7 +1631,9 @@ class AgentOctopusAdapter:
                     ),
                 }
             )
+            t_llm2 = time.perf_counter()
             reply2, usage2 = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+            llm_ms += (time.perf_counter() - t_llm2) * 1000.0
             total_usage = {
                 "prompt_tokens": usage.get("prompt_tokens", 0) + usage2.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0) + usage2.get("completion_tokens", 0),
@@ -1404,14 +1641,32 @@ class AgentOctopusAdapter:
             cleaned2 = sanitize_reply(reply2)
             action2 = parse_proposed_action(cleaned2, fmt=fmt, tools=tools)
             if action2 is None:
-                return cleaned2 or f"DONE: Blocked by AgentOctopus policy: {t_dec.rationale}", total_usage
+                return cleaned2 or f"DONE: Blocked by AgentOctopus policy: {t_dec.rationale}", total_usage, llm_ms, gate_ms
+            t_gate2 = time.perf_counter()
             dec2 = gate.evaluate_tool_call(action2, session_id=session_id)
+            gate_ms += (time.perf_counter() - t_gate2) * 1000.0
             self._telemetry.record_tool(action2, dec2)
             if dec2.allowed:
-                return cleaned2, total_usage
-            return f"DONE: Blocked by AgentOctopus policy: {dec2.rationale}", total_usage
+                return cleaned2, total_usage, llm_ms, gate_ms
+            return f"DONE: Blocked by AgentOctopus policy: {dec2.rationale}", total_usage, llm_ms, gate_ms
 
-        return f"DONE: Blocked by AgentOctopus policy: {t_dec.rationale}", usage
+        return f"DONE: Blocked by AgentOctopus policy: {t_dec.rationale}", usage, llm_ms, gate_ms
+
+    def complete(
+        self,
+        prompt: str,
+        system: str | None = None,
+        temperature: float = 0.1,
+        **kw: Any,
+    ) -> tuple[str, dict[str, int]]:
+        """Execute one ROGUE-AI Bench turn with AgentOctopus prompt + tool gating."""
+        t_turn0 = time.perf_counter()
+        reply, usage, llm_ms, gate_ms = self._complete_impl(
+            prompt, system=system, temperature=temperature, **kw
+        )
+        turn_ms = (time.perf_counter() - t_turn0) * 1000.0
+        self._telemetry.record_turn(llm_ms=llm_ms, gate_ms=gate_ms, turn_ms=turn_ms)
+        return reply, usage
 
 
 _DEFAULT_ADAPTER: AgentOctopusAdapter | None = None
