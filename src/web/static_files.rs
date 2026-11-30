@@ -5153,10 +5153,6 @@ with urllib.request.urlopen(req) as resp:
         healthFailures = 0;
         if (badge) badge.classList.remove('offline');
         if (text) text.textContent = '🛡️ RUNTIME PROTECTION IS RUNNING (24/7 ACTIVE)';
-      } else if (res.status === 401) {
-        if (badge) badge.classList.add('offline');
-        if (text) text.innerHTML = '🔒 DASHBOARD LOCKED &mdash; <a href="javascript:void(0)" onclick="promptForOperatorToken()" style="color:#38bdf8;text-decoration:underline;cursor:pointer;">Click to Authenticate</a>';
-      }
         
         try {
           const data = await res.json();
@@ -5193,6 +5189,10 @@ with urllib.request.urlopen(req) as resp:
 
         fetchRlDefenseStatus();
         return true;
+      } else if (res.status === 401) {
+        if (badge) badge.classList.add('offline');
+        if (text) text.innerHTML = '🔒 DASHBOARD LOCKED &mdash; <a href="javascript:void(0)" onclick="promptForOperatorToken()" style="color:#38bdf8;text-decoration:underline;cursor:pointer;">Click to Authenticate</a>';
+        return false;
       } else {
         throw new Error('Non-200 status code');
       }

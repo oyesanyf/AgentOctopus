@@ -595,6 +595,28 @@ fn test_ao_find_05_dashboard_html_token_scraping_blocked_and_single_use_bootstra
     let (direct_csrf, direct_cookie) = resolve_index_session_token(&token_get);
     assert_eq!(direct_csrf.len(), 64, "Direct token must mint session CSRF token");
     assert!(direct_cookie.is_some(), "Direct token must issue Set-Cookie header");
+
+    // 5D. Direct top-level loopback browser navigation mints session; cross-site navigation is rejected
+    let browser_nav = GuardRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        headers: "GET / HTTP/1.1\r\nHost: 127.0.0.1:5050\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Site: none\r\n",
+        local_port: 5050,
+    };
+    let (nav_csrf, nav_cookie) = resolve_index_session_token(&browser_nav);
+    assert_eq!(nav_csrf.len(), 64, "Direct loopback browser navigation must mint session CSRF token");
+    assert!(nav_cookie.is_some(), "Direct loopback browser navigation must issue Set-Cookie header");
+
+    let cross_site_nav = GuardRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        headers: "GET / HTTP/1.1\r\nHost: 127.0.0.1:5050\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Site: cross-site\r\n",
+        local_port: 5050,
+    };
+    let (cross_csrf, cross_cookie) = resolve_index_session_token(&cross_site_nav);
+    assert!(cross_csrf.is_empty() && cross_cookie.is_none(), "Cross-site navigation must never mint a session");
 }
 
 // ============================================================================

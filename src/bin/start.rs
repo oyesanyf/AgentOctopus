@@ -82,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("      --service <ACTION> Manage native OS service (install, delete, start, stop, restart, status, run)");
         println!("      --no-browser       Suppress automatic WebUI browser launch");
         println!("      --daemon           Run headless without browser or interactive console");
-        println!("      --port <PORT>      Specify loopback WebUI port (default: 3030)");
+        println!("      --port <PORT>      Specify loopback WebUI port (default: 5050)");
         println!("  -h, --help             Print help information");
         std::process::exit(0);
     }
@@ -210,12 +210,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         check_startup_dependencies_and_toolchains(console_requested);
     });
 
-    // Select port dynamically: default to 3030 (or --port / OCTOPUS_PORT), then probe 3030..=3040, 5005..=5099, 8080..=8099, or OS port 0
+    // Select port dynamically: default to 5050 (or --port / OCTOPUS_PORT), then probe 5050..=5099, 5005..=5049, 3030..=3040, 8080..=8099, or OS port 0
     let mut preferred_port: u16 = std::env::var("OCTOPUS_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|&p| p != 0 && p != 5000)
-        .unwrap_or(3030);
+        .unwrap_or(5050);
 
     for i in 0..args.len() {
         if (args[i] == "--port" || args[i] == "-p") && i + 1 < args.len() {
@@ -247,21 +247,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let addr = format!("127.0.0.1:{}", selected_port);
     let fallback_port = selected_port;
-    let bootstrap_nonce = agent_octopus::web::request_guard::issue_bootstrap_nonce();
-    let operator_token = agent_octopus::web::request_guard::dashboard_token();
-    let bootstrap_url = format!("http://127.0.0.1:{}/?bootstrap={}", selected_port, bootstrap_nonce);
-    let token_url = format!("http://127.0.0.1:{}/?token={}", selected_port, operator_token);
-    let direct_url = format!("http://127.0.0.1:{}", selected_port);
+    let _bootstrap_nonce = agent_octopus::web::request_guard::issue_bootstrap_nonce();
+    let dashboard_url = format!("http://127.0.0.1:{}", selected_port);
 
     let _ = std::fs::create_dir_all("logs");
-    let _ = std::fs::write("logs/dashboard_url.txt", format!("{}\n{}\n{}\n", bootstrap_url, token_url, direct_url));
+    let _ = std::fs::write("logs/dashboard_url.txt", format!("{}\n", dashboard_url));
     let _ = std::fs::write("logs/active_port.txt", selected_port.to_string());
 
     if console_requested {
-        println!("  [+] Web Dashboard URL: {}", bootstrap_url);
-        println!("  [+] Token Auth URL:    {}", token_url);
-        println!("  [+] Loopback Origin:   {}", direct_url);
-        println!("  [+] Operator Token:    {}", operator_token);
+        println!("  [+] Web Dashboard URL: {}", dashboard_url);
         if !no_browser_cli {
             println!("  [+] Launching your web browser...");
         }
@@ -274,7 +268,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Wait until the loopback Web UI TCP listener is actually accepting connections before
     // opening the user's default browser (prevents ERR_CONNECTION_REFUSED during cold starts
     // such as right after an MSI installation). Never spawns any cmd.exe shell window.
-    let browser_bootstrap_nonce = bootstrap_nonce.clone();
     tokio::spawn(async move {
         if no_browser_cli
             || std::env::var("OCTOPUS_NO_BROWSER").is_ok()
@@ -303,10 +296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             sleep(Duration::from_millis(150)).await;
         }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let url_for_browser = format!(
-                "http://127.0.0.1:{}/?bootstrap={}",
-                active_port, browser_bootstrap_nonce
-            );
+            let url_for_browser = format!("http://127.0.0.1:{}", active_port);
             #[cfg(target_os = "windows")]
             {
                 // Never execute "cmd /c start" as that opens an unwanted console window.

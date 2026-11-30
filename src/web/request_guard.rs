@@ -193,15 +193,48 @@ fn extract_cookie_value<'a>(headers: &'a str, cookie_name: &str) -> Option<&'a s
     None
 }
 
+fn is_trusted_loopback_browser_navigation(req: &GuardRequest<'_>) -> bool {
+    if req.method != "GET" || (req.path != "/" && req.path != "/index.html") {
+        return false;
+    }
+    let host = header_value(req.headers, "host")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let authorities = allowed_authorities(req.local_port);
+    if !authorities.iter().any(|a| *a == host) {
+        return false;
+    }
+    if let Some(origin) = header_value(req.headers, "origin") {
+        let origin_lc = origin.to_ascii_lowercase();
+        if !authorities
+            .iter()
+            .any(|a| origin_lc == format!("http://{}", a))
+        {
+            return false;
+        }
+    }
+    let mode_ok = header_value(req.headers, "sec-fetch-mode")
+        .map(|v| v.eq_ignore_ascii_case("navigate"))
+        .unwrap_or(false);
+    let dest_ok = header_value(req.headers, "sec-fetch-dest")
+        .map(|v| v.eq_ignore_ascii_case("document"))
+        .unwrap_or(false);
+    let site_ok = header_value(req.headers, "sec-fetch-site")
+        .map(|v| v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("same-origin"))
+        .unwrap_or(false);
+    mode_ok && dest_ok && site_ok
+}
+
 /// Resolves the session-scoped CSRF token to inject into `index.html` (`AO-FIND-05`).
 ///
 /// - If the request carries a valid `Cookie: Octopus-Session=<sid>`, returns that session's CSRF token.
-/// - If the request carries the single-use `?bootstrap=<nonce>` query parameter (or the authoritative
-///   `X-Octopus-Token` header), consumes the bootstrap nonce, mints a new `(session_id, csrf_token)`
-///   pair, and returns `(csrf_token, Some("Set-Cookie: ..."))`.
-/// - If the request is an unauthenticated `GET /` (e.g., a local process attempting to scrape the
-///   HTML for `<meta name="octopus-token">`), returns `(String::new(), None)` so **no reusable token**
-///   is exposed in the HTML response.
+/// - If the request carries the single-use `?bootstrap=<nonce>` query parameter, direct operator
+///   `?token=<tok>` / `X-Octopus-Token`, or is a direct top-level loopback browser document navigation
+///   (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Site: none|same-origin`),
+///   mints a new `(session_id, csrf_token)` pair and returns `(csrf_token, Some("Set-Cookie: ..."))`.
+/// - If the request is an unauthenticated non-browser `GET /` (e.g., a local process attempting to scrape
+///   the HTML for `<meta name="octopus-token">`) or a cross-site navigation, returns `(String::new(), None)`
+///   so **no reusable token** is exposed in the HTML response.
 pub fn resolve_index_session_token(req: &GuardRequest<'_>) -> (String, Option<String>) {
     // 1. Check existing authenticated session cookie
     if let Some(sid) = extract_cookie_value(req.headers, SESSION_COOKIE_NAME) {
@@ -214,7 +247,8 @@ pub fn resolve_index_session_token(req: &GuardRequest<'_>) -> (String, Option<St
         }
     }
 
-    // 2. Check single-use bootstrap nonce in query (`?bootstrap=<nonce>`), direct operator token (`?token=<tok>`), or authoritative header
+    // 2. Check single-use bootstrap nonce (`?bootstrap=<nonce>`), direct operator token (`?token=<tok>`),
+    //    authoritative header, or direct top-level loopback browser document navigation
     let bootstrap_ok = if let Some(presented_nonce) = query_param(req.query, "bootstrap") {
         if !presented_nonce.is_empty() {
             if let Ok(mut guard) = bootstrap_nonce_store().lock() {
@@ -239,7 +273,7 @@ pub fn resolve_index_session_token(req: &GuardRequest<'_>) -> (String, Option<St
     } else if let Some(hdr_tok) = header_value(req.headers, TOKEN_HEADER) {
         !hdr_tok.is_empty() && constant_time_str_eq(hdr_tok, dashboard_token())
     } else {
-        false
+        is_trusted_loopback_browser_navigation(req)
     };
 
     if bootstrap_ok {
@@ -462,9 +496,7 @@ pub fn inject_token_into_index(index_html: &str, token: &str) -> String {
             "<meta name=\"octopus-token\" content=\"{}\">",
             "<script>(function(){{",
             "var t=document.querySelector('meta[name=\"octopus-token\"]').content;",
-            "if(!t){{try{{t=sessionStorage.getItem('octopus_token')||localStorage.getItem('octopus_token')||'';}}catch(e){{}}}}",
-            "if(t){{try{{sessionStorage.setItem('octopus_token',t);localStorage.setItem('octopus_token',t);}}catch(e){{}}}}",
-            "window.__octopusSetToken=function(tok){{if(tok){{t=tok;try{{sessionStorage.setItem('octopus_token',tok);localStorage.setItem('octopus_token',tok);}}catch(e){{}}}}}};",
+            "window.__octopusSetToken=function(tok){{if(tok){{t=tok;}}}};",
             "var of=window.fetch;",
             "window.fetch=function(i,o){{o=Object.assign({{}},o||{{}});",
             "var h=new Headers(o.headers||((typeof Request!=='undefined'&&i instanceof Request)?i.headers:undefined));",

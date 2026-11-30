@@ -83,7 +83,7 @@ async fn main() {
         || cli_args.get(1).map(|s| s.as_str()) == Some("ui")
         || cli_args.iter().any(|a| a == "--serve" || a == "--ui")
     {
-        let mut preferred_port: u16 = 3030;
+        let mut preferred_port: u16 = 5050;
         for i in 1..cli_args.len() {
             if (cli_args[i] == "--port" || cli_args[i] == "-p") && i + 1 < cli_args.len() {
                 if let Ok(p) = cli_args[i + 1].parse::<u16>() {

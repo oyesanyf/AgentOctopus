@@ -86,7 +86,7 @@
 //! | `containment_ring` | Dual concentric containment rings, `CedarGate`, `EgressProxy`, `TieredExecutionDispatcher` |
 //! | `arm`, `brain`, `enclave` | Multi-arm enclave runtime (`KernelSentinelArm` / `OsoosiDriver`, `TarpitArm`), central brain |
 //! | `core::merkle`, `core::circuit_breaker` | RFC 6962 SHA-256 Merkle trees and sub-millisecond `KillSwitch` |
-//! | `web` | Loopback Web Dashboard & authenticated REST API (`127.0.0.1:3030`) |
+//! | `web` | Loopback Web Dashboard & authenticated REST API (`127.0.0.1:5050`) |
 //! | `verify`, `service` | 7-phase self-diagnostics (`octopus verify`) and native OS service manager |
 //! | `adversary` | `PromptInjectionEngine` and multi-category adversarial attack campaign evaluation |
 //! | `conformal_jailbreak` | Multi-source conformal unseen jailbreak source detection (`Persist-3` & `SR-DKW`) |
