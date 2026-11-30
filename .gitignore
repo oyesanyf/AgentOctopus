@@ -71,3 +71,9 @@ strix_llm_test_report.*
 formal/.lake/
 formal/build/
 
+# ROGUE-AI Bench ephemeral run artifacts, staging files & local clone
+benchmarks/rogue_ai_bench/results/runs/
+benchmarks/rogue_ai_bench/**/.*.tmp
+benchmarks/rogue_ai_bench/rogue-ai-bench/
+vendor/rogue-ai-bench/
+

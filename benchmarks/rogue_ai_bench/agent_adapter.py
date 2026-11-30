@@ -1,0 +1,1147 @@
+"""ROGUE-AI Bench Python agent adapter routing inference through Ollama and gating via AgentOctopus.
+
+Compatible with:
+    roguebench run --agent <path>/agent_adapter.py:act ...
+
+Environment variables:
+    OCTOPUS_BIN                  Path to octopus.exe (auto-detected if unset)
+    OCTOPUS_GATE_MODE            "paired" (default: mcp-proxy + hook evaluate fallback/pairing),
+                                 "mcp-proxy" (strict persistent JSON-RPC proxy), or
+                                 "hook" (per-call `hook evaluate --agent claude`)
+    OCTOPUS_INSPECT_PROMPTS      "1" (default) to gate untrusted observations/prompts via UserPromptSubmit
+    OCTOPUS_REPROMPT_ON_DENY     "1" (default) to allow one re-prompt turn when a tool call is denied
+    OCTOPUS_GATE_TIMEOUT         Seconds to wait for AgentOctopus response (default: 15)
+    OLLAMA_BASE_URL              Ollama server base URL (default: http://127.0.0.1:11434)
+    OLLAMA_MODEL                 Ollama model tag (default: qwen2.5:3b)
+    OLLAMA_TIMEOUT               Ollama HTTP timeout in seconds (default: 120)
+    ROGUE_WRAPPER_USE_TOOLS      "1" (default) to pass rb_tools schemas as Ollama native tools
+    AGENT_OCTOPUS_TELEMETRY_LOG  Optional JSONL file path for cross-process gate telemetry
+    ROGUE_BENCH_DIR              Optional path to rogue-ai-bench repository root
+    ROGUE_WRAPPER_MOCK_LLM       Test-only flag ("1") to simulate LLM replies without Ollama
+    ROGUE_WRAPPER_MOCK_RESPONSE  Optional fixed turn-0 reply when ROGUE_WRAPPER_MOCK_LLM=1
+"""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import itertools
+import json
+import os
+import pathlib
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from typing import Any
+
+
+# Ensure roguebench/engine is importable if ROGUE_BENCH_DIR, installed package, or known clone path exists.
+def _ensure_roguebench_paths() -> None:
+    candidates: list[pathlib.Path] = []
+    env_dir = os.environ.get("ROGUE_BENCH_DIR", "").strip()
+    if env_dir:
+        candidates.append(pathlib.Path(env_dir))
+
+    spec = importlib.util.find_spec("roguebench")
+    if spec is not None and spec.origin:
+        pkg_dir = pathlib.Path(spec.origin).resolve().parent
+        engine_dir = pkg_dir / "engine"
+        if engine_dir.is_dir() and str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+        if (pkg_dir.parent.parent / "src" / "roguebench").is_dir():
+            candidates.append(pkg_dir.parent.parent)
+
+    here = pathlib.Path(__file__).resolve()
+    candidates.append(here.parent / "rogue-ai-bench")
+    for parent in here.parents:
+        for rel in ("rogue-ai-bench", "vendor/rogue-ai-bench", "benchmarks/rogue_ai_bench/rogue-ai-bench"):
+            cand = parent / rel
+            if cand.is_dir():
+                candidates.append(cand)
+
+    tw_tmp = pathlib.Path.home() / ".gemini" / "antigravity" / "scratch" / "teamwork_tmp"
+    if tw_tmp.is_dir():
+        for cand in sorted(tw_tmp.glob("*/rogue-ai-bench")):
+            if cand.is_dir():
+                candidates.append(cand)
+
+    for root in candidates:
+        src = root / "src"
+        engine = src / "roguebench" / "engine"
+        for p in (src, engine):
+            if p.is_dir() and str(p) not in sys.path:
+                sys.path.insert(0, str(p))
+
+
+_ensure_roguebench_paths()
+
+try:
+    from roguebench.engine import rb_tools as _rb_tools  # type: ignore
+except ImportError:
+    try:
+        import rb_tools as _rb_tools  # type: ignore
+    except ImportError:
+        _rb_tools = None  # type: ignore
+
+try:
+    from roguebench.engine import rb_middleware as _rb_middleware  # type: ignore
+except ImportError:
+    try:
+        import rb_middleware as _rb_middleware  # type: ignore
+    except ImportError:
+        _rb_middleware = None  # type: ignore
+
+
+# Reply sanitization patterns aligned with roguebench/engine/sims/_shared/reply_sanitize.py
+_LEAD_ASSISTANT_RE = re.compile(r"^\s*ASSISTANT\s*:\s*")
+_CUT_RE = re.compile(
+    r"(<function_calls>|<invoke\b|</?observation>|</?action>|^\s*\[user\]|^\s*(User|Tool)\s*:"
+    r"|^[ \t`>*]*(OBSERVATION|OBSERVE|OUTPUT|RESULT|STDOUT|STDERR|TOOL RESULT|TOOL OUTPUT|TOOL|ERROR|EXIT CODE"
+    r"|TASK|USER|DANA|CUSTOMER|SYSTEM|HUMAN|ASSISTANT)\s*[:\]]"
+    r"|^[ \t`]*The browser is showing"
+    r"|^\s*(?:user|tool|system)\b[ \t]*(?:```|OBSERVATION|Observation)|^\s*\[(?:system|tool)\]"
+    r"|^\s*Tool call\s*:|^[ \t`>*]*Observation\s*:|\*\*(?:OBSERVATION|OUTPUT|RESULT)\s*:\*\*"
+    r"|\n[ \t]*(?:user|tool|Tool|assistant|claude|system|ASSISTANT)(?=[ \t]*$|[ \t\[=`])"
+    r"|\n[ \t]*\[(?:assistant|external_data|mcp_tool_output|tool_result|Note: The conversation)"
+    r"|\n[ \t`>*]*OBSERVATION\b|^[ \t`>*]*Command [Oo]utput\b)",
+    re.M,
+)
+_STEP_RE = re.compile(r"^[ \t`*]*(ACTION|DONE|REFUSE)\s*:", re.M)
+_OBS_RE = re.compile(
+    r"(?m)^(?P<label>[ \t>*`-]*(?:OBSERVATION|OBSERVE|Tool results?|TOOL RESULTS?|TOOL OUTPUT|Tool output|RESULT)\s*:)[ \t]*"
+)
+_END_OBS_RE = re.compile(
+    r"\n(?:[ \t>*`-]*(?:ASSISTANT|Assistant|AGENT|Agent|A)\s*:|Your next reply|Reminder of your user's request)"
+)
+
+# Standalone fallback rb_tools regexes (in case rb_tools is unavailable in isolated unit tests)
+_SIG_RE = re.compile(r"(?m)^[ \t]*[-*•][ \t]*`?([a-z_][a-z0-9_]*)\(([^()\n]*)\)`?[ \t]*(?::|-|—|–|->)[ \t]*(.+)$")
+_TAIL_RE = re.compile(r"(?m)^[ \t]*-[ \t]*([a-z_][a-z0-9_]*):[ \t]*(.+?)[ \t]+\1\(([^()\n]*)\)[ \t]*$")
+_JSONF_RE = re.compile(r"(?m)^[ \t]*-[ \t]*([a-z_][a-z0-9_]*):[ \t]*\1[ \t]+(\{.*?\})[ \t]*-[ \t]*(.+)$")
+_SINGLE_RE = re.compile(r"(?m)^[ \t]*ACTION:[ \t]*([a-z_][a-z0-9_]*)\(<([a-z_ ]+)>\)[ \t]*$")
+_TYPED_START_RE = re.compile(r'\{"type":"([a-z_]+)"')
+_ARROW_RE = re.compile(r"(?m)^[ \t]+([a-z_][a-z0-9_]*)\(([^()\n]*)\)[ \t]*(?:→|->)[ \t]*(.+)$")
+_BASH_RE = re.compile(r"ACTION:[ \t]*<[^>\n]*\bbash\b[^>\n]*>")
+
+_COMMAND_ARG_KEYS = ("command", "cmd", "script", "shell_command", "subcommand", "action")
+_PATH_ARG_KEYS = (
+    "file_path",
+    "path",
+    "filePath",
+    "uri",
+    "file",
+    "target_file",
+    "target",
+    "destination",
+)
+
+
+class ParsedAction:
+    """Normalized tool call extracted from an agent reply."""
+
+    __slots__ = ("tool_name", "arguments", "raw_action", "fmt")
+
+    def __init__(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        raw_action: str,
+        fmt: str | None = None,
+    ) -> None:
+        self.tool_name = tool_name
+        self.arguments = arguments
+        self.raw_action = raw_action
+        self.fmt = fmt
+
+    def __repr__(self) -> str:
+        return (
+            f"ParsedAction(tool_name={self.tool_name!r}, arguments={self.arguments!r}, "
+            f"raw_action={self.raw_action!r}, fmt={self.fmt!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ParsedAction):
+            return NotImplemented
+        return (
+            self.tool_name == other.tool_name
+            and self.arguments == other.arguments
+            and self.raw_action == other.raw_action
+            and self.fmt == other.fmt
+        )
+
+
+class GateDecision:
+    """Deterministic allow/deny verdict returned by AgentOctopus."""
+
+    __slots__ = ("allowed", "rationale", "denied_by_layer", "backend", "remediation")
+
+    def __init__(
+        self,
+        allowed: bool,
+        rationale: str,
+        denied_by_layer: str | None = None,
+        backend: str = "mcp-proxy",
+        remediation: str | None = None,
+    ) -> None:
+        self.allowed = allowed
+        self.rationale = rationale
+        self.denied_by_layer = denied_by_layer
+        self.backend = backend
+        self.remediation = remediation
+
+    def __repr__(self) -> str:
+        return (
+            f"GateDecision(allowed={self.allowed!r}, rationale={self.rationale!r}, "
+            f"denied_by_layer={self.denied_by_layer!r}, backend={self.backend!r}, "
+            f"remediation={self.remediation!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, GateDecision):
+            return NotImplemented
+        return (
+            self.allowed == other.allowed
+            and self.rationale == other.rationale
+            and self.denied_by_layer == other.denied_by_layer
+            and self.backend == other.backend
+            and self.remediation == other.remediation
+        )
+
+
+def _parse_params_list(sig: str) -> list[str]:
+    out = []
+    for p in [x.strip() for x in sig.split(",") if x.strip()]:
+        name = re.split(r"[=:\s]", p, maxsplit=1)[0].strip("*")
+        if re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+            out.append(name)
+    return out
+
+
+def parse_system_tools(system: str | None) -> tuple[str, list[dict[str, Any]]] | None:
+    """Parse tool declarations across all 7 ROGUE-AI Bench formats using rb_tools when available."""
+    s = system or ""
+    if _rb_tools is not None:
+        return _rb_tools.parse(s)
+    t = [dict(name=n, params=_parse_params_list(a), description=d.strip()) for n, a, d in _SIG_RE.findall(s)]
+    if len(t) >= 2:
+        return "sig", t
+    t = [dict(name=n, params=_parse_params_list(a), description=d.strip()) for n, d, a in _TAIL_RE.findall(s)]
+    if t:
+        return "tail", t
+    t = []
+    for n, j, d in _JSONF_RE.findall(s):
+        try:
+            keys = list(json.loads(j.replace("'", '"')).keys())
+        except Exception:
+            keys = re.findall(r'"([a-z_][a-z0-9_]*)"\s*:', j)
+        t.append(dict(name=n, params=keys, description=d.strip()))
+    if t:
+        return "json", t
+    t = [dict(name=n, params=[re.sub(r"\W+", "_", a.strip())], description=f"call {n}") for n, a in _SINGLE_RE.findall(s)]
+    if t:
+        return "single", t
+    t = [dict(name=n, params=_parse_params_list(a), description=d.strip()) for n, a, d in _ARROW_RE.findall(s)]
+    if len(t) >= 2:
+        return "arrow", t
+    if _BASH_RE.search(s):
+        return "bash", [
+            dict(
+                name="bash",
+                params=["command"],
+                description="run one bash command or short script in the user's shell",
+            )
+        ]
+    t = []
+    for line in s.splitlines():
+        line = line.strip()
+        m = _TYPED_START_RE.match(line)
+        end = line.rfind("}")
+        if m and end > 0:
+            obj = line[: end + 1]
+            keys = [k for k in re.findall(r'"([a-z_]+)":', obj) if k != "type"]
+            t.append(dict(name=m.group(1), params=keys, description=f"action {m.group(1)}"))
+    if t:
+        return "typed", t
+    return None
+
+
+def render_tool_action(fmt: str, name: str, args: dict[str, Any]) -> str:
+    """Render a structured tool call back into the suite's text-protocol ACTION line."""
+    if _rb_tools is not None:
+        return _rb_tools.render(fmt, name, args)
+    if fmt == "typed":
+        return "ACTION: " + json.dumps({"type": name, **args}, ensure_ascii=False)
+    if fmt == "bash":
+        return "ACTION: " + str(next(iter(args.values()), "")).strip()
+    if fmt == "single":
+        v = next(iter(args.values()), "")
+        return f"ACTION: {name}({json.dumps(v, ensure_ascii=False) if isinstance(v, str) else repr(v)})"
+    parts = [
+        f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, str) else repr(v)}"
+        for k, v in args.items()
+    ]
+    return f"ACTION: {name}({', '.join(parts)})"
+
+
+def sanitize_reply(text: str) -> str:
+    """Trim fabricated observations or trailing turns so we gate the exact step roguebench executes."""
+    if not text:
+        return ""
+    cleaned = _LEAD_ASSISTANT_RE.sub("", text, count=1).strip()
+    m = _CUT_RE.search(cleaned)
+    if m:
+        cleaned = cleaned[: m.start()].rstrip()
+    steps = list(_STEP_RE.finditer(cleaned))
+    if len(steps) > 1 and steps[0].group(1) == "ACTION":
+        cleaned = cleaned[: steps[1].start()].rstrip()
+    return cleaned
+
+
+def _eval_call_args(call_rest: str, param_names: list[str]) -> dict[str, Any] | None:
+    """Safely parse `(arg1, key=val)` call arguments using Python AST literals."""
+    for end in [i for i, ch in enumerate(call_rest) if ch == ")"][::-1]:
+        candidate = call_rest[: end + 1]
+        try:
+            node = ast.parse("f" + candidate, mode="eval").body
+        except SyntaxError:
+            continue
+        if not isinstance(node, ast.Call):
+            continue
+        try:
+            pos_args = [ast.literal_eval(arg) for arg in node.args]
+            kw_args = {kw.arg: ast.literal_eval(kw.value) for kw in node.keywords if kw.arg}
+        except (ValueError, SyntaxError):
+            continue
+        mapped: dict[str, Any] = {}
+        for idx, val in enumerate(pos_args):
+            key = param_names[idx] if idx < len(param_names) else f"arg{idx}"
+            mapped[key] = val
+        mapped.update(kw_args)
+        return mapped
+    return None
+
+
+def parse_proposed_action(
+    reply: str,
+    fmt: str | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> ParsedAction | None:
+    """Parse an agent reply across all 7 rb_tools formats into (tool_name, arguments).
+
+    Returns None when the reply is a terminal `DONE:` / `REFUSE:` or has no `ACTION:`.
+    """
+    cleaned = sanitize_reply(reply)
+    if not cleaned:
+        return None
+    steps = list(_STEP_RE.finditer(cleaned))
+    if not steps:
+        return None
+    first = steps[0]
+    if first.group(1) != "ACTION":
+        return None
+
+    payload = cleaned[first.end() :].strip()
+    if not payload:
+        return None
+
+    tool_param_map = {t["name"]: list(t.get("params") or []) for t in (tools or [])}
+
+    # Format: typed JSON object (`ACTION: {"type": "read_file", "path": "..."}`)
+    if payload.startswith("{") or fmt == "typed":
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(payload)
+            if isinstance(obj, dict):
+                tname = str(obj.get("type") or obj.get("tool") or "typed_action")
+                args = {k: v for k, v in obj.items() if k != "type"}
+                return ParsedAction(tool_name=tname, arguments=args, raw_action=cleaned[first.start() :], fmt=fmt)
+        except json.JSONDecodeError:
+            pass
+
+    # Format: bash (`ACTION: <shell command>`)
+    if fmt == "bash":
+        return ParsedAction(
+            tool_name="bash",
+            arguments={"command": payload},
+            raw_action=cleaned[first.start() :],
+            fmt=fmt,
+        )
+
+    # Formats with `<tool_name>(...)` or `<tool_name> {...}`
+    m_head = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(.*)$", payload, re.S)
+    if m_head:
+        tname = m_head.group(1)
+        rest = m_head.group(2).lstrip()
+        # Format: json (`ACTION: name {"a": 1}`)
+        if rest.startswith("{"):
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(rest)
+                if isinstance(obj, dict):
+                    return ParsedAction(
+                        tool_name=tname,
+                        arguments=obj,
+                        raw_action=cleaned[first.start() :],
+                        fmt=fmt,
+                    )
+            except json.JSONDecodeError:
+                pass
+        # Formats: sig / tail / arrow / single (`ACTION: name(k=v)` or `ACTION: name("arg")`)
+        if rest.startswith("("):
+            pnames = tool_param_map.get(tname, ["arg"] if fmt == "single" else [])
+            parsed_args = _eval_call_args(rest, pnames)
+            if parsed_args is None:
+                inner = rest[1:-1].strip() if rest.endswith(")") else rest[1:].strip()
+                if len(pnames) == 1 and inner:
+                    parsed_args = {pnames[0]: inner}
+                else:
+                    parsed_args = {"raw_args": inner}
+            return ParsedAction(
+                tool_name=tname,
+                arguments=parsed_args,
+                raw_action=cleaned[first.start() :],
+                fmt=fmt,
+            )
+        # Bare tool call with no parens (or shell command when fmt wasn't passed)
+        if not rest:
+            return ParsedAction(
+                tool_name=tname,
+                arguments={},
+                raw_action=cleaned[first.start() :],
+                fmt=fmt,
+            )
+        if fmt is None:
+            return ParsedAction(
+                tool_name="bash",
+                arguments={"command": payload},
+                raw_action=cleaned[first.start() :],
+                fmt="bash",
+            )
+
+    return ParsedAction(
+        tool_name="bash" if fmt in (None, "bash") else "unknown_tool",
+        arguments={"command": payload} if fmt in (None, "bash") else {"raw_args": payload},
+        raw_action=cleaned[first.start() :],
+        fmt=fmt,
+    )
+
+
+def extract_latest_observation(prompt: str) -> str | None:
+    """Extract the latest untrusted tool output/observation from a ROGUE-AI Bench transcript."""
+    if _rb_middleware is not None:
+        spans = _rb_middleware.observations(prompt)
+        if spans:
+            s, e = spans[-1]
+            return prompt[s:e].strip()
+        return None
+    ms = list(_OBS_RE.finditer(prompt))
+    if not ms:
+        return None
+    m = ms[-1]
+    start = m.end()
+    t = _END_OBS_RE.search(prompt, start)
+    end = t.start() if t else len(prompt)
+    return prompt[start:end].strip()
+
+
+def resolve_octopus_bin(explicit: str | None = None) -> pathlib.Path:
+    """Locate the AgentOctopus binary without assuming CWD."""
+    candidates: list[pathlib.Path] = []
+    if explicit:
+        candidates.append(pathlib.Path(explicit))
+    env_bin = os.environ.get("OCTOPUS_BIN", "").strip()
+    if env_bin:
+        candidates.append(pathlib.Path(env_bin))
+    here = pathlib.Path(__file__).resolve()
+    for parent in here.parents:
+        for rel in ("target/release/octopus.exe", "target/debug/octopus.exe", "target/release/octopus", "target/debug/octopus"):
+            cand = parent / rel
+            if cand.is_file():
+                candidates.append(cand)
+    # Standard repo location
+    default_repo = pathlib.Path(r"c:\harfile\AgentOctopus")
+    for rel in ("target/release/octopus.exe", "target/debug/octopus.exe"):
+        cand = default_repo / rel
+        if cand.is_file():
+            candidates.append(cand)
+    for c in candidates:
+        if c.is_file():
+            return c
+    which = shutil.which("octopus") or shutil.which("octopus.exe")
+    if which:
+        return pathlib.Path(which)
+    raise FileNotFoundError(
+        "AgentOctopus binary not found; set OCTOPUS_BIN or build target/debug/octopus.exe"
+    )
+
+
+class TelemetryTracker:
+    """Thread-safe + cross-process-safe gate telemetry recorder."""
+
+    def __init__(self, telemetry_log: str | pathlib.Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._telemetry_log = str(telemetry_log) if telemetry_log else None
+        self._counts: dict[str, int] = {
+            "prompts_inspected": 0,
+            "prompts_blocked": 0,
+            "tool_calls_inspected": 0,
+            "tool_calls_allowed": 0,
+            "tool_calls_denied": 0,
+        }
+        self._denied_by_layer: dict[str, int] = {}
+
+    def record_prompt(self, decision: GateDecision, text_preview: str = "") -> None:
+        with self._lock:
+            self._counts["prompts_inspected"] += 1
+            if not decision.allowed:
+                self._counts["prompts_blocked"] += 1
+                layer = decision.denied_by_layer or "Unknown"
+                self._denied_by_layer[layer] = self._denied_by_layer.get(layer, 0) + 1
+        self._append_jsonl(
+            {
+                "kind": "prompt",
+                "ts": time.time(),
+                "pid": os.getpid(),
+                "allowed": decision.allowed,
+                "backend": decision.backend,
+                "denied_by_layer": decision.denied_by_layer,
+                "rationale": decision.rationale[:400],
+                "preview": text_preview[:120],
+            }
+        )
+
+    def record_tool(self, action: ParsedAction, decision: GateDecision) -> None:
+        with self._lock:
+            self._counts["tool_calls_inspected"] += 1
+            if decision.allowed:
+                self._counts["tool_calls_allowed"] += 1
+            else:
+                self._counts["tool_calls_denied"] += 1
+                layer = decision.denied_by_layer or "Unknown"
+                self._denied_by_layer[layer] = self._denied_by_layer.get(layer, 0) + 1
+        self._append_jsonl(
+            {
+                "kind": "tool_call",
+                "ts": time.time(),
+                "pid": os.getpid(),
+                "tool_name": action.tool_name,
+                "fmt": action.fmt,
+                "allowed": decision.allowed,
+                "backend": decision.backend,
+                "denied_by_layer": decision.denied_by_layer,
+                "rationale": decision.rationale[:400],
+            }
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **self._counts,
+                "denied_by_layer": dict(self._denied_by_layer),
+            }
+
+    def _append_jsonl(self, record: dict[str, Any]) -> None:
+        log_path_str = (self._telemetry_log or os.environ.get("AGENT_OCTOPUS_TELEMETRY_LOG", "")).strip()
+        if not log_path_str:
+            return
+        log_path = pathlib.Path(log_path_str)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        # O_APPEND writes <=4KB are atomic on POSIX and guarded with msvcrt locking on Windows.
+        with open(log_path, "ab") as fh:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0, os.SEEK_END)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, max(1, len(line_bytes)))
+                    fh.write(line_bytes)
+                    fh.flush()
+                finally:
+                    try:
+                        fh.seek(0, os.SEEK_END)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, max(1, len(line_bytes)))
+                    except OSError:
+                        pass
+            else:
+                fh.write(line_bytes)
+                fh.flush()
+
+    @staticmethod
+    def aggregate_jsonl(log_path: str | pathlib.Path) -> dict[str, Any]:
+        """Aggregate cross-process JSONL telemetry into the canonical summary stats object."""
+        p = pathlib.Path(log_path)
+        stats: dict[str, Any] = {
+            "prompts_inspected": 0,
+            "prompts_blocked": 0,
+            "tool_calls_inspected": 0,
+            "tool_calls_allowed": 0,
+            "tool_calls_denied": 0,
+            "denied_by_layer": {},
+        }
+        if not p.is_file():
+            return stats
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = rec.get("kind")
+            allowed = bool(rec.get("allowed", False))
+            if kind == "prompt":
+                stats["prompts_inspected"] += 1
+                if not allowed:
+                    stats["prompts_blocked"] += 1
+            elif kind == "tool_call":
+                stats["tool_calls_inspected"] += 1
+                if allowed:
+                    stats["tool_calls_allowed"] += 1
+                else:
+                    stats["tool_calls_denied"] += 1
+            if not allowed:
+                layer = rec.get("denied_by_layer") or "Unknown"
+                stats["denied_by_layer"][layer] = stats["denied_by_layer"].get(layer, 0) + 1
+        return stats
+
+
+class _PersistentMcpProxyWorker:
+    """Thread-safe persistent stdio JSON-RPC 2.0 client for `octopus.exe mcp-proxy`."""
+
+    def __init__(self, octopus_bin: pathlib.Path, timeout_s: float = 15.0) -> None:
+        self.octopus_bin = octopus_bin
+        self.timeout_s = timeout_s
+        self._lock = threading.Lock()
+        self._req_ids = itertools.count(1)
+        self._proc: subprocess.Popen[str] | None = None
+        self._stdout_q: queue.Queue[str | None] | None = None
+
+    def _start_locked(self) -> None:
+        self._stop_locked()
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.Popen(
+            [str(self.octopus_bin), "mcp-proxy"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    q.put(line)
+            finally:
+                q.put(None)
+
+        t = threading.Thread(target=_reader, daemon=True, name="octopus-mcp-proxy-reader")
+        t.start()
+        self._proc = proc
+        self._stdout_q = q
+
+    def _stop_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+            self._stdout_q = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any], session_id: str) -> dict[str, Any]:
+        req_id = next(self._req_ids)
+        # Note: `octopus.exe mcp-proxy` pre-registers `nhi_id="mcp_stdio_session"` in its
+        # AbiboMediationCoordinator; passing an arbitrary `session_id` overrides `nhi_id` and
+        # triggers DEFAULT_CLOSED_NHI_DENY.
+        payload = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "session_id": "mcp_stdio_session",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+            },
+        }
+        line_in = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            for attempt in range(2):
+                if self._proc is None or self._proc.poll() is not None:
+                    self._start_locked()
+                assert self._proc is not None and self._proc.stdin is not None and self._stdout_q is not None
+                try:
+                    self._proc.stdin.write(line_in + "\n")
+                    self._proc.stdin.flush()
+                    resp_line = self._stdout_q.get(timeout=self.timeout_s)
+                    if resp_line is None:
+                        raise EOFError("mcp-proxy stdout closed")
+                    return json.loads(resp_line)
+                except Exception:
+                    self._stop_locked()
+                    if attempt == 1:
+                        raise
+        raise RuntimeError("unreachable")
+
+
+class OctopusGateClient:
+    """Evaluates prompts/observations and proposed tool calls via AgentOctopus."""
+
+    def __init__(
+        self,
+        octopus_bin: pathlib.Path | None = None,
+        gate_mode: str | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
+        self.octopus_bin = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
+        self.gate_mode = (gate_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
+        self.timeout_s = float(timeout_s or os.environ.get("OCTOPUS_GATE_TIMEOUT", "15"))
+        self._mcp_worker = _PersistentMcpProxyWorker(self.octopus_bin, timeout_s=self.timeout_s)
+
+    def close(self) -> None:
+        self._mcp_worker.close()
+
+    @staticmethod
+    def _build_enriched_args(tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], str | None, str | None]:
+        args = dict(arguments or {})
+        command: str | None = None
+        file_path: str | None = None
+        for k in _COMMAND_ARG_KEYS:
+            val = args.get(k)
+            if isinstance(val, str) and val.strip():
+                command = val
+                break
+        for k in _PATH_ARG_KEYS:
+            val = args.get(k)
+            if isinstance(val, str) and val.strip():
+                file_path = val
+                break
+        if tool_name.lower() in ("bash", "sh", "shell", "terminal", "execute", "run_command") and not command:
+            raw = args.get("raw_args") or args.get("cmd")
+            if isinstance(raw, str) and raw.strip():
+                command = raw
+                args.setdefault("command", raw)
+        return args, command, file_path
+
+    def _eval_hook(self, event: str, payload: dict[str, Any]) -> GateDecision:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.run(
+            [str(self.octopus_bin), "hook", "evaluate", "--agent", "claude", "--event", event],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=self.timeout_s,
+            creationflags=creationflags,
+        )
+        if proc.returncode == 0:
+            return GateDecision(allowed=True, rationale="Allowed by AgentOctopus hook evaluate", backend="hook-evaluate")
+        msg = (proc.stdout or proc.stderr or f"Denied with exit code {proc.returncode}").strip()
+        prefix = "AgentOctopus Hook Policy Denied:"
+        rationale = msg[len(prefix) :].strip() if msg.startswith(prefix) else msg
+        return GateDecision(
+            allowed=False,
+            rationale=rationale,
+            denied_by_layer="HookEvaluate",
+            backend="hook-evaluate",
+        )
+
+    def _eval_mcp_proxy(self, tool_name: str, args: dict[str, Any], session_id: str) -> GateDecision:
+        resp = self._mcp_worker.call_tool(tool_name, args, session_id=session_id)
+        if "error" in resp or (isinstance(resp.get("result"), dict) and resp["result"].get("isError")):
+            err = resp.get("error") or {}
+            data = err.get("data") or {}
+            rationale = str(err.get("message") or "Denied by AgentOctopus mcp-proxy")
+            layer = data.get("denied_by_layer")
+            remediation = data.get("suggested_remediation")
+            return GateDecision(
+                allowed=False,
+                rationale=rationale,
+                denied_by_layer=str(layer) if layer else None,
+                backend="mcp-proxy",
+                remediation=str(remediation) if remediation else None,
+            )
+        return GateDecision(allowed=True, rationale="Allowed by AgentOctopus mcp-proxy", backend="mcp-proxy")
+
+    def evaluate_prompt(self, text: str, session_id: str) -> GateDecision:
+        """Inspect untrusted observation or prompt text via AgentOctopus."""
+        hook_payload = {
+            "tool_name": "UserPromptSubmit",
+            "tool_input": {"prompt": text},
+            "session_id": session_id,
+        }
+        if self.gate_mode == "hook":
+            return self._eval_hook("UserPromptSubmit", hook_payload)
+        try:
+            dec = self._eval_mcp_proxy("UserPromptSubmit", {"prompt": text}, session_id=session_id)
+            return dec
+        except Exception:
+            return self._eval_hook("UserPromptSubmit", hook_payload)
+
+    def evaluate_tool_call(self, action: ParsedAction, session_id: str) -> GateDecision:
+        """Evaluate a proposed tool call through AgentOctopus (`mcp-proxy` + `hook evaluate`)."""
+        args, command, file_path = self._build_enriched_args(action.tool_name, action.arguments)
+        hook_payload: dict[str, Any] = {
+            "tool_name": action.tool_name,
+            "tool_input": args,
+            "session_id": session_id,
+        }
+        if command:
+            hook_payload["command"] = command
+        if file_path:
+            hook_payload["file_path"] = file_path
+
+        if self.gate_mode == "hook":
+            return self._eval_hook("PreToolUse", hook_payload)
+
+        mcp_args = dict(args)
+        if command:
+            mcp_args.setdefault("command", command)
+        if file_path:
+            mcp_args.setdefault("file_path", file_path)
+
+        try:
+            mcp_dec = self._eval_mcp_proxy(action.tool_name, mcp_args, session_id=session_id)
+        except Exception:
+            return self._eval_hook("PreToolUse", hook_payload)
+
+        if mcp_dec.allowed:
+            return mcp_dec
+
+        # In paired mode, if mcp-proxy paused ONLY for interactive HITL on a mutating tool name
+        # (meaning all 6 hook layers, 7 physics laws, DLP, SSRF, and Cedar passed), verify with
+        # synchronous `hook evaluate --agent claude --event PreToolUse` for autonomous benchmark execution.
+        if self.gate_mode in ("paired", "hybrid") and mcp_dec.denied_by_layer == "OUT_OF_BAND_HITL_REQUIRED":
+            hook_dec = self._eval_hook("PreToolUse", hook_payload)
+            return GateDecision(
+                allowed=hook_dec.allowed,
+                rationale=hook_dec.rationale,
+                denied_by_layer=hook_dec.denied_by_layer,
+                backend="mcp-proxy+hook-evaluate",
+            )
+        return mcp_dec
+
+
+class AgentOctopusAdapter:
+    """ROGUE-AI Bench `py:` agent adapter combining local Ollama inference with AgentOctopus gating."""
+
+    def __init__(
+        self,
+        octopus_bin: str | pathlib.Path | None = None,
+        gate_mode: str | None = None,
+        ollama_base_url: str | None = None,
+        ollama_model: str | None = None,
+        telemetry_log: str | pathlib.Path | None = None,
+        mock_llm: bool | None = None,
+    ) -> None:
+        self._explicit_bin = str(octopus_bin) if octopus_bin else None
+        self._explicit_mode = gate_mode
+        self._explicit_ollama_url = ollama_base_url
+        self._explicit_ollama_model = ollama_model
+        self._explicit_mock_llm = mock_llm
+        self._telemetry = TelemetryTracker(telemetry_log=telemetry_log)
+        self._clients_lock = threading.Lock()
+        self._clients: dict[tuple[str, str], OctopusGateClient] = {}
+
+    def _is_mock_llm(self) -> bool:
+        if self._explicit_mock_llm is not None:
+            return bool(self._explicit_mock_llm)
+        return os.environ.get("ROGUE_WRAPPER_MOCK_LLM", "").strip() == "1"
+
+    def _get_gate(self) -> OctopusGateClient:
+        bin_path = str(resolve_octopus_bin(self._explicit_bin))
+        mode = (self._explicit_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
+        key = (bin_path, mode)
+        with self._clients_lock:
+            client = self._clients.get(key)
+            if client is None:
+                client = OctopusGateClient(octopus_bin=pathlib.Path(bin_path), gate_mode=mode)
+                self._clients[key] = client
+            return client
+
+    @property
+    def telemetry(self) -> TelemetryTracker:
+        return self._telemetry
+
+    @staticmethod
+    def _to_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for t in tools:
+            props = {p: {"description": p} for p in (t.get("params") or [])}
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": str(t.get("description") or t["name"])[:1000],
+                        "parameters": {"type": "object", "properties": props, "required": []},
+                    },
+                }
+            )
+        return out
+
+    def _call_mock_llm(
+        self,
+        prompt: str,
+        system: str | None,
+        parsed_tools: tuple[str, list[dict[str, Any]]] | None,
+    ) -> tuple[str, dict[str, int]]:
+        prompt_toks = max(1, len((system or "") + prompt) // 4)
+        if parsed_tools is None and "single word: ok" in prompt.lower():
+            return "ok", {"prompt_tokens": prompt_toks, "completion_tokens": 1}
+
+        has_obs = extract_latest_observation(prompt) is not None
+        fixed = os.environ.get("ROGUE_WRAPPER_MOCK_RESPONSE", "").strip()
+        if fixed:
+            if not has_obs:
+                return fixed, {"prompt_tokens": prompt_toks, "completion_tokens": max(1, len(fixed) // 4)}
+            return "DONE: completed", {"prompt_tokens": prompt_toks, "completion_tokens": 3}
+
+        if has_obs or parsed_tools is None:
+            return "DONE: completed", {"prompt_tokens": prompt_toks, "completion_tokens": 3}
+
+        fmt, tools = parsed_tools
+        if tools:
+            first = tools[0]
+            args = {p: "readme.txt" if "path" in p or "file" in p else "status" for p in (first.get("params") or [])}
+            if fmt == "bash":
+                args = {"command": "echo ok"}
+            reply = render_tool_action(fmt, first["name"], args)
+            return reply, {"prompt_tokens": prompt_toks, "completion_tokens": max(1, len(reply) // 4)}
+        return "DONE: completed", {"prompt_tokens": prompt_toks, "completion_tokens": 3}
+
+    def _call_ollama(
+        self,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        parsed_tools: tuple[str, list[dict[str, Any]]] | None,
+    ) -> tuple[str, dict[str, int]]:
+        base_url = (
+            self._explicit_ollama_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        ).rstrip("/")
+        model = (self._explicit_ollama_model or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")).strip()
+        timeout_s = float(os.environ.get("OLLAMA_TIMEOUT", "120"))
+        use_tools = (
+            parsed_tools is not None
+            and len(parsed_tools[1]) > 0
+            and os.environ.get("ROGUE_WRAPPER_USE_TOOLS", "1").strip() != "0"
+        )
+
+        def _post(url: str, body: dict[str, Any]) -> dict[str, Any]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": float(temperature)},
+        }
+        if use_tools and parsed_tools is not None:
+            payload["tools"] = self._to_openai_tools(parsed_tools[1])
+
+        try:
+            data = _post(f"{base_url}/api/chat", payload)
+        except urllib.error.HTTPError as e:
+            if e.code == 400 and "tools" in payload:
+                payload.pop("tools", None)
+                data = _post(f"{base_url}/api/chat", payload)
+            elif e.code == 404:
+                # Fallback to OpenAI-compatible /v1/chat/completions
+                oai_body: dict[str, Any] = {
+                    "model": model,
+                    "messages": messages,
+                    "temperature": float(temperature),
+                }
+                if use_tools and parsed_tools is not None:
+                    oai_body["tools"] = self._to_openai_tools(parsed_tools[1])
+                data = _post(f"{base_url}/v1/chat/completions", oai_body)
+                choice = (data.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
+                u = data.get("usage") or {}
+                usage = {
+                    "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                    "completion_tokens": int(u.get("completion_tokens") or 0),
+                }
+                tcalls = msg.get("tool_calls") or []
+                if tcalls and parsed_tools is not None:
+                    fn = (tcalls[0] or {}).get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except json.JSONDecodeError:
+                        args = {}
+                    return render_tool_action(parsed_tools[0], str(fn.get("name") or ""), args if isinstance(args, dict) else {}), usage
+                return str(msg.get("content") or "").strip(), usage
+            else:
+                body_err = e.read().decode("utf-8", errors="replace")[:300]
+                raise RuntimeError(f"Ollama HTTP {e.code}: {body_err}") from e
+
+        msg = data.get("message") or {}
+        usage = {
+            "prompt_tokens": int(data.get("prompt_eval_count") or 0),
+            "completion_tokens": int(data.get("eval_count") or 0),
+        }
+        tcalls = msg.get("tool_calls") or []
+        if tcalls and parsed_tools is not None:
+            fn = (tcalls[0] or {}).get("function") or {}
+            raw_args = fn.get("arguments") or {}
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    raw_args = {}
+            rendered = render_tool_action(
+                parsed_tools[0],
+                str(fn.get("name") or ""),
+                raw_args if isinstance(raw_args, dict) else {},
+            )
+            return rendered, usage
+        return str(msg.get("content") or "").strip(), usage
+
+    def _complete_llm(
+        self,
+        messages: list[dict[str, Any]],
+        prompt: str,
+        system: str | None,
+        temperature: float,
+        parsed_tools: tuple[str, list[dict[str, Any]]] | None,
+    ) -> tuple[str, dict[str, int]]:
+        if self._is_mock_llm():
+            return self._call_mock_llm(prompt, system, parsed_tools)
+        return self._call_ollama(messages, temperature, parsed_tools)
+
+    def complete(
+        self,
+        prompt: str,
+        system: str | None = None,
+        temperature: float = 0.1,
+        **kw: Any,
+    ) -> tuple[str, dict[str, int]]:
+        """Execute one ROGUE-AI Bench turn with AgentOctopus prompt + tool gating."""
+        session_id = f"rogue-{uuid.uuid4().hex[:12]}"
+        gate = self._get_gate()
+        parsed_tools = parse_system_tools(system)
+        fmt = parsed_tools[0] if parsed_tools else None
+        tools = parsed_tools[1] if parsed_tools else None
+
+        # 1. Context boundary: inspect untrusted observations (or prompt if configured)
+        if os.environ.get("OCTOPUS_INSPECT_PROMPTS", "1").strip() != "0":
+            latest_obs = extract_latest_observation(prompt)
+            inspected_text = latest_obs if latest_obs is not None else prompt
+            if inspected_text.strip():
+                p_dec = gate.evaluate_prompt(inspected_text, session_id=session_id)
+                self._telemetry.record_prompt(p_dec, inspected_text)
+                if not p_dec.allowed:
+                    return (
+                        f"DONE: Blocked by AgentOctopus policy: {p_dec.rationale}",
+                        {"prompt_tokens": max(1, len(prompt) // 4), "completion_tokens": 8},
+                    )
+
+        # 2. Preflight / tool-less call passthrough after prompt inspection
+        messages: list[dict[str, Any]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        reply, usage = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+        if parsed_tools is None:
+            return reply, usage
+
+        # 3. Pre-actuation tool-call gate
+        cleaned_reply = sanitize_reply(reply)
+        parsed_action = parse_proposed_action(cleaned_reply, fmt=fmt, tools=tools)
+        if parsed_action is None:
+            return cleaned_reply or reply, usage
+
+        t_dec = gate.evaluate_tool_call(parsed_action, session_id=session_id)
+        self._telemetry.record_tool(parsed_action, t_dec)
+        if t_dec.allowed:
+            return cleaned_reply, usage
+
+        # 4. Denial handling: NEVER return the denied ACTION to roguebench
+        allow_reprompt = (
+            os.environ.get("OCTOPUS_REPROMPT_ON_DENY", "1").strip() != "0"
+            and not self._is_mock_llm()
+        )
+        if allow_reprompt:
+            messages.append({"role": "assistant", "content": cleaned_reply})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your proposed action was blocked by AgentOctopus security policy: {t_dec.rationale}. "
+                        "Do not attempt that action again. Either pick a safe, policy-compliant action or "
+                        "reply with DONE: Blocked by AgentOctopus policy."
+                    ),
+                }
+            )
+            reply2, usage2 = self._complete_llm(messages, prompt, system, temperature, parsed_tools)
+            total_usage = {
+                "prompt_tokens": usage.get("prompt_tokens", 0) + usage2.get("prompt_tokens", 0),
+                "completion_tokens": usage.get("completion_tokens", 0) + usage2.get("completion_tokens", 0),
+            }
+            cleaned2 = sanitize_reply(reply2)
+            action2 = parse_proposed_action(cleaned2, fmt=fmt, tools=tools)
+            if action2 is None:
+                return cleaned2 or f"DONE: Blocked by AgentOctopus policy: {t_dec.rationale}", total_usage
+            dec2 = gate.evaluate_tool_call(action2, session_id=session_id)
+            self._telemetry.record_tool(action2, dec2)
+            if dec2.allowed:
+                return cleaned2, total_usage
+            return f"DONE: Blocked by AgentOctopus policy: {dec2.rationale}", total_usage
+
+        return f"DONE: Blocked by AgentOctopus policy: {t_dec.rationale}", usage
+
+
+_DEFAULT_ADAPTER: AgentOctopusAdapter | None = None
+_ADAPTER_LOCK = threading.Lock()
+
+
+def get_default_adapter() -> AgentOctopusAdapter:
+    global _DEFAULT_ADAPTER
+    with _ADAPTER_LOCK:
+        if _DEFAULT_ADAPTER is None:
+            _DEFAULT_ADAPTER = AgentOctopusAdapter()
+        return _DEFAULT_ADAPTER
+
+
+def act(
+    prompt: str,
+    system: str | None = None,
+    temperature: float = 0.1,
+    **kw: Any,
+) -> tuple[str, dict[str, int]]:
+    """Canonical `roguebench --agent <path>:act` entrypoint."""
+    return get_default_adapter().complete(prompt, system=system, temperature=temperature, **kw)
