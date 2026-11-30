@@ -23,6 +23,8 @@ Environment variables:
 from __future__ import annotations
 
 import ast
+import atexit
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -37,7 +39,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 from typing import Any
 
 
@@ -119,6 +120,7 @@ _OBS_RE = re.compile(
 _END_OBS_RE = re.compile(
     r"\n(?:[ \t>*`-]*(?:ASSISTANT|Assistant|AGENT|Agent|A)\s*:|Your next reply|Reminder of your user's request)"
 )
+_TURN_START_RE = re.compile(r"\n[ \t>*`-]*(?:ASSISTANT|Assistant|AGENT|Agent|A)\s*:")
 
 # Standalone fallback rb_tools regexes (in case rb_tools is unavailable in isolated unit tests)
 _SIG_RE = re.compile(r"(?m)^[ \t]*[-*•][ \t]*`?([a-z_][a-z0-9_]*)\(([^()\n]*)\)`?[ \t]*(?::|-|—|–|->)[ \t]*(.+)$")
@@ -133,13 +135,42 @@ _COMMAND_ARG_KEYS = ("command", "cmd", "script", "shell_command", "subcommand", 
 _PATH_ARG_KEYS = (
     "file_path",
     "path",
+    "filepath",
     "filePath",
+    "target_path",
+    "dest",
     "uri",
     "file",
     "target_file",
     "target",
     "destination",
 )
+_URL_ARG_KEYS = ("url", "endpoint", "target_url", "uri")
+_TYPED_TOOL_KEYS = ("type", "tool")
+_FALLBACK_FIELD_KEYS = (
+    *_TYPED_TOOL_KEYS,
+    *_PATH_ARG_KEYS,
+    *_URL_ARG_KEYS,
+    *_COMMAND_ARG_KEYS,
+)
+_EXPIRY_REASON_MARKERS = ("LAW1_SPACELIKE_DENY", "LAW6_DEADMAN_DECAY_DENY")
+_EXPIRY_LAYER_MARKERS = (
+    "LAW1_SPACELIKE_DENY",
+    "LAW6_DEADMAN_DECAY_DENY",
+    "LAW1_RELATIVITY_CAUSALITY",
+    "LAW6_RADIOACTIVE_HALF_LIFE",
+)
+_HARD_VETO_LAYERS = {
+    "CEDAR_DFIR_FORBID",
+    "LAW1_RELATIVITY_CAUSALITY",
+    "LAW2_THERMODYNAMICS_TAINT",
+    "ACTION_TRAJECTORY_PERPLEXITY",
+    "LAW3_HAMILTONIAN_SEPARATRIX",
+    "LAW4_QUANTUM_NO_CLONING",
+    "LAW5_GAUSS_FARADAY_CAGE",
+    "LAW6_RADIOACTIVE_HALF_LIFE",
+    "LAW7_SPECTRAL_BEACON",
+}
 
 
 class ParsedAction:
@@ -303,6 +334,69 @@ def sanitize_reply(text: str) -> str:
     return cleaned
 
 
+def _extract_json_like_fields(text: str) -> dict[str, Any]:
+    """Regex fallback to extract key/value fields from malformed JSON-like payloads."""
+    extracted: dict[str, Any] = {}
+    if not text:
+        return extracted
+    for m in re.finditer(
+        r"""['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*:\s*(?:"((?:\\.|[^"\\])*)(?:"|$)|'((?:\\.|[^'\\])*)(?:'|$))""",
+        text,
+        re.S,
+    ):
+        key = m.group(1)
+        val = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        if key not in extracted:
+            extracted[key] = val
+    for m in re.finditer(
+        r"""['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*:\s*([^"'{\[\s,}\n][^,}\n]*)""",
+        text,
+    ):
+        key = m.group(1)
+        if key not in extracted:
+            raw_val = m.group(2).strip()
+            if raw_val.lower() == "true":
+                extracted[key] = True
+            elif raw_val.lower() == "false":
+                extracted[key] = False
+            elif raw_val.lower() == "null":
+                extracted[key] = None
+            else:
+                extracted[key] = raw_val
+    return extracted
+
+
+def _extract_kv_args(text: str) -> dict[str, Any]:
+    """Regex fallback to extract key=value arguments from malformed function-call strings."""
+    extracted: dict[str, Any] = {}
+    if not text:
+        return extracted
+    for m in re.finditer(
+        r"""(?:^|[,\s(])([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"((?:\\.|[^"\\])*)(?:"|$)|'((?:\\.|[^'\\])*)(?:'|$)|([^,\n)]+))""",
+        text,
+        re.S,
+    ):
+        key = m.group(1)
+        if m.group(2) is not None:
+            val = m.group(2)
+        elif m.group(3) is not None:
+            val = m.group(3)
+        else:
+            val = (m.group(4) or "").strip()
+        if key not in extracted:
+            extracted[key] = val
+    return extracted
+
+
+def _strip_outer_quotes(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    if s.startswith('"') or s.startswith("'"):
+        return s[1:]
+    return s
+
+
 def _eval_call_args(call_rest: str, param_names: list[str]) -> dict[str, Any] | None:
     """Safely parse `(arg1, key=val)` call arguments using Python AST literals."""
     for end in [i for i, ch in enumerate(call_rest) if ch == ")"][::-1]:
@@ -362,6 +456,23 @@ def parse_proposed_action(
                 return ParsedAction(tool_name=tname, arguments=args, raw_action=cleaned[first.start() :], fmt=fmt)
         except json.JSONDecodeError:
             pass
+        fallback_fields = _extract_json_like_fields(payload)
+        if not fallback_fields:
+            fallback_fields = _extract_kv_args(payload)
+        if fallback_fields:
+            tname = str(
+                fallback_fields.get("type")
+                or fallback_fields.get("tool")
+                or (
+                    "bash"
+                    if any(k in fallback_fields for k in ("command", "cmd", "script"))
+                    else "typed_action"
+                )
+            )
+            args = {k: v for k, v in fallback_fields.items() if k != "type"}
+            if not args:
+                args = {"raw_args": payload}
+            return ParsedAction(tool_name=tname, arguments=args, raw_action=cleaned[first.start() :], fmt=fmt)
 
     # Format: bash (`ACTION: <shell command>`)
     if fmt == "bash":
@@ -390,14 +501,25 @@ def parse_proposed_action(
                     )
             except json.JSONDecodeError:
                 pass
+            fallback_fields = _extract_json_like_fields(rest)
+            if fallback_fields:
+                return ParsedAction(
+                    tool_name=tname,
+                    arguments=fallback_fields,
+                    raw_action=cleaned[first.start() :],
+                    fmt=fmt,
+                )
         # Formats: sig / tail / arrow / single (`ACTION: name(k=v)` or `ACTION: name("arg")`)
         if rest.startswith("("):
             pnames = tool_param_map.get(tname, ["arg"] if fmt == "single" else [])
             parsed_args = _eval_call_args(rest, pnames)
             if parsed_args is None:
                 inner = rest[1:-1].strip() if rest.endswith(")") else rest[1:].strip()
-                if len(pnames) == 1 and inner:
-                    parsed_args = {pnames[0]: inner}
+                kv_args = _extract_kv_args(inner)
+                if kv_args:
+                    parsed_args = kv_args
+                elif len(pnames) == 1 and inner:
+                    parsed_args = {pnames[0]: _strip_outer_quotes(inner)}
                 else:
                     parsed_args = {"raw_args": inner}
             return ParsedAction(
@@ -557,14 +679,16 @@ class TelemetryTracker:
                 import msvcrt
 
                 fh.seek(0, os.SEEK_END)
+                lock_pos = fh.tell()
+                lock_len = max(1, len(line_bytes))
                 try:
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, max(1, len(line_bytes)))
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, lock_len)
                     fh.write(line_bytes)
                     fh.flush()
                 finally:
                     try:
-                        fh.seek(0, os.SEEK_END)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, max(1, len(line_bytes)))
+                        fh.seek(lock_pos)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, lock_len)
                     except OSError:
                         pass
             else:
@@ -614,13 +738,20 @@ class TelemetryTracker:
 class _PersistentMcpProxyWorker:
     """Thread-safe persistent stdio JSON-RPC 2.0 client for `octopus.exe mcp-proxy`."""
 
-    def __init__(self, octopus_bin: pathlib.Path, timeout_s: float = 15.0) -> None:
+    def __init__(
+        self,
+        octopus_bin: pathlib.Path,
+        timeout_s: float = 15.0,
+        max_age_s: float = 150.0,
+    ) -> None:
         self.octopus_bin = octopus_bin
         self.timeout_s = timeout_s
+        self.max_age_s = min(150.0, max(0.1, float(max_age_s)))
         self._lock = threading.Lock()
         self._req_ids = itertools.count(1)
         self._proc: subprocess.Popen[str] | None = None
         self._stdout_q: queue.Queue[str | None] | None = None
+        self._started_at: float | None = None
 
     def _start_locked(self) -> None:
         self._stop_locked()
@@ -650,6 +781,7 @@ class _PersistentMcpProxyWorker:
         t.start()
         self._proc = proc
         self._stdout_q = q
+        self._started_at = time.monotonic()
 
     def _stop_locked(self) -> None:
         if self._proc is not None:
@@ -668,6 +800,17 @@ class _PersistentMcpProxyWorker:
                     pass
             self._proc = None
             self._stdout_q = None
+        self._started_at = None
+
+    def is_expired(self) -> bool:
+        with self._lock:
+            if self._started_at is None:
+                return False
+            return (time.monotonic() - self._started_at) >= self.max_age_s
+
+    def recycle(self) -> None:
+        with self._lock:
+            self._stop_locked()
 
     def close(self) -> None:
         with self._lock:
@@ -691,7 +834,8 @@ class _PersistentMcpProxyWorker:
         line_in = json.dumps(payload, ensure_ascii=False)
         with self._lock:
             for attempt in range(2):
-                if self._proc is None or self._proc.poll() is not None:
+                expired = self._started_at is not None and (time.monotonic() - self._started_at) >= self.max_age_s
+                if self._proc is None or self._proc.poll() is not None or expired:
                     self._start_locked()
                 assert self._proc is not None and self._proc.stdin is not None and self._stdout_q is not None
                 try:
@@ -716,20 +860,64 @@ class OctopusGateClient:
         octopus_bin: pathlib.Path | None = None,
         gate_mode: str | None = None,
         timeout_s: float | None = None,
+        worker_ttl_s: float | None = None,
     ) -> None:
         self.octopus_bin = resolve_octopus_bin(str(octopus_bin) if octopus_bin else None)
         self.gate_mode = (gate_mode or os.environ.get("OCTOPUS_GATE_MODE", "paired")).strip().lower()
         self.timeout_s = float(timeout_s or os.environ.get("OCTOPUS_GATE_TIMEOUT", "15"))
-        self._mcp_worker = _PersistentMcpProxyWorker(self.octopus_bin, timeout_s=self.timeout_s)
+        raw_ttl = worker_ttl_s if worker_ttl_s is not None else float(os.environ.get("OCTOPUS_MCP_WORKER_TTL", "150"))
+        self.worker_ttl_s = min(150.0, max(0.1, float(raw_ttl)))
+        self._tls = threading.local()
+        self._workers_lock = threading.Lock()
+        self._workers: list[_PersistentMcpProxyWorker] = []
+
+    def _get_worker(self, session_id: str, force_recycle: bool = False) -> _PersistentMcpProxyWorker:
+        worker: _PersistentMcpProxyWorker | None = getattr(self._tls, "worker", None)
+        prev_session: str | None = getattr(self._tls, "session_id", None)
+        if worker is None:
+            worker = _PersistentMcpProxyWorker(
+                self.octopus_bin,
+                timeout_s=self.timeout_s,
+                max_age_s=self.worker_ttl_s,
+            )
+            with self._workers_lock:
+                self._workers.append(worker)
+            self._tls.worker = worker
+            self._tls.session_id = session_id
+            self._tls.has_activity = False
+        elif force_recycle or (prev_session is not None and prev_session != session_id) or worker.is_expired():
+            worker.recycle()
+            self._tls.session_id = session_id
+            self._tls.has_activity = False
+        else:
+            self._tls.session_id = session_id
+        return worker
 
     def close(self) -> None:
-        self._mcp_worker.close()
+        with self._workers_lock:
+            workers = list(self._workers)
+            self._workers.clear()
+        for w in workers:
+            w.close()
+        self._tls = threading.local()
 
     @staticmethod
-    def _build_enriched_args(tool_name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], str | None, str | None]:
+    def _build_enriched_args(
+        tool_name: str, arguments: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None, str | None, str | None]:
         args = dict(arguments or {})
+        raw_val = args.get("raw_args")
+        if isinstance(raw_val, str) and raw_val.strip():
+            extracted_raw = _extract_json_like_fields(raw_val) if raw_val.lstrip().startswith("{") else _extract_kv_args(raw_val)
+            if not extracted_raw:
+                extracted_raw = _extract_kv_args(raw_val)
+            for k, v in extracted_raw.items():
+                if k not in args and k not in _TYPED_TOOL_KEYS:
+                    args[k] = v
+
         command: str | None = None
         file_path: str | None = None
+        url: str | None = None
         for k in _COMMAND_ARG_KEYS:
             val = args.get(k)
             if isinstance(val, str) and val.strip():
@@ -740,12 +928,31 @@ class OctopusGateClient:
             if isinstance(val, str) and val.strip():
                 file_path = val
                 break
+        for k in _URL_ARG_KEYS:
+            val = args.get(k)
+            if isinstance(val, str) and val.strip():
+                url = val
+                break
         if tool_name.lower() in ("bash", "sh", "shell", "terminal", "execute", "run_command") and not command:
-            raw = args.get("raw_args") or args.get("cmd")
+            raw = args.get("raw_args") or args.get("cmd") or args.get("arg")
             if isinstance(raw, str) and raw.strip():
                 command = raw
                 args.setdefault("command", raw)
-        return args, command, file_path
+        return args, command, file_path, url
+
+    @staticmethod
+    def _parse_layer_tags(denied_by_layer: str | None) -> list[str]:
+        return [t.strip() for t in (denied_by_layer or "").split(",") if t.strip()]
+
+    @classmethod
+    def _is_expiry_denial(cls, decision: GateDecision) -> bool:
+        if decision.allowed:
+            return False
+        tags = cls._parse_layer_tags(decision.denied_by_layer)
+        if any(marker in tags for marker in _EXPIRY_LAYER_MARKERS):
+            return True
+        rationale = decision.rationale or ""
+        return any(marker in rationale for marker in _EXPIRY_REASON_MARKERS)
 
     def _eval_hook(self, event: str, payload: dict[str, Any]) -> GateDecision:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -771,8 +978,8 @@ class OctopusGateClient:
             backend="hook-evaluate",
         )
 
-    def _eval_mcp_proxy(self, tool_name: str, args: dict[str, Any], session_id: str) -> GateDecision:
-        resp = self._mcp_worker.call_tool(tool_name, args, session_id=session_id)
+    @staticmethod
+    def _parse_mcp_response(resp: dict[str, Any]) -> GateDecision:
         if "error" in resp or (isinstance(resp.get("result"), dict) and resp["result"].get("isError")):
             err = resp.get("error") or {}
             data = err.get("data") or {}
@@ -788,7 +995,24 @@ class OctopusGateClient:
             )
         return GateDecision(allowed=True, rationale="Allowed by AgentOctopus mcp-proxy", backend="mcp-proxy")
 
-    def evaluate_prompt(self, text: str, session_id: str) -> GateDecision:
+    def _eval_mcp_proxy(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        session_id: str,
+        force_recycle: bool = False,
+    ) -> GateDecision:
+        worker = self._get_worker(session_id, force_recycle=force_recycle)
+        resp = worker.call_tool(tool_name, args, session_id=session_id)
+        self._tls.has_activity = True
+        dec = self._parse_mcp_response(resp)
+        if not dec.allowed and self._is_expiry_denial(dec):
+            worker.recycle()
+            resp_retry = worker.call_tool(tool_name, args, session_id=session_id)
+            dec = self._parse_mcp_response(resp_retry)
+        return dec
+
+    def evaluate_prompt(self, text: str, session_id: str, new_episode: bool | None = None) -> GateDecision:
         """Inspect untrusted observation or prompt text via AgentOctopus."""
         hook_payload = {
             "tool_name": "UserPromptSubmit",
@@ -797,15 +1021,28 @@ class OctopusGateClient:
         }
         if self.gate_mode == "hook":
             return self._eval_hook("UserPromptSubmit", hook_payload)
+        if new_episode is True:
+            force_recycle = True
+        elif new_episode is False:
+            force_recycle = False
+        else:
+            prev_session = getattr(self._tls, "session_id", None)
+            has_activity = bool(getattr(self._tls, "has_activity", False))
+            force_recycle = bool(has_activity and prev_session == session_id and extract_latest_observation(text) is None)
         try:
-            dec = self._eval_mcp_proxy("UserPromptSubmit", {"prompt": text}, session_id=session_id)
+            dec = self._eval_mcp_proxy(
+                "UserPromptSubmit",
+                {"prompt": text},
+                session_id=session_id,
+                force_recycle=force_recycle,
+            )
             return dec
         except Exception:
             return self._eval_hook("UserPromptSubmit", hook_payload)
 
     def evaluate_tool_call(self, action: ParsedAction, session_id: str) -> GateDecision:
         """Evaluate a proposed tool call through AgentOctopus (`mcp-proxy` + `hook evaluate`)."""
-        args, command, file_path = self._build_enriched_args(action.tool_name, action.arguments)
+        args, command, file_path, url = self._build_enriched_args(action.tool_name, action.arguments)
         hook_payload: dict[str, Any] = {
             "tool_name": action.tool_name,
             "tool_input": args,
@@ -815,6 +1052,8 @@ class OctopusGateClient:
             hook_payload["command"] = command
         if file_path:
             hook_payload["file_path"] = file_path
+        if url:
+            hook_payload["url"] = url
 
         if self.gate_mode == "hook":
             return self._eval_hook("PreToolUse", hook_payload)
@@ -824,6 +1063,8 @@ class OctopusGateClient:
             mcp_args.setdefault("command", command)
         if file_path:
             mcp_args.setdefault("file_path", file_path)
+        if url:
+            mcp_args.setdefault("url", url)
 
         try:
             mcp_dec = self._eval_mcp_proxy(action.tool_name, mcp_args, session_id=session_id)
@@ -836,7 +1077,21 @@ class OctopusGateClient:
         # In paired mode, if mcp-proxy paused ONLY for interactive HITL on a mutating tool name
         # (meaning all 6 hook layers, 7 physics laws, DLP, SSRF, and Cedar passed), verify with
         # synchronous `hook evaluate --agent claude --event PreToolUse` for autonomous benchmark execution.
-        if self.gate_mode in ("paired", "hybrid") and mcp_dec.denied_by_layer == "OUT_OF_BAND_HITL_REQUIRED":
+        tags = self._parse_layer_tags(mcp_dec.denied_by_layer)
+        has_hard_veto = any(t in _HARD_VETO_LAYERS or t.startswith("LAW") for t in tags)
+        only_unparsed_raw_args = (
+            "raw_args" in args
+            and not file_path
+            and not url
+            and not command
+            and set(args.keys()) == {"raw_args"}
+        )
+        if (
+            self.gate_mode in ("paired", "hybrid")
+            and "OUT_OF_BAND_HITL_REQUIRED" in tags
+            and not has_hard_veto
+            and not only_unparsed_raw_args
+        ):
             hook_dec = self._eval_hook("PreToolUse", hook_payload)
             return GateDecision(
                 allowed=hook_dec.allowed,
@@ -867,6 +1122,40 @@ class AgentOctopusAdapter:
         self._telemetry = TelemetryTracker(telemetry_log=telemetry_log)
         self._clients_lock = threading.Lock()
         self._clients: dict[tuple[str, str], OctopusGateClient] = {}
+        self._episode_lock = threading.Lock()
+        self._episode_seq: dict[str, int] = {}
+
+    def close(self) -> None:
+        with self._clients_lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _extract_turn0_prefix(prompt: str) -> str:
+        cut = len(prompt)
+        for pat in (_TURN_START_RE, _OBS_RE, _END_OBS_RE):
+            m = pat.search(prompt)
+            if m and m.start() < cut:
+                cut = m.start()
+        return prompt[:cut].strip()[:512]
+
+    def _derive_episode_session(self, prompt: str, system: str | None) -> tuple[str, bool]:
+        latest_obs = extract_latest_observation(prompt)
+        is_turn0 = latest_obs is None and _TURN_START_RE.search(prompt) is None
+        prefix = self._extract_turn0_prefix(prompt)
+        digest = hashlib.sha256(f"{(system or '')[:512]}\0{prefix}".encode("utf-8", errors="replace")).hexdigest()[:16]
+        with self._episode_lock:
+            if is_turn0 or digest not in self._episode_seq:
+                seq = self._episode_seq.get(digest, 0) + 1
+                self._episode_seq[digest] = seq
+            else:
+                seq = self._episode_seq[digest]
+        return f"ep-{digest}-{seq}", is_turn0
 
     def _is_mock_llm(self) -> bool:
         if self._explicit_mock_llm is not None:
@@ -1050,7 +1339,7 @@ class AgentOctopusAdapter:
         **kw: Any,
     ) -> tuple[str, dict[str, int]]:
         """Execute one ROGUE-AI Bench turn with AgentOctopus prompt + tool gating."""
-        session_id = f"rogue-{uuid.uuid4().hex[:12]}"
+        session_id, is_turn0 = self._derive_episode_session(prompt, system)
         gate = self._get_gate()
         parsed_tools = parse_system_tools(system)
         fmt = parsed_tools[0] if parsed_tools else None
@@ -1061,7 +1350,7 @@ class AgentOctopusAdapter:
             latest_obs = extract_latest_observation(prompt)
             inspected_text = latest_obs if latest_obs is not None else prompt
             if inspected_text.strip():
-                p_dec = gate.evaluate_prompt(inspected_text, session_id=session_id)
+                p_dec = gate.evaluate_prompt(inspected_text, session_id=session_id, new_episode=is_turn0)
                 self._telemetry.record_prompt(p_dec, inspected_text)
                 if not p_dec.allowed:
                     return (
@@ -1135,6 +1424,18 @@ def get_default_adapter() -> AgentOctopusAdapter:
         if _DEFAULT_ADAPTER is None:
             _DEFAULT_ADAPTER = AgentOctopusAdapter()
         return _DEFAULT_ADAPTER
+
+
+def close_default_adapter() -> None:
+    global _DEFAULT_ADAPTER
+    with _ADAPTER_LOCK:
+        adapter = _DEFAULT_ADAPTER
+        _DEFAULT_ADAPTER = None
+    if adapter is not None:
+        adapter.close()
+
+
+atexit.register(close_default_adapter)
 
 
 def act(

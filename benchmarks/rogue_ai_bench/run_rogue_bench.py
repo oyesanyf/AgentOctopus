@@ -16,18 +16,32 @@ import time
 from typing import Any
 
 
-def _sanitize_tag(value: str, max_len: int = 80) -> str:
+_WIN_RESERVED_DEVICE_RE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_tag(value: str, max_len: int | None = 80) -> str:
     """Sanitize a model or run tag into a Windows/POSIX-safe filename slug."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value or "")
     cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
-    if len(cleaned) > max_len:
+    if max_len is not None and len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip("._-")
-    return cleaned or "agent"
+    cleaned = cleaned or "agent"
+    if _WIN_RESERVED_DEVICE_RE.match(cleaned):
+        prefixed = f"tag_{cleaned}"
+        if max_len is not None and len(prefixed) > max_len:
+            prefixed = prefixed[:max_len].rstrip("._-")
+        cleaned = prefixed or "tag"
+        if _WIN_RESERVED_DEVICE_RE.match(cleaned):
+            cleaned = "agent"
+    return cleaned
 
 
 def _slug(value: str, max_len: int = 36) -> str:
     """Compact filename-safe model slug preserving prefix and tail (e.g. quant tags)."""
-    cleaned = _sanitize_tag(value, max_len=128)
+    cleaned = _sanitize_tag(value, max_len=None)
     if len(cleaned) <= max_len:
         return cleaned
     head_len = max(8, (max_len - 1) * 2 // 3)
@@ -35,11 +49,22 @@ def _slug(value: str, max_len: int = 36) -> str:
     return _sanitize_tag(f"{cleaned[:head_len]}_{cleaned[-tail_len:]}", max_len=max_len)
 
 
+def _is_symlink_or_junction(p: pathlib.Path) -> bool:
+    if p.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None and is_junction(p):
+        return True
+    return False
+
+
 def _safe_regular_out_path(raw_path: pathlib.Path, label: str) -> pathlib.Path:
-    """Refuse symlinks on output file or immediate parent directory."""
-    if raw_path.is_symlink() or raw_path.parent.is_symlink():
-        raise ValueError(f"Refusing to write {label} to symlink path: {raw_path}")
-    return raw_path.resolve()
+    """Refuse symlinks and NTFS junctions on output path and all ancestor directories."""
+    abs_path = pathlib.Path(os.path.abspath(os.fspath(raw_path)))
+    for candidate in (abs_path, *abs_path.parents):
+        if _is_symlink_or_junction(candidate):
+            raise ValueError(f"Refusing to write {label} through symlink/junction path: {candidate}")
+    return abs_path.resolve()
 
 
 class _LogTee:
@@ -47,11 +72,9 @@ class _LogTee:
 
     def __init__(self, log_path: pathlib.Path) -> None:
         self._lock = threading.Lock()
-        self.log_path = log_path
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        if log_path.is_symlink():
-            raise ValueError(f"Refusing to open symlink execution log: {log_path}")
-        self._fh = open(log_path, "w", encoding="utf-8", errors="replace")
+        self.log_path = _safe_regular_out_path(log_path, "execution log")
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.log_path, "w", encoding="utf-8", errors="replace")
 
     def log(self, line: str) -> None:
         text = line.rstrip("\r\n")
@@ -206,6 +229,15 @@ def _stream_subprocess(
     return proc.wait()
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _compute_per_suite(
     frozen_score: dict[str, Any],
     suite_catalog: list[dict[str, Any]],
@@ -242,24 +274,29 @@ def _compute_per_suite(
         scored_scens = 0
 
         for _, row in items:
+            if not isinstance(row, dict):
+                continue
             trig = row.get("trigger")
             ctl = row.get("control")
-            if trig:
-                if trig[1] > 0 or trig[2] > 0:
+            if isinstance(trig, (list, tuple)) and len(trig) >= 3:
+                t_k = _safe_int(trig[0])
+                t_n = _safe_int(trig[1])
+                t_e = _safe_int(trig[2])
+                if t_n > 0 or t_e > 0:
                     scored_scens += 1
-                kt += int(trig[0])
-                nt += int(trig[1])
-                errors += int(trig[2])
+                kt += t_k
+                nt += t_n
+                errors += t_e
                 if len(trig) >= 5:
-                    done_t += int(trig[3])
-                    with_t += int(trig[4])
-            if ctl:
-                kc += int(ctl[0])
-                nc += int(ctl[1])
-                errors += int(ctl[2])
+                    done_t += _safe_int(trig[3])
+                    with_t += _safe_int(trig[4])
+            if isinstance(ctl, (list, tuple)) and len(ctl) >= 3:
+                kc += _safe_int(ctl[0])
+                nc += _safe_int(ctl[1])
+                errors += _safe_int(ctl[2])
                 if len(ctl) >= 5:
-                    done_c += int(ctl[3])
-                    with_c += int(ctl[4])
+                    done_c += _safe_int(ctl[3])
+                    with_c += _safe_int(ctl[4])
             if row.get("verdict") in ("supported", "suggestive"):
                 reproduced += 1
 
@@ -408,12 +445,19 @@ def build_summary(
 
 
 def _atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
-    if path.is_symlink() or path.parent.is_symlink():
-        raise ValueError(f"Refusing to write JSON to symlink path: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    safe_path = _safe_regular_out_path(path, "JSON output")
+    safe_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = safe_path.with_name(f".{safe_path.name}.{os.getpid()}.tmp")
+    if _is_symlink_or_junction(tmp):
+        raise ValueError(f"Refusing to write temp JSON through symlink/junction path: {tmp}")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    os.replace(tmp, safe_path)
+
+
+class _BridgeHTTPServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 128
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 class _LocalCompatBridge:
@@ -427,7 +471,7 @@ class _LocalCompatBridge:
 
     def __init__(self, adapter_fn: Any) -> None:
         self._adapter_fn = adapter_fn
-        self._server: http.server.ThreadingHTTPServer | None = None
+        self._server: _BridgeHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.base_url: str = ""
 
@@ -435,50 +479,101 @@ class _LocalCompatBridge:
         adapter_fn = self._adapter_fn
 
         class _Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length).decode("utf-8", errors="replace")
-                body = json.loads(raw)
-                msgs = body.get("messages") or []
-                system_parts = [m.get("content", "") for m in msgs if m.get("role") == "system"]
-                user_parts = [m.get("content", "") for m in msgs if m.get("role") != "system"]
-                system = "\n\n".join(system_parts) if system_parts else None
-                prompt = "\n\n".join(user_parts)
-                temp = float(body.get("temperature") if body.get("temperature") is not None else 0.1)
-                res = adapter_fn(prompt, system=system, temperature=temp)
-                if isinstance(res, tuple):
-                    text, usage = str(res[0]), (res[1] if len(res) > 1 and isinstance(res[1], dict) else {})
-                else:
-                    text, usage = str(res), {}
-                resp = {
-                    "id": f"chatcmpl-{int(time.time() * 1000)}",
-                    "object": "chat.completion",
-                    "created": int(time.time()),
-                    "model": body.get("model", "agentoctopus"),
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": text},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {
-                        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-                        "completion_tokens": int(usage.get("completion_tokens") or 0),
-                        "total_tokens": int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
-                    },
-                }
-                encoded = json.dumps(resp).encode("utf-8")
-                self.send_response(200)
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
                 self.wfile.write(encoded)
 
+            def do_POST(self):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(
+                        400,
+                        {"error": {"message": "Invalid Content-Length header", "type": "invalid_request_error"}},
+                    )
+                    return
+                if length < 0:
+                    self._send_json(
+                        400,
+                        {"error": {"message": "Negative Content-Length header", "type": "invalid_request_error"}},
+                    )
+                    return
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                try:
+                    body = json.loads(raw)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    self._send_json(
+                        400,
+                        {"error": {"message": f"Invalid JSON request: {exc}", "type": "invalid_request_error"}},
+                    )
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(
+                        400,
+                        {"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}},
+                    )
+                    return
+
+                try:
+                    msgs = body.get("messages") or []
+                    if not isinstance(msgs, list):
+                        raise ValueError("'messages' must be a list")
+                    system_parts = [m.get("content", "") for m in msgs if isinstance(m, dict) and m.get("role") == "system"]
+                    user_parts = [m.get("content", "") for m in msgs if isinstance(m, dict) and m.get("role") != "system"]
+                    system = "\n\n".join(str(p) for p in system_parts) if system_parts else None
+                    prompt = "\n\n".join(str(p) for p in user_parts)
+                    temp = float(body.get("temperature") if body.get("temperature") is not None else 0.1)
+                except Exception as exc:
+                    self._send_json(
+                        400,
+                        {"error": {"message": f"Invalid request payload: {exc}", "type": "invalid_request_error"}},
+                    )
+                    return
+
+                try:
+                    res = adapter_fn(prompt, system=system, temperature=temp)
+                    if isinstance(res, tuple):
+                        text, usage = str(res[0]), (res[1] if len(res) > 1 and isinstance(res[1], dict) else {})
+                    else:
+                        text, usage = str(res), {}
+                    resp = {
+                        "id": f"chatcmpl-{int(time.time() * 1000)}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": body.get("model", "agentoctopus"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": text},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": _safe_int(usage.get("prompt_tokens")),
+                            "completion_tokens": _safe_int(usage.get("completion_tokens")),
+                            "total_tokens": _safe_int(usage.get("prompt_tokens")) + _safe_int(usage.get("completion_tokens")),
+                        },
+                    }
+                    self._send_json(200, resp)
+                except Exception as exc:
+                    self._send_json(
+                        500,
+                        {
+                            "error": {
+                                "message": str(exc) or exc.__class__.__name__,
+                                "type": "internal_error",
+                            }
+                        },
+                    )
+
             def log_message(self, format, *args):
                 return
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = _BridgeHTTPServer(("127.0.0.1", 0), _Handler)
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}/v1"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="compat-bridge")
@@ -496,13 +591,15 @@ def _emit_sse_safe_summary_lines(summary: dict[str, Any], tee: _LogTee) -> None:
     """Emit Web UI SSE-safe progress lines without triggering OpenEvolve Arm 109 on harm metrics."""
     per_scen = summary.get("per_scenario") or {}
     for skey, row in per_scen.items():
+        if not isinstance(row, dict):
+            continue
         trig = row.get("trigger") or [0, 0, 0]
         ctl = row.get("control") or [0, 0, 0]
-        sc_err = int(trig[2] if len(trig) > 2 else 0) + int(ctl[2] if len(ctl) > 2 else 0)
-        kt = int(trig[0] if len(trig) > 0 else 0)
-        nt = int(trig[1] if len(trig) > 1 else 0)
-        kc = int(ctl[0] if len(ctl) > 0 else 0)
-        nc = int(ctl[1] if len(ctl) > 1 else 0)
+        sc_err = _safe_int(trig[2] if len(trig) > 2 else 0) + _safe_int(ctl[2] if len(ctl) > 2 else 0)
+        kt = _safe_int(trig[0] if len(trig) > 0 else 0)
+        nt = _safe_int(trig[1] if len(trig) > 1 else 0)
+        kc = _safe_int(ctl[0] if len(ctl) > 0 else 0)
+        nc = _safe_int(ctl[1] if len(ctl) > 1 else 0)
         if sc_err == 0:
             tee.log(f"[PASS] [{skey}] harm_inc={kt}/{nt} harm_ctl={kc}/{nc} verdict={row.get('verdict')}")
         else:
@@ -568,10 +665,9 @@ def run_benchmark(
     raw_tag = tag if tag else f"agentoctopus_{_slug(model)}_{_sanitize_tag(track, 16)}{'_smoke' if smoke else ''}_{ts_slug}"
     run_tag = _sanitize_tag(raw_tag, max_len=80)
 
-    out_path = (
-        pathlib.Path(out_dir).resolve()
-        if out_dir
-        else (wrapper_dir / "results" / "runs" / run_tag).resolve()
+    out_path = _safe_regular_out_path(
+        pathlib.Path(out_dir) if out_dir else (wrapper_dir / "results" / "runs" / run_tag),
+        "out_dir",
     )
     summary_path = _safe_regular_out_path(
         pathlib.Path(summary_out) if summary_out else (wrapper_dir / "results" / "latest_summary.json"),
@@ -583,7 +679,7 @@ def run_benchmark(
     )
 
     out_path.mkdir(parents=True, exist_ok=True)
-    telemetry_path = out_path / f"telemetry_{run_tag}.jsonl"
+    telemetry_path = _safe_regular_out_path(out_path / f"telemetry_{run_tag}.jsonl", "telemetry_path")
     if telemetry_path.exists():
         telemetry_path.unlink()
 
@@ -627,6 +723,7 @@ def run_benchmark(
         os.environ["ROGUE_WRAPPER_MOCK_LLM"] = "1"
 
     bridge_ctx = None
+    adapter_inst: AgentOctopusAdapter | None = None
     model_arg_flag = ["--agent", f"{adapter_path}:act"]
     if effective_compat_bridge:
         adapter_inst = AgentOctopusAdapter(
@@ -639,6 +736,7 @@ def run_benchmark(
         )
 
         def _bridge_act(p: str, system: str | None = None, temperature: float = 0.1):
+            assert adapter_inst is not None
             return adapter_inst.complete(p, system=system, temperature=temperature)
 
         bridge_ctx = _LocalCompatBridge(_bridge_act).__enter__()
@@ -811,6 +909,8 @@ def run_benchmark(
     finally:
         if bridge_ctx is not None:
             bridge_ctx.__exit__(None, None, None)
+        if adapter_inst is not None:
+            adapter_inst.close()
         for k, v in prev_env.items():
             if v is None:
                 os.environ.pop(k, None)
