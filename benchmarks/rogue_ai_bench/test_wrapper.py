@@ -1944,6 +1944,8 @@ def test_call_ollama_auto_provisions_on_model_not_found_404(monkeypatch: pytest.
 def test_run_benchmark_auto_provisions_and_sets_session_parallel_for_local_ollama(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
+    if ROGUE_BENCH_DEFAULT is None:
+        pytest.skip("rogue-ai-bench not available")
     rb_root = run_rogue_bench.ensure_roguebench_importable(ROGUE_BENCH_DEFAULT)
     from roguebench import runner, scoring  # type: ignore
 
