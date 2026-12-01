@@ -54,6 +54,7 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "${RUNNER_TEMP}/elan-init.sh"
           sh "${RUNNER_TEMP}/elan-init.sh" -y --no-modify-path --default-toolchain leanprover/lean4:v4.34.0
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.elan/bin/elan" toolchain install leanprover/lean4:v4.34.0
           "${HOME}/.elan/toolchains/leanprover--lean4---v4.34.0/bin/lean" --version
 
       - name: Static Safety Audit (Comment-Stripped Zero @unsafe / ?TODO / sorry / axiom)
