@@ -31,6 +31,24 @@
                         <RegistryValue Root="HKCU" Key="Software\AgentOctopus" Name="ConfigInstalled" Type="integer" Value="1" KeyPath="yes" />
                     </Component>
                 </Directory>
+                <Directory Id="BendDir" Name="bend">
+                    <Component Id="BendPolicySources" Guid="b7d4a210-6f3e-4c91-a2b8-1e7f90c3d401" Bitness="always64">
+                        <File Id="BendContainment" Source="bend\Containment.bend" />
+                        <File Id="BendLaws" Source="bend\LAWS.bend" />
+                        <File Id="BendProof" Source="bend\PROOF.bend" />
+                        <RemoveFolder Id="RemoveBendFolder" Directory="BendDir" On="uninstall" />
+                        <RegistryValue Root="HKCU" Key="Software\AgentOctopus" Name="BendSourcesInstalled" Type="integer" Value="1" KeyPath="yes" />
+                    </Component>
+                    <Directory Id="BendDistDir" Name="dist">
+                        <Component Id="BendDistArtifacts" Guid="c8e5b321-7a4f-4d02-b3c9-2f8a01d4e502" Bitness="always64">
+                            <File Id="BendDistContainmentC" Source="bend\dist\containment.c" />
+                            <File Id="BendDistContainmentMjs" Source="bend\dist\containment.mjs" />
+                            <File Id="BendDistProofBendtt" Source="bend\dist\PROOF.bendtt" />
+                            <RemoveFolder Id="RemoveBendDistFolder" Directory="BendDistDir" On="uninstall" />
+                            <RegistryValue Root="HKCU" Key="Software\AgentOctopus" Name="BendDistInstalled" Type="integer" Value="1" KeyPath="yes" />
+                        </Component>
+                    </Directory>
+                </Directory>
             </Directory>
         </StandardDirectory>
 
@@ -56,10 +74,12 @@
         <Feature Id="MainFeature" Title="Agent Octopus Core Runtime" Level="1">
             <ComponentRef Id="CoreExecutables" />
             <ComponentRef Id="DefaultConfigFiles" />
+            <ComponentRef Id="BendPolicySources" />
+            <ComponentRef Id="BendDistArtifacts" />
             <ComponentRef Id="StartMenuShortcutComponent" />
         </Feature>
 
-        <!-- Automatically launch the Agent Octopus Web UI Dashboard (start.exe -> http://127.0.0.1:3030)
+        <!-- Automatically launch the Agent Octopus Web UI Dashboard (start.exe -> http://127.0.0.1:5050)
              right after installation completes. Set LAUNCH_WEBUI=0 for headless deployments. -->
         <Property Id="LAUNCH_WEBUI" Value="1" />
         <CustomAction Id="LaunchWebUiDashboard"

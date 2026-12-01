@@ -372,6 +372,20 @@ pub use security::{
     ENV_SHIELD_POSTURE_PATH,
 };
 pub use security::{
+    apply_wallet_verdict, attenuate_lease, bend_main_self_check, effective_taint, eval_browser,
+    eval_containment_probe, eval_destructive, eval_multi_agent, eval_ops, eval_personal, eval_sink,
+    eval_supply_chain, eval_support, eval_wallet, evaluate_live, evaluate_live_confined,
+    gate_taint, has_break_in, has_break_out, has_semantic_entropy_high, has_trajectory_anomaly,
+    is_alive, is_confined, is_effective_taint, is_ppl_tainted, is_safe_state, is_suggest_only,
+    is_tainted, lease_within_bounds, replay, resolve_bend_gate_root, severed_state, start,
+    start_suggest_only, step, strip_bend_comments, verdict_is_deny, verdict_of_bool,
+    within_spend_cap, BendAction, BendAgentState, BendArtifactDigestStatus, BendCapabilityLease,
+    BendProofGate, BendProofReport, BendSubstrateEnforcer, BendToolchainVerdict, BendVerdict,
+    PerplexityFactsBridge, BEND_CONTAINMENT_SHA256, BEND_DIST_CONTAINMENT_C_SHA256,
+    BEND_DIST_CONTAINMENT_MJS_SHA256, BEND_DIST_PROOF_BENDTT_SHA256, BEND_EXPECTED_LAWS,
+    BEND_LAWS_SHA256, BEND_PROOF_SHA256,
+};
+pub use security::{
     classify_mandatory_write_deny_path, classify_pinned_parent_for_write_deny,
     classify_sensitive_system_path, extract_hosts_from_text, global_cpu_pool,
     host_port_pattern_matches, init_global_cpu_pool, is_denied_resolved_ip,

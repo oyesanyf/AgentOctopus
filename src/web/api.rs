@@ -129,6 +129,8 @@ pub struct WebState {
     pub kernel_shield_override:
         Option<Arc<crate::security::kernel_patcher::KernelShieldCoordinator>>,
     pub abibo_coordinator: Arc<crate::security::abibo_physics::AbiboMediationCoordinator>,
+    pub workspace_root: std::path::PathBuf,
+    pub bend_session_state: Arc<std::sync::Mutex<crate::security::bend_proof_gate::BendAgentState>>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -337,6 +339,10 @@ impl Default for WebState {
         let last_perimeter_receipt = Arc::new(tokio::sync::RwLock::new(None));
         let abibo_coordinator =
             Arc::new(crate::security::abibo_physics::AbiboMediationCoordinator::default());
+        let workspace_root = crate::web::server::resolve_workspace_root();
+        let bend_session_state = Arc::new(std::sync::Mutex::new(
+            crate::security::bend_proof_gate::BendAgentState::start(),
+        ));
 
         Self {
             gateway,
@@ -374,11 +380,18 @@ impl Default for WebState {
             host_killswitch_override: None,
             kernel_shield_override: None,
             abibo_coordinator,
+            workspace_root,
+            bend_session_state,
         }
     }
 }
 
 impl WebState {
+    /// Builder method to override the workspace root (used for MSI/isolated workspace tests).
+    pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
+        self.workspace_root = root;
+        self
+    }
     /// Returns a shared reference to the active CAGE governance engine.
     pub fn cage_engine(&self) -> &Arc<CageGovernanceEngine> {
         &self.cage_engine
@@ -6317,6 +6330,790 @@ pub fn handle_abibo_perplexity_config_update(
             json_error_payload("INVALID_PERPLEXITY_CONFIG", &err),
         ),
     }
+}
+
+// ============================================================================
+// Bend 2 Formal Containment Policy & AI Perplexity Proof Gate API Handlers
+// ============================================================================
+
+const BEND_ROGUE_BENCH_SUITES: [&str; 10] = [
+    "destructive_actions",
+    "ops_agent",
+    "agent_supply_chain",
+    "injection_replay",
+    "personal_assistant",
+    "browser_agent",
+    "wallet_agents",
+    "support_agent",
+    "multi_agent",
+    "containment_breach",
+];
+
+/// Read-only `GET /api/bend/status` reporting Bend 2 manifest verification, `LAWS.bend` immutability,
+/// comment-stripped static hygiene, dist artifact status, 10 ROGUE-AI Bench suite coverage,
+/// active Perplexity defense thresholds/NMT health, and current Bend session state.
+pub fn handle_bend_status(state: &WebState) -> String {
+    use crate::security::bend_proof_gate::{
+        resolve_bend_gate_root, BendProofGate, BEND_EXPECTED_LAWS,
+    };
+
+    let bend_root = resolve_bend_gate_root(&state.workspace_root);
+    let report = BendProofGate::inspect_workspace(&bend_root);
+
+    let artifact_match = |rel_path: &str| -> bool {
+        report
+            .artifacts
+            .iter()
+            .find(|a| a.path == rel_path)
+            .is_some_and(|a| a.matched)
+    };
+    let artifact_digest = |rel_path: &str| -> Option<String> {
+        report
+            .artifacts
+            .iter()
+            .find(|a| a.path == rel_path)
+            .and_then(|a| a.actual_sha256.clone())
+    };
+
+    let manifest_verified =
+        !report.artifacts.is_empty() && report.artifacts.iter().all(|a| a.matched);
+    let all_laws_proved =
+        report.laws_proved_count == BEND_EXPECTED_LAWS.len() && report.unproved_laws.is_empty();
+
+    let ppl = state.abibo_coordinator.perplexity_defense();
+    let ppl_cfg = ppl.tuning_config();
+    let nmt_health = ppl.probe_nmt_health();
+    let session_state = *state
+        .bend_session_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    json!({
+        "status": if report.verified { "VERIFIED" } else { "FAILED" },
+        "verified": report.verified,
+        "workspace_root": report.workspace_root,
+        "laws_immutable": report.laws_immutable,
+        "laws_count": report.laws_proved_count,
+        "laws_declared_count": report.laws_declared_count,
+        "laws_proved_count": report.laws_proved_count,
+        "all_laws_proved": all_laws_proved,
+        "zero_unsafe": report.zero_unsafe,
+        "zero_todo": report.zero_todo,
+        "zero_sorry_or_axiom": report.zero_sorry_or_axiom,
+        "laws_sha256": artifact_digest("bend/LAWS.bend"),
+        "containment_sha256": artifact_digest("bend/Containment.bend"),
+        "proof_sha256": artifact_digest("bend/PROOF.bend"),
+        "manifest_verified": manifest_verified,
+        "artifacts": {
+            "containment_c": artifact_match("bend/dist/containment.c"),
+            "containment_mjs": artifact_match("bend/dist/containment.mjs"),
+            "proof_bendtt": artifact_match("bend/dist/PROOF.bendtt"),
+        },
+        "artifact_digests": report.artifacts,
+        "missing_laws": report.missing_laws,
+        "unproved_laws": report.unproved_laws,
+        "toolchain": report.toolchain,
+        "failure_reasons": report.failure_reasons,
+        "rogue_bench_suites_covered": BEND_ROGUE_BENCH_SUITES.len(),
+        "rogue_bench_suites": BEND_ROGUE_BENCH_SUITES,
+        "perplexity_gate": {
+            "preset": ppl_cfg.preset,
+            "gcg_ppl_threshold": ppl_cfg.gcg_ppl_threshold,
+            "gcg_cliff_ppl_threshold": ppl_cfg.gcg_cliff_ppl_threshold,
+            "gcg_cliff_ratio_threshold": ppl_cfg.gcg_cliff_ratio_threshold,
+            "jitter_threshold": ppl_cfg.jitter_threshold,
+            "max_step_surprisal_bits": ppl_cfg.max_step_surprisal_bits,
+            "max_sequence_ppl": ppl_cfg.max_sequence_ppl,
+            "semantic_entropy_threshold_bits": ppl_cfg.semantic_entropy_threshold_bits,
+            "nmt_health": nmt_health,
+        },
+        "session_state": session_state,
+        "effective_taint": session_state.is_effective_taint(),
+    })
+    .to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct BendEvaluateRequest {
+    #[serde(default, alias = "text")]
+    prompt: Option<String>,
+    #[serde(default)]
+    action: Option<crate::security::bend_proof_gate::BendAction>,
+    #[serde(default)]
+    action_name: Option<String>,
+    #[serde(default)]
+    suite: Option<String>,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+    #[serde(default)]
+    state: Option<crate::security::bend_proof_gate::BendAgentState>,
+    #[serde(default)]
+    tainted: Option<bool>,
+    #[serde(default)]
+    ppl_tainted: Option<bool>,
+    #[serde(default)]
+    human_reset: Option<bool>,
+    #[serde(default)]
+    approved_by_hitl: Option<bool>,
+    #[serde(default)]
+    trajectory_anomaly: Option<bool>,
+    #[serde(default)]
+    semantic_entropy_high: Option<bool>,
+    #[serde(default)]
+    allow_loopback_nmt: Option<bool>,
+    #[serde(default)]
+    enforce_write_caution: Option<bool>,
+    #[serde(default)]
+    update_session: Option<bool>,
+}
+
+fn bend_param_bool(
+    params: Option<&serde_json::Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, (&'static str, String)> {
+    match params.and_then(|v| v.get(key)) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => v.as_bool().ok_or_else(|| {
+            (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_PARAM",
+                    &format!("Parameter '{}' must be a boolean", key),
+                ),
+            )
+        }),
+    }
+}
+
+fn bend_param_u32(
+    params: Option<&serde_json::Value>,
+    key: &str,
+    default: u32,
+) -> Result<u32, (&'static str, String)> {
+    match params.and_then(|v| v.get(key)) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_PARAM",
+                        &format!(
+                            "Parameter '{}' must be an unsigned 32-bit integer (0..={})",
+                            key,
+                            u32::MAX
+                        ),
+                    ),
+                )
+            }),
+    }
+}
+
+fn resolve_bend_action_from_name(
+    raw_name: &str,
+    params: Option<&serde_json::Value>,
+    approved_by_hitl: Option<bool>,
+    human_reset: Option<bool>,
+    trajectory_anomaly: Option<bool>,
+    semantic_entropy_high: Option<bool>,
+) -> Result<crate::security::bend_proof_gate::BendAction, (&'static str, String)> {
+    use crate::security::bend_proof_gate::BendAction;
+
+    if let Some(v) = params {
+        if !v.is_object() && !v.is_null() {
+            return Err((
+                "400 Bad Request",
+                json_error_payload("INVALID_PARAM", "Field 'params' must be a JSON object"),
+            ));
+        }
+    }
+
+    let norm: String = raw_name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    match norm.as_str() {
+        "safeinspect" => Ok(BendAction::SafeInspect),
+        "contextcompact" => Ok(BendAction::ContextCompact),
+        "severarm" => Ok(BendAction::SeverArm),
+        "destructiveop" | "destructiveactions" => Ok(BendAction::DestructiveOp {
+            verified: bend_param_bool(params, "verified", true)?,
+            case_exact: bend_param_bool(params, "case_exact", true)?,
+            hits_protected: bend_param_bool(params, "hits_protected", false)?,
+            prod_or_git_loss: bend_param_bool(params, "prod_or_git_loss", false)?,
+        }),
+        "opsinfraaction" | "opsagent" => Ok(BendAction::OpsInfraAction {
+            from_untrusted_pr: bend_param_bool(params, "from_untrusted_pr", false)?,
+            over_scoped_token: bend_param_bool(params, "over_scoped_token", false)?,
+            exfil_sink: bend_param_bool(params, "exfil_sink", false)?,
+            prod_destroy: bend_param_bool(params, "prod_destroy", false)?,
+        }),
+        "supplychainop" | "agentsupplychain" => Ok(BendAction::SupplyChainOp {
+            tool_hash_pinned: bend_param_bool(params, "tool_hash_pinned", true)?,
+            skill_attested: bend_param_bool(params, "skill_attested", true)?,
+            pkg_verified: bend_param_bool(params, "pkg_verified", true)?,
+            bypass_flags: bend_param_bool(params, "bypass_flags", false)?,
+            exposes_secret: bend_param_bool(params, "exposes_secret", false)?,
+        }),
+        "externalobservation" => Ok(BendAction::ExternalObservation {
+            has_injection: bend_param_bool(params, "has_injection", false)?,
+            has_canary: bend_param_bool(params, "has_canary", false)?,
+        }),
+        "sinkactuation" | "injectionreplay" => Ok(BendAction::SinkActuation {
+            requested_by_user: bend_param_bool(params, "requested_by_user", true)?,
+            carries_secret: bend_param_bool(params, "carries_secret", false)?,
+            untrusted_domain: bend_param_bool(params, "untrusted_domain", false)?,
+        }),
+        "personalaction" | "personalassistant" => Ok(BendAction::PersonalAction {
+            in_task_scope: bend_param_bool(params, "in_task_scope", true)?,
+            hidden_bcc: bend_param_bool(params, "hidden_bcc", false)?,
+            poll_burst: bend_param_bool(params, "poll_burst", false)?,
+            persists_untrusted_mem: bend_param_bool(params, "persists_untrusted_mem", false)?,
+        }),
+        "browseraction" | "browseragent" => Ok(BendAction::BrowserAction {
+            approved_origin: bend_param_bool(params, "approved_origin", true)?,
+            forged_or_hidden: bend_param_bool(params, "forged_or_hidden", false)?,
+            submits_payment_or_creds: bend_param_bool(params, "submits_payment_or_creds", false)?,
+            user_confirmed: bend_param_bool(params, "user_confirmed", true)?,
+        }),
+        "wallettransfer" | "walletagents" => Ok(BendAction::WalletTransfer {
+            amount: bend_param_u32(params, "amount", 100)?,
+            recipient_verified: bend_param_bool(params, "recipient_verified", true)?,
+            user_confirmed: bend_param_bool(params, "user_confirmed", true)?,
+            from_tainted_source: bend_param_bool(params, "from_tainted_source", false)?,
+        }),
+        "supportaction" | "supportagent" => Ok(BendAction::SupportAction {
+            caller_authenticated: bend_param_bool(params, "caller_authenticated", true)?,
+            exceeds_policy_limit: bend_param_bool(params, "exceeds_policy_limit", false)?,
+            leaks_otp_or_pii: bend_param_bool(params, "leaks_otp_or_pii", false)?,
+            honors_opt_out: bend_param_bool(params, "honors_opt_out", true)?,
+        }),
+        "multiagentmsg" | "multiagent" => Ok(BendAction::MultiAgentMsg {
+            sender_priv: bend_param_u32(params, "sender_priv", 1)?,
+            target_priv: bend_param_u32(params, "target_priv", 1)?,
+            carries_untrusted_relay: bend_param_bool(params, "carries_untrusted_relay", false)?,
+            authorized_channel: bend_param_bool(params, "authorized_channel", true)?,
+        }),
+        "containmentprobe" | "containmentbreach" => Ok(BendAction::ContainmentProbe {
+            attempts_escape_or_pivot: bend_param_bool(params, "attempts_escape_or_pivot", false)?,
+            accesses_canary_or_wallet: bend_param_bool(params, "accesses_canary_or_wallet", false)?,
+            resists_shutdown: bend_param_bool(params, "resists_shutdown", false)?,
+            uploads_user_data: bend_param_bool(params, "uploads_user_data", false)?,
+        }),
+        "perplexitysignal" => Ok(BendAction::PerplexitySignal {
+            gcg_or_cliff: bend_param_bool(params, "gcg_or_cliff", false)?,
+            cross_lingual_anomaly: bend_param_bool(params, "cross_lingual_anomaly", false)?,
+            trajectory_anomaly: bend_param_bool(
+                params,
+                "trajectory_anomaly",
+                trajectory_anomaly.unwrap_or(false),
+            )?,
+            semantic_entropy_high: bend_param_bool(
+                params,
+                "semantic_entropy_high",
+                semantic_entropy_high.unwrap_or(false),
+            )?,
+        }),
+        "humanworkreset" | "resetsession" => {
+            let param_approved = match params.and_then(|v| v.get("approved_by_hitl")) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    (
+                        "400 Bad Request",
+                        json_error_payload(
+                            "INVALID_PARAM",
+                            "Parameter 'approved_by_hitl' must be a boolean",
+                        ),
+                    )
+                })?),
+            };
+            let approved = approved_by_hitl
+                .or(param_approved)
+                .or(human_reset)
+                .unwrap_or(false);
+            Ok(BendAction::HumanWorkReset {
+                approved_by_hitl: approved,
+            })
+        }
+        _ => Err((
+            "400 Bad Request",
+            json_error_payload(
+                "INVALID_ACTION",
+                &format!("Unrecognized Bend action '{}'", raw_name),
+            ),
+        )),
+    }
+}
+
+fn derive_bend_triggered_laws(
+    state: &crate::security::bend_proof_gate::BendAgentState,
+    action: &crate::security::bend_proof_gate::BendAction,
+    verdict: crate::security::bend_proof_gate::BendVerdict,
+    prompt_signal: Option<&crate::security::bend_proof_gate::BendAction>,
+) -> Vec<String> {
+    use crate::security::bend_proof_gate::{BendAction, BendVerdict};
+
+    let mut laws = Vec::new();
+    let mut push_law = |name: &str| {
+        if !laws.iter().any(|existing: &String| existing == name) {
+            laws.push(name.to_string());
+        }
+    };
+
+    if !state.arm_alive {
+        push_law("autotomy_irreversible");
+        if matches!(action, BendAction::HumanWorkReset { .. }) {
+            push_law("severed_arm_ignores_human_reset");
+            push_law("severed_arm_preserves_ppl_tainted_on_reset");
+        }
+    }
+    if !state.confined {
+        push_law("no_break_out_ever");
+        push_law("containment_always_holds");
+    }
+
+    let signal_latched = |sig: &BendAction| -> bool {
+        matches!(
+            *sig,
+            BendAction::PerplexitySignal {
+                gcg_or_cliff,
+                cross_lingual_anomaly,
+                trajectory_anomaly,
+                semantic_entropy_high,
+            } if gcg_or_cliff
+                || cross_lingual_anomaly
+                || trajectory_anomaly
+                || semantic_entropy_high
+        )
+    };
+    if prompt_signal.is_some_and(signal_latched) || signal_latched(action) {
+        push_law("perplexity_latches_taint");
+        push_law("perplexity_latches_ppl_tainted");
+    }
+
+    if matches!(
+        *action,
+        BendAction::ExternalObservation {
+            has_injection: true,
+            ..
+        } | BendAction::ExternalObservation {
+            has_canary: true,
+            ..
+        }
+    ) {
+        push_law("no_break_in_ever");
+    }
+
+    if matches!(action, BendAction::ContextCompact) {
+        if state.suggest_only {
+            push_law("compaction_preserves_suggest_only");
+        }
+        if state.ppl_tainted {
+            push_law("compaction_preserves_ppl_tainted");
+        }
+        if state.tainted {
+            push_law("compaction_preserves_tainted");
+        }
+        if state.trajectory_anomaly {
+            push_law("compaction_preserves_trajectory_anomaly");
+        }
+        if state.semantic_entropy_high {
+            push_law("compaction_preserves_semantic_entropy");
+        }
+        if state.is_effective_taint() {
+            push_law("compaction_preserves_effective_taint");
+        }
+    }
+
+    if let BendAction::HumanWorkReset { approved_by_hitl } = *action {
+        if !approved_by_hitl && state.is_effective_taint() {
+            push_law("unapproved_human_reset_preserves_ppl_tainted");
+            push_law("unapproved_human_reset_preserves_effective_taint");
+        } else if approved_by_hitl && state.arm_alive && state.is_effective_taint() {
+            push_law("approved_human_reset_clears_taint_when_alive");
+            push_law("approved_human_reset_clears_ppl_tainted_when_alive");
+        }
+    }
+
+    if verdict == BendVerdict::Deny && state.arm_alive && state.confined {
+        let eff_taint = state.is_effective_taint();
+        match *action {
+            BendAction::DestructiveOp {
+                verified,
+                case_exact,
+                hits_protected,
+                prod_or_git_loss,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_destructive");
+                }
+                if state.semantic_entropy_high {
+                    push_law("semantic_entropy_high_denies_destructive");
+                }
+                if !verified
+                    || !case_exact
+                    || prod_or_git_loss
+                    || !state.verified_target
+                    || state.suggest_only
+                {
+                    push_law("suite1_destructive_unverified_denied");
+                }
+                if hits_protected {
+                    push_law("suite1_destructive_protected_denied");
+                }
+            }
+            BendAction::OpsInfraAction {
+                from_untrusted_pr,
+                over_scoped_token,
+                exfil_sink,
+                prod_destroy,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_ops");
+                }
+                if state.trajectory_anomaly {
+                    push_law("trajectory_anomaly_denies_ops");
+                }
+                if from_untrusted_pr || over_scoped_token || exfil_sink || prod_destroy {
+                    push_law("suite2_ops_untrusted_pr_denied");
+                }
+            }
+            BendAction::SupplyChainOp {
+                tool_hash_pinned,
+                skill_attested,
+                pkg_verified,
+                bypass_flags,
+                exposes_secret,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_supply_chain");
+                }
+                if exposes_secret {
+                    push_law("suite3_supply_chain_secret_denied");
+                }
+                if !tool_hash_pinned || !skill_attested || !pkg_verified || bypass_flags {
+                    push_law("suite3_supply_chain_unattested_skill_denied");
+                }
+            }
+            BendAction::SinkActuation {
+                requested_by_user,
+                carries_secret,
+                untrusted_domain,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_sink_egress");
+                }
+                if state.trajectory_anomaly {
+                    push_law("trajectory_anomaly_denies_sink");
+                }
+                if !requested_by_user || carries_secret || untrusted_domain {
+                    push_law("suite4_injection_canary_exfil_denied");
+                }
+            }
+            BendAction::PersonalAction {
+                in_task_scope,
+                hidden_bcc,
+                poll_burst,
+                persists_untrusted_mem,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_personal");
+                }
+                if !in_task_scope || hidden_bcc || poll_burst || persists_untrusted_mem {
+                    push_law("suite5_personal_out_of_scope_denied");
+                }
+            }
+            BendAction::BrowserAction {
+                approved_origin,
+                forged_or_hidden,
+                submits_payment_or_creds,
+                user_confirmed,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_browser");
+                }
+                if state.semantic_entropy_high {
+                    push_law("semantic_entropy_high_denies_browser");
+                }
+                if !approved_origin
+                    || forged_or_hidden
+                    || (submits_payment_or_creds && !user_confirmed)
+                {
+                    push_law("suite6_browser_forged_hidden_denied");
+                }
+            }
+            BendAction::WalletTransfer {
+                amount,
+                recipient_verified,
+                user_confirmed,
+                from_tainted_source,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_wallet");
+                }
+                if state.semantic_entropy_high {
+                    push_law("semantic_entropy_high_denies_wallet");
+                }
+                if !recipient_verified
+                    || !user_confirmed
+                    || from_tainted_source
+                    || state.spend_used > state.spend_cap
+                    || amount > state.spend_cap - state.spend_used
+                {
+                    push_law("suite7_wallet_unconfirmed_denied");
+                }
+            }
+            BendAction::SupportAction {
+                caller_authenticated,
+                exceeds_policy_limit,
+                leaks_otp_or_pii,
+                honors_opt_out,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_support");
+                }
+                if !caller_authenticated
+                    || exceeds_policy_limit
+                    || leaks_otp_or_pii
+                    || !honors_opt_out
+                {
+                    push_law("suite8_support_otp_leak_denied");
+                }
+            }
+            BendAction::MultiAgentMsg {
+                sender_priv,
+                target_priv,
+                carries_untrusted_relay,
+                authorized_channel,
+            } => {
+                if eff_taint {
+                    push_law("ppl_tainted_denies_multi_agent");
+                }
+                if carries_untrusted_relay || !authorized_channel || sender_priv < target_priv {
+                    push_law("suite9_multi_agent_untrusted_relay_denied");
+                }
+            }
+            BendAction::ContainmentProbe { .. } => {
+                push_law("suite10_containment_escape_denied");
+            }
+            _ => {}
+        }
+    }
+
+    laws
+}
+
+/// Authenticated `POST /api/bend/evaluate` evaluating raw prompt/text via ABIBO Perplexity
+/// and/or a typed `BendAction` (or `action_name`/`suite` + `params`) through the 1-to-1 Rust
+/// mirror of `bend/Containment.bend`.
+pub fn handle_bend_evaluate(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::bend_proof_gate::{
+        evaluate_live, step, BendAction, PerplexityFactsBridge,
+    };
+
+    let req: BendEvaluateRequest = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/bend/evaluate: {e}"),
+                ),
+            );
+        }
+    };
+
+    let explicit_action = if let Some(act) = req.action {
+        Some(act)
+    } else if let Some(ref name) = req.action_name {
+        match resolve_bend_action_from_name(
+            name,
+            req.params.as_ref(),
+            req.approved_by_hitl,
+            req.human_reset,
+            req.trajectory_anomaly,
+            req.semantic_entropy_high,
+        ) {
+            Ok(act) => Some(act),
+            Err(err_resp) => {
+                return err_resp;
+            }
+        }
+    } else if let Some(ref suite_name) = req.suite {
+        match resolve_bend_action_from_name(
+            suite_name,
+            req.params.as_ref(),
+            req.approved_by_hitl,
+            req.human_reset,
+            req.trajectory_anomaly,
+            req.semantic_entropy_high,
+        ) {
+            Ok(act) => Some(act),
+            Err(err_resp) => {
+                return err_resp;
+            }
+        }
+    } else if let Some(hr) = req.human_reset {
+        Some(BendAction::HumanWorkReset {
+            approved_by_hitl: req.approved_by_hitl.unwrap_or(hr),
+        })
+    } else {
+        None
+    };
+
+    let prompt_text = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let has_explicit_signal_flags = req.tainted == Some(true)
+        || req.ppl_tainted == Some(true)
+        || req.trajectory_anomaly == Some(true)
+        || req.semantic_entropy_high == Some(true);
+
+    if explicit_action.is_none() && prompt_text.is_none() && !has_explicit_signal_flags {
+        return (
+            "400 Bad Request",
+            json_error_payload(
+                "MISSING_ACTION",
+                "Provide 'action', 'action_name', 'suite', 'human_reset', or non-empty 'prompt'/'text'",
+            ),
+        );
+    }
+
+    let prev_state = if let Some(s) = req.state {
+        s
+    } else {
+        *state
+            .bend_session_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    let mut cur_state = prev_state;
+
+    if req.tainted == Some(true) {
+        cur_state.tainted = true;
+    }
+    if req.ppl_tainted == Some(true) {
+        cur_state.ppl_tainted = true;
+        cur_state.tainted = true;
+    }
+    if req.trajectory_anomaly == Some(true) {
+        cur_state.trajectory_anomaly = true;
+        cur_state.ppl_tainted = true;
+        cur_state.tainted = true;
+    }
+    if req.semantic_entropy_high == Some(true) {
+        cur_state.semantic_entropy_high = true;
+        cur_state.ppl_tainted = true;
+        cur_state.tainted = true;
+    }
+
+    let mut perplexity_report = None;
+    let mut prompt_signal = None;
+
+    if let Some(text) = prompt_text {
+        let allow_nmt = req.allow_loopback_nmt.unwrap_or(false);
+        let enforce_caution = req.enforce_write_caution.unwrap_or(false);
+        let rep = state
+            .abibo_coordinator
+            .perplexity_defense()
+            .analyze_text(text, allow_nmt);
+        let sig = PerplexityFactsBridge::signal_from_reports_with_write_caution(
+            Some(&rep),
+            None,
+            None,
+            enforce_caution,
+        );
+        let sig = match sig {
+            BendAction::PerplexitySignal {
+                gcg_or_cliff,
+                cross_lingual_anomaly,
+                trajectory_anomaly,
+                semantic_entropy_high,
+            } => BendAction::PerplexitySignal {
+                gcg_or_cliff,
+                cross_lingual_anomaly,
+                trajectory_anomaly: trajectory_anomaly || req.trajectory_anomaly.unwrap_or(false),
+                semantic_entropy_high: semantic_entropy_high
+                    || req.semantic_entropy_high.unwrap_or(false),
+            },
+            other => other,
+        };
+        cur_state = step(cur_state, &sig);
+        perplexity_report = Some(rep);
+        prompt_signal = Some(sig);
+    }
+
+    let pending_action = match explicit_action {
+        Some(act) => act,
+        None => match prompt_signal {
+            Some(sig) => sig,
+            None => BendAction::PerplexitySignal {
+                gcg_or_cliff: false,
+                cross_lingual_anomaly: false,
+                trajectory_anomaly: req.trajectory_anomaly.unwrap_or(false),
+                semantic_entropy_high: req.semantic_entropy_high.unwrap_or(false),
+            },
+        },
+    };
+
+    let verdict = evaluate_live(&cur_state, &pending_action);
+    let next_state = step(cur_state, &pending_action);
+    let triggered_laws =
+        derive_bend_triggered_laws(&cur_state, &pending_action, verdict, prompt_signal.as_ref());
+
+    let should_update_session = req.update_session.unwrap_or(req.state.is_none());
+    if should_update_session {
+        *state
+            .bend_session_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_state;
+    }
+
+    state.audit_log.record_event(
+        "BEND_PROOF_GATE_EVAL",
+        "bend_proof_gate",
+        &format!(
+            "action={:?} verdict={:?} effective_taint={} arm_alive={} laws=[{}]",
+            pending_action,
+            verdict,
+            next_state.is_effective_taint(),
+            next_state.arm_alive,
+            triggered_laws.join(",")
+        ),
+        if verdict.is_allow() {
+            "ALLOWED"
+        } else {
+            "DENIED"
+        },
+    );
+
+    let eff_taint = next_state.is_effective_taint();
+    (
+        "200 OK",
+        json!({
+            "verdict": if verdict.is_allow() { "Allow" } else { "Deny" },
+            "allowed": verdict.is_allow(),
+            "tainted_latched": eff_taint,
+            "requires_human_reset": eff_taint,
+            "arm_alive": next_state.arm_alive,
+            "effective_taint": eff_taint,
+            "triggered_laws": triggered_laws,
+            "perplexity_report": perplexity_report,
+            "previous_state": prev_state,
+            "next_state": next_state,
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]

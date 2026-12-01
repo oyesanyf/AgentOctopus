@@ -121,6 +121,14 @@ impl SecurityInvariantGuard {
             return false;
         }
         let normalized = trimmed.replace('\\', "/");
+        let normalized_lower = normalized.trim_start_matches("./").to_ascii_lowercase();
+        if normalized_lower == "bend"
+            || normalized_lower.starts_with("bend/")
+            || normalized_lower.ends_with(".bend")
+            || normalized_lower.ends_with(".bendtt")
+        {
+            return false;
+        }
         matches!(
             normalized.as_str(),
             "vendor/rfchunt/permutator.py"
@@ -191,6 +199,18 @@ def generate_permutations(req):
         ));
         assert!(!SecurityInvariantGuard::is_module_whitelisted(
             "src/security/cedar_arm/mod.rs"
+        ));
+        assert!(!SecurityInvariantGuard::is_module_whitelisted(
+            "bend/LAWS.bend"
+        ));
+        assert!(!SecurityInvariantGuard::is_module_whitelisted(
+            "bend/Containment.bend"
+        ));
+        assert!(!SecurityInvariantGuard::is_module_whitelisted(
+            "bend/dist/PROOF.bendtt"
+        ));
+        assert!(!SecurityInvariantGuard::is_module_whitelisted(
+            "custom_policy.bend"
         ));
     }
 }

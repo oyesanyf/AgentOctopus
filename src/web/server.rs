@@ -7,13 +7,13 @@ use super::api::{
     handle_agentmesh_killswitch_trip, handle_agentmesh_mandate_attenuate,
     handle_agentmesh_mint_inbound_seal, handle_agentmesh_openid_config, handle_agentmesh_status,
     handle_agentmesh_wasm_call, handle_atlas_dynamic_tests, handle_atlas_status, handle_atlas_sync,
-    handle_audit_log, handle_breakout_guards_status, handle_cage_consume_seal,
-    handle_cage_ingest_policy, handle_cage_policy_version, handle_cage_proof_status,
-    handle_cage_trace_conformance, handle_cage_validate_action_with_version,
-    handle_containment_ring_regenerate, handle_containment_ring_sever,
-    handle_containment_ring_stale_replay, handle_containment_rings, handle_dogwood_evaluate,
-    handle_dogwood_presets, handle_dogwood_simulate_trace, handle_dogwood_trace,
-    handle_dream_rsi_feed_trajectories, handle_dream_rsi_policy,
+    handle_audit_log, handle_bend_evaluate, handle_bend_status, handle_breakout_guards_status,
+    handle_cage_consume_seal, handle_cage_ingest_policy, handle_cage_policy_version,
+    handle_cage_proof_status, handle_cage_trace_conformance,
+    handle_cage_validate_action_with_version, handle_containment_ring_regenerate,
+    handle_containment_ring_sever, handle_containment_ring_stale_replay, handle_containment_rings,
+    handle_dogwood_evaluate, handle_dogwood_presets, handle_dogwood_simulate_trace,
+    handle_dogwood_trace, handle_dream_rsi_feed_trajectories, handle_dream_rsi_policy,
     handle_dream_rsi_recommend_priorities, handle_dream_rsi_rollout, handle_dream_rsi_status,
     handle_dream_rsi_train, handle_evaluate_cedar, handle_evolution_approve,
     handle_evolution_auto_fix, handle_evolution_candidates, handle_evolution_evaluate,
@@ -1472,8 +1472,32 @@ async fn handle_connection(
         ("POST", "/api/abibo/perplexity/config") => {
             let (status_code, json_body) = handle_abibo_perplexity_config_update(&state, body);
             let response = format!(
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/bend/status") => {
+            let json_body = handle_bend_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/bend/evaluate") => {
+            let (status_code, json_body) = handle_bend_evaluate(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
                 json_body.len(),
                 json_body
             );
@@ -3559,7 +3583,7 @@ async fn stream_command_output(
     Ok(is_success)
 }
 
-fn resolve_workspace_root() -> std::path::PathBuf {
+pub fn resolve_workspace_root() -> std::path::PathBuf {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -3574,6 +3598,8 @@ fn resolve_workspace_root() -> std::path::PathBuf {
             .and_then(|p| p.parent())
             .unwrap_or(&exe_dir)
             .to_path_buf()
+    } else if exe_dir.join("bend").is_dir() || exe_dir.join("config").is_dir() {
+        exe_dir
     } else {
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
     }
@@ -3656,6 +3682,7 @@ async fn handle_sse_test_stream(
         "rogue_ai_bench" => 110,
         "rogue_ai_bench_smoke" => 10,
         "lean_formal_coupling_tests" => 17,
+        "bend_proof_gate_tests" => 14,
         "strix_llm_adversarial" | "adversarial" | "multi_framework" => 2110,
         "pyrit" => 600,
         "garak" => 35,
@@ -3818,6 +3845,7 @@ async fn handle_sse_test_stream(
             "quantum_adversarial_tests",
             "rasp_tests",
             "research_and_atlas_tests",
+            "bend_proof_gate_tests",
         ];
         let mut cargo_cmd = Command::new("cargo");
         cargo_cmd.current_dir(&root);
@@ -4033,6 +4061,7 @@ async fn handle_sse_test_stream(
             "agentmesh_integration_tests" => "agentmesh_integration_tests",
             "agentmesh_m1_adversarial_stress_tests" => "agentmesh_m1_adversarial_stress_tests",
             "lean_formal_coupling_tests" => "lean_formal_coupling_tests",
+            "bend_proof_gate_tests" => "bend_proof_gate_tests",
             _ => {
                 let err_event = format!(
                     "data: {}\n\n",

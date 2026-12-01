@@ -1,0 +1,214 @@
+name: Bend 2 Formal Containment Proof Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: read-all
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  BEND_NO_TELEMETRY: "1"
+
+jobs:
+  bend-proof-gate:
+    name: Bend v2.0.40 (--verdict) & Rust Proof Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Official Linux x64 Bend v2.0.40 (SHA-256 Verified)
+        run: |
+          set -euo pipefail
+          BEND_VER="2.0.40"
+          BEND_SHA256="c9ff8d67bd903fb6ad9a26b43d8a62c01021de82a44d55ce4a3dcd4732113d6b"
+          BEND_URL="https://github.com/bendlang/bend/releases/download/v${BEND_VER}/bend-${BEND_VER}-linux-x64.tar.gz"
+          BEND_HOME="${HOME}/.bend"
+          TGZ="${RUNNER_TEMP}/bend-${BEND_VER}-linux-x64.tar.gz"
+          STAGE="${RUNNER_TEMP}/bend-extract"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${TGZ}" "${BEND_URL}"
+          echo "${BEND_SHA256}  ${TGZ}" | sha256sum -c -
+          rm -rf "${STAGE}" "${BEND_HOME}"
+          mkdir -p "${STAGE}" "${BEND_HOME}/bin"
+          tar -xzf "${TGZ}" -C "${STAGE}"
+          mv "${STAGE}/bend/bend2" "${STAGE}/bend/guide" "${BEND_HOME}/"
+          mv -f "${STAGE}/bend/bin/bend" "${BEND_HOME}/bin/bend"
+          chmod +x "${BEND_HOME}/bin/bend"
+          echo "${BEND_HOME}/bin" >> "${GITHUB_PATH}"
+          "${BEND_HOME}/bin/bend" version
+
+      - name: Install Lean v4.34.0 via elan (BendTT --verdict kernel)
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "${RUNNER_TEMP}/elan-init.sh"
+          sh "${RUNNER_TEMP}/elan-init.sh" -y --no-modify-path --default-toolchain leanprover/lean4:v4.34.0
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.elan/toolchains/leanprover--lean4---v4.34.0/bin/lean" --version
+
+      - name: Static Safety Audit (Comment-Stripped Zero @unsafe / ?TODO / sorry / axiom)
+        run: |
+          set -euo pipefail
+          PYTHONUTF8=1 python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def strip_comments_and_strings(src: str) -> str:
+              out = []
+              i, n = 0, len(src)
+              in_str = False
+              while i < n:
+                  ch = src[i]
+                  if in_str:
+                      if ch == "\\" and i + 1 < n:
+                          i += 2
+                          continue
+                      if ch == '"':
+                          in_str = False
+                      out.append(" ")
+                      i += 1
+                  elif ch == "#":
+                      while i < n and src[i] != "\n":
+                          i += 1
+                  elif ch == '"':
+                      in_str = True
+                      out.append(" ")
+                      i += 1
+                  elif ch == "'" and i + 2 < n:
+                      if src[i + 1] == "\\":
+                          if i + 3 < n and src[i + 2] in ("u", "U") and src[i + 3] == "{":
+                              close_brace = src.find("}", i + 4)
+                              if (
+                                  close_brace != -1
+                                  and 1 <= close_brace - (i + 4) <= 8
+                                  and all(c in "0123456789abcdefABCDEF" for c in src[i + 4 : close_brace])
+                                  and close_brace + 1 < n
+                                  and src[close_brace + 1] == "'"
+                              ):
+                                  out.append(" ")
+                                  i = close_brace + 2
+                                  continue
+                          elif (
+                              i + 3 < n
+                              and src[i + 2] in ("n", "t", "r", "0", "\\", "'", '"')
+                              and src[i + 3] == "'"
+                          ):
+                              out.append(" ")
+                              i += 4
+                              continue
+                      elif src[i + 2] == "'" and src[i + 1] != "\n":
+                          out.append(" ")
+                          i += 3
+                          continue
+                      out.append(ch)
+                      i += 1
+                  else:
+                      out.append(ch)
+                      i += 1
+              return "".join(out)
+
+          for rel in ("bend/LAWS.bend", "bend/Containment.bend", "bend/PROOF.bend"):
+              p = Path(rel)
+              assert p.is_file(), f"Missing {rel}"
+              code = strip_comments_and_strings(p.read_text(encoding="utf-8"))
+              assert not re.search(r"@\s*unsafe\b", code), f"@unsafe found in {rel}"
+              assert not re.search(r"\bdef\s+[A-Za-z0-9_.]+\s*\?\s*\(", code), f"def <name>?( found in {rel}"
+              assert not re.search(r"\?\s*TODO\b", code), f"?TODO found in {rel}"
+              assert not re.search(r"\b(sorry|axiom)\b", code), f"sorry/axiom found in {rel}"
+
+          laws = re.findall(
+              r"^law\s+([A-Za-z0-9_]+)\s*:",
+              strip_comments_and_strings(Path("bend/LAWS.bend").read_text(encoding="utf-8")),
+              re.M,
+          )
+          proved = set(
+              re.findall(
+                  r"^def\s+Laws\.([A-Za-z0-9_]+)\b",
+                  strip_comments_and_strings(Path("bend/PROOF.bend").read_text(encoding="utf-8")),
+                  re.M,
+              )
+          )
+          missing = [l for l in laws if l not in proved]
+          assert len(laws) == 44 and not missing, f"Law/proof mismatch: count={len(laws)}, missing={missing}"
+          print(f"Static Bend audit PASSED: {len(laws)}/44 laws proved, zero @unsafe/?TODO/sorry/axiom.")
+          PY
+
+      - name: Verify Bend Proofs with BendTT Lean Kernel (--verdict)
+        run: |
+          set -euo pipefail
+          CONTAIN_OUT="$(bend bend/Containment.bend --check-only)"
+          echo "${CONTAIN_OUT}"
+          echo "${CONTAIN_OUT}" | grep -qx "ALL PROOFS CHECK"
+
+          RUN_OUT="$(bend bend/Containment.bend)"
+          echo "Containment main() => ${RUN_OUT}"
+          echo "${RUN_OUT}" | grep -qx "Allow{}"
+
+          VERDICT_OUT="$(bend bend/PROOF.bend --verdict)"
+          echo "${VERDICT_OUT}"
+          echo "${VERDICT_OUT}" | grep -qx "ALL PROOFS CHECK"
+
+      - name: Verify Reproducible bend/dist/* Artifacts
+        run: |
+          set -euo pipefail
+          TMP_DIST="${RUNNER_TEMP}/bend_dist_verify"
+          rm -rf "${TMP_DIST}"
+          mkdir -p "${TMP_DIST}"
+          bend bend/Containment.bend -o "${TMP_DIST}/containment.c"
+          bend bend/Containment.bend -o "${TMP_DIST}/containment.mjs"
+          BENDTT_LOG="${RUNNER_TEMP}/bendtt_emit.log"
+          bend bend/PROOF.bend -o "${TMP_DIST}/PROOF.bendtt" 2>"${BENDTT_LOG}"
+          cat "${BENDTT_LOG}"
+          if grep -q "BendTT: out of scope" "${BENDTT_LOG}"; then
+            echo "ERROR: BendTT out-of-scope definitions detected" >&2
+            exit 1
+          fi
+          for f in containment.mjs PROOF.bendtt; do
+            cmp -s "${TMP_DIST}/${f}" "bend/dist/${f}" || {
+              echo "ERROR: bend/dist/${f} differs from fresh Bend v2.0.40 emission" >&2
+              sha256sum "${TMP_DIST}/${f}" "bend/dist/${f}"
+              exit 1
+            }
+          done
+          cmp -s <(tr -d '\r' < "${TMP_DIST}/containment.c") <(tr -d '\r' < "bend/dist/containment.c") || {
+            echo "ERROR: bend/dist/containment.c differs from fresh Bend v2.0.40 emission (even after CR normalization)" >&2
+            sha256sum "${TMP_DIST}/containment.c" "bend/dist/containment.c"
+            exit 1
+          }
+          echo "All bend/dist/* artifacts match fresh Bend v2.0.40 emissions."
+
+      - name: Install Linux System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang llvm libelf-dev pkg-config libssl-dev linux-libc-dev
+
+      - name: Setup Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Cache Cargo Dependencies & Artifacts
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.7.5
+        with:
+          key: bend-proof-gate-linux
+          cache-on-failure: true
+
+      - name: Run Rust BendProofGate & E2E Integration Tests
+        run: |
+          cargo test --test bend_proof_gate_tests --all-features
+          cargo test --test bend_e2e_suite_tests --all-features
+
+      - name: Run Python ROGUE-AI Bench Adapter Tests
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/pyvenv"
+          "${RUNNER_TEMP}/pyvenv/bin/python" -m pip install --quiet pytest
+          "${RUNNER_TEMP}/pyvenv/bin/python" -m pytest benchmarks/rogue_ai_bench/test_wrapper.py -v

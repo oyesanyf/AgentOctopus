@@ -416,18 +416,23 @@ async fn run_watchdog_supervisor(port: u16, verbose: bool) {
     if let Ok(existing_txt) = std::fs::read_to_string(&pid_file) {
         if let Ok(existing_pid) = existing_txt.trim().parse::<u32>() {
             if existing_pid != 0 && existing_pid != my_pid {
-                let mut check = std::process::Command::new("tasklist");
                 #[cfg(target_os = "windows")]
                 {
+                    let mut check = std::process::Command::new("tasklist");
                     check.args(["/FI", &format!("PID eq {}", existing_pid), "/NH"]);
                     if let Ok(out) = agent_octopus::security::output_hidden(
                         &mut check,
                         "watchdog: check existing supervisor pid",
                     ) {
                         let s = String::from_utf8_lossy(&out.stdout);
-                        if s.contains(&existing_pid.to_string()) && s.to_ascii_lowercase().contains("start") {
+                        if s.contains(&existing_pid.to_string())
+                            && s.to_ascii_lowercase().contains("start")
+                        {
                             append_watchdog_log(
-                                &format!("Existing watchdog PID {} already running; exiting duplicate.", existing_pid),
+                                &format!(
+                                    "Existing watchdog PID {} already running; exiting duplicate.",
+                                    existing_pid
+                                ),
                                 verbose,
                             );
                             return;
@@ -439,11 +444,15 @@ async fn run_watchdog_supervisor(port: u16, verbose: bool) {
     }
     let _ = std::fs::write(&pid_file, my_pid.to_string());
     append_watchdog_log(
-        &format!("Watchdog PID {} active — supervising http://127.0.0.1:{}", my_pid, port),
+        &format!(
+            "Watchdog PID {} active — supervising http://127.0.0.1:{}",
+            my_pid, port
+        ),
         verbose,
     );
 
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("start.exe"));
+    let exe_path =
+        std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("start.exe"));
     let mut consecutive_failures: u32 = 0;
     let mut tick: u64 = 0;
 
@@ -486,7 +495,10 @@ async fn run_watchdog_supervisor(port: u16, verbose: bool) {
                             sleep(Duration::from_millis(500)).await;
                             if probe_loopback_health(port).await {
                                 append_watchdog_log(
-                                    &format!("Backend http://127.0.0.1:{} online and verified.", port),
+                                    &format!(
+                                        "Backend http://127.0.0.1:{} online and verified.",
+                                        port
+                                    ),
                                     verbose,
                                 );
                                 consecutive_failures = 0;
@@ -505,7 +517,7 @@ async fn run_watchdog_supervisor(port: u16, verbose: bool) {
         }
 
         // Every ~20s, also ensure local Ollama daemon is listening on 127.0.0.1:11434 if installed
-        if tick % 8 == 0 {
+        if tick.is_multiple_of(8) {
             let ollama_ok = tokio::time::timeout(
                 Duration::from_millis(600),
                 tokio::net::TcpStream::connect("127.0.0.1:11434"),
@@ -519,7 +531,10 @@ async fn run_watchdog_supervisor(port: u16, verbose: bool) {
                     "watchdog: keep local Ollama inference daemon online",
                 ) {
                     append_watchdog_log(
-                        &format!("Auto-started Ollama daemon PID {} on 127.0.0.1:11434.", c.id()),
+                        &format!(
+                            "Auto-started Ollama daemon PID {} on 127.0.0.1:11434.",
+                            c.id()
+                        ),
                         verbose,
                     );
                 }

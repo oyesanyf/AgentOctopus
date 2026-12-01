@@ -1126,6 +1126,32 @@ impl AbiboMediationCoordinator {
         MerkleTree::from_leaves(leaves.clone()).root_hex()
     }
 
+    /// Evaluates a Bend 2 formal containment policy action against live ABIBO Perplexity,
+    /// Trajectory, and Semantic-Entropy verdicts without altering `McpMediationReport`.
+    #[must_use]
+    pub fn evaluate_bend_policy_for_signals(
+        &self,
+        state: crate::security::bend_proof_gate::BendAgentState,
+        perplexity_report: Option<&PerplexityTranslationReport>,
+        trajectory: Option<&ActionTrajectoryVerdict>,
+        semantic: Option<&SemanticEntropyVerdict>,
+        pending_action: &crate::security::bend_proof_gate::BendAction,
+    ) -> (
+        crate::security::bend_proof_gate::BendAgentState,
+        crate::security::bend_proof_gate::BendVerdict,
+    ) {
+        let signal = crate::security::bend_proof_gate::PerplexityFactsBridge::signal_from_reports(
+            perplexity_report,
+            trajectory,
+            semantic,
+        );
+        crate::security::bend_proof_gate::PerplexityFactsBridge::observe_and_evaluate(
+            state,
+            signal,
+            pending_action,
+        )
+    }
+
     #[must_use]
     pub fn status_snapshot(&self) -> AbiboStatusSnapshot {
         let now = unix_now_secs();

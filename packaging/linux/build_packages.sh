@@ -49,16 +49,46 @@ for b in "${BINS[@]}"; do
     fi
 done
 
+BEND_SRC_FILES=(
+    "Containment.bend"
+    "LAWS.bend"
+    "PROOF.bend"
+)
+BEND_DIST_FILES=(
+    "containment.c"
+    "containment.mjs"
+    "PROOF.bendtt"
+)
+
+for bf in "${BEND_SRC_FILES[@]}"; do
+    if [ ! -f "${ROOT_DIR}/bend/${bf}" ]; then
+        echo "[-] Missing required Bend policy file: ${ROOT_DIR}/bend/${bf}" >&2
+        exit 1
+    fi
+done
+for df in "${BEND_DIST_FILES[@]}"; do
+    if [ ! -f "${ROOT_DIR}/bend/dist/${df}" ]; then
+        echo "[-] Missing required Bend dist artifact: ${ROOT_DIR}/bend/dist/${df}" >&2
+        exit 1
+    fi
+done
+
 echo "[*] Packaging AgentOctopus v${VERSION} for Linux (${DEB_ARCH} / ${RPM_ARCH})"
 
 # 1. Portable Tarball (.tar.gz)
 TAR_TMP="$(mktemp -d)"
 STAGE="${TAR_TMP}/${PACKAGE_NAME}-${VERSION}-linux-${RPM_ARCH}"
-mkdir -p "${STAGE}/bin" "${STAGE}/config"
+mkdir -p "${STAGE}/bin" "${STAGE}/config" "${STAGE}/bend/dist"
 for b in "${BINS[@]}"; do
     install -m 755 "${BIN_DIR}/${b}" "${STAGE}/bin/${b}"
 done
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${STAGE}/config/egress_domains.json"
+for bf in "${BEND_SRC_FILES[@]}"; do
+    install -m 644 "${ROOT_DIR}/bend/${bf}" "${STAGE}/bend/${bf}"
+done
+for df in "${BEND_DIST_FILES[@]}"; do
+    install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${STAGE}/bend/dist/${df}"
+done
 [ -f "${ROOT_DIR}/LICENSE-MIT" ] && install -m 644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/LICENSE-MIT"
 [ -f "${ROOT_DIR}/LICENSE-APACHE" ] && install -m 644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/LICENSE-APACHE"
 
@@ -69,12 +99,18 @@ if [ "$(id -u)" -ne 0 ]; then
     exec sudo "$0" "$@"
 fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-mkdir -p /usr/bin /etc/agent-octopus
+mkdir -p /usr/bin /etc/agent-octopus /usr/share/agent-octopus/bend/dist
 for b in agent_octopus octopus start octopus-sentinel octopus-supervisor octopus-worker; do
     install -m 755 "${SCRIPT_DIR}/bin/${b}" "/usr/bin/${b}"
 done
 install -m 644 "${SCRIPT_DIR}/config/egress_domains.json" /etc/agent-octopus/egress_domains.json
-echo "[+] Installed AgentOctopus binaries into /usr/bin (Zero-Touch PATH)."
+for bf in Containment.bend LAWS.bend PROOF.bend; do
+    install -m 644 "${SCRIPT_DIR}/bend/${bf}" "/usr/share/agent-octopus/bend/${bf}"
+done
+for df in containment.c containment.mjs PROOF.bendtt; do
+    install -m 644 "${SCRIPT_DIR}/bend/dist/${df}" "/usr/share/agent-octopus/bend/dist/${df}"
+done
+echo "[+] Installed AgentOctopus binaries into /usr/bin and Bend artifacts into /usr/share/agent-octopus/bend (Zero-Touch PATH)."
 EOF
 chmod 755 "${STAGE}/install.sh"
 
@@ -86,11 +122,17 @@ echo "[+] Created: ${TAR_OUT}"
 # 2. Debian Package (.deb)
 if command -v dpkg-deb >/dev/null 2>&1; then
     DEB_TMP="$(mktemp -d)"
-    mkdir -p "${DEB_TMP}/DEBIAN" "${DEB_TMP}/usr/bin" "${DEB_TMP}/etc/agent-octopus"
+    mkdir -p "${DEB_TMP}/DEBIAN" "${DEB_TMP}/usr/bin" "${DEB_TMP}/etc/agent-octopus" "${DEB_TMP}/usr/share/agent-octopus/bend/dist"
     for b in "${BINS[@]}"; do
         install -m 755 "${BIN_DIR}/${b}" "${DEB_TMP}/usr/bin/${b}"
     done
     install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${DEB_TMP}/etc/agent-octopus/egress_domains.json"
+    for bf in "${BEND_SRC_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/${bf}" "${DEB_TMP}/usr/share/agent-octopus/bend/${bf}"
+    done
+    for df in "${BEND_DIST_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${DEB_TMP}/usr/share/agent-octopus/bend/dist/${df}"
+    done
     cat <<EOF > "${DEB_TMP}/DEBIAN/control"
 Package: ${PACKAGE_NAME}
 Version: ${VERSION}
@@ -127,7 +169,7 @@ Biologically-inspired decentralized autonomous swarm breakout defense, AWS Cedar
 zero-trust policy engine, dynamic kernel patching shield, and native kernel firewall.
 
 %install
-mkdir -p %{buildroot}/usr/bin %{buildroot}/etc/agent-octopus
+mkdir -p %{buildroot}/usr/bin %{buildroot}/etc/agent-octopus %{buildroot}/usr/share/agent-octopus/bend/dist
 install -m 755 "${BIN_DIR}/agent_octopus" %{buildroot}/usr/bin/agent_octopus
 install -m 755 "${BIN_DIR}/octopus" %{buildroot}/usr/bin/octopus
 install -m 755 "${BIN_DIR}/start" %{buildroot}/usr/bin/start
@@ -135,6 +177,12 @@ install -m 755 "${BIN_DIR}/octopus-sentinel" %{buildroot}/usr/bin/octopus-sentin
 install -m 755 "${BIN_DIR}/octopus-supervisor" %{buildroot}/usr/bin/octopus-supervisor
 install -m 755 "${BIN_DIR}/octopus-worker" %{buildroot}/usr/bin/octopus-worker
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" %{buildroot}/etc/agent-octopus/egress_domains.json
+install -m 644 "${ROOT_DIR}/bend/Containment.bend" %{buildroot}/usr/share/agent-octopus/bend/Containment.bend
+install -m 644 "${ROOT_DIR}/bend/LAWS.bend" %{buildroot}/usr/share/agent-octopus/bend/LAWS.bend
+install -m 644 "${ROOT_DIR}/bend/PROOF.bend" %{buildroot}/usr/share/agent-octopus/bend/PROOF.bend
+install -m 644 "${ROOT_DIR}/bend/dist/containment.c" %{buildroot}/usr/share/agent-octopus/bend/dist/containment.c
+install -m 644 "${ROOT_DIR}/bend/dist/containment.mjs" %{buildroot}/usr/share/agent-octopus/bend/dist/containment.mjs
+install -m 644 "${ROOT_DIR}/bend/dist/PROOF.bendtt" %{buildroot}/usr/share/agent-octopus/bend/dist/PROOF.bendtt
 
 %files
 /usr/bin/agent_octopus
@@ -144,6 +192,7 @@ install -m 644 "${ROOT_DIR}/config/egress_domains.json" %{buildroot}/etc/agent-o
 /usr/bin/octopus-supervisor
 /usr/bin/octopus-worker
 %config(noreplace) /etc/agent-octopus/egress_domains.json
+/usr/share/agent-octopus/bend/
 EOF
     rpmbuild --define "_topdir ${RPM_TOP}" --target "${RPM_ARCH}" -bb "${SPEC_FILE}"
     RPM_BUILT="$(find "${RPM_TOP}/RPMS" -name '*.rpm' | head -n 1)"

@@ -82,15 +82,15 @@ jobs:
           $msiPath = (Resolve-Path "deploy\windows\AgentOctopus-$ver-x86_64.msi").Path
           $logPath = Join-Path $env:TEMP "agentoctopus_msi_e2e.log"
 
-          # Ensure port 3030 is not listening prior to MSI installation
+          # Ensure port 5050 is not listening prior to MSI installation
           Get-Process -Name start -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Sleep -Milliseconds 500
           $preListening = $false
           try {
-            Invoke-WebRequest -Uri "http://127.0.0.1:3030/" -UseBasicParsing -TimeoutSec 2 | Out-Null
+            Invoke-WebRequest -Uri "http://127.0.0.1:5050/" -UseBasicParsing -TimeoutSec 2 | Out-Null
             $preListening = $true
           } catch {}
-          if ($preListening) { throw "Port 3030 was already listening before MSI install" }
+          if ($preListening) { throw "Port 5050 was already listening before MSI install" }
 
           Write-Host "[*] Installing $msiPath via msiexec /i /qn (zero manual start.exe invocation)..."
           $instArgs = ('/i "{0}" /qn /norestart /l*v "{1}"' -f $msiPath, $logPath)
@@ -102,11 +102,13 @@ jobs:
 
           $ready = $false
           $bodyLen = 0
+          $indexContent = ""
           for ($i = 0; $i -lt 40; $i++) {
             try {
-              $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3030/" -UseBasicParsing -TimeoutSec 2
+              $resp = Invoke-WebRequest -Uri "http://127.0.0.1:5050/" -UseBasicParsing -TimeoutSec 2
               if ($resp.StatusCode -eq 200 -and $resp.Content -match "Agent Octopus") {
                 $bodyLen = $resp.Content.Length
+                $indexContent = $resp.Content
                 $ready = $true
                 break
               }
@@ -126,14 +128,40 @@ jobs:
             }
             Write-Host "=== Diagnostic: LaunchWebUiDashboard log entries ==="
             Select-String -Path $logPath -Pattern "LaunchWebUiDashboard|Return value" -ErrorAction SilentlyContinue | Select-Object -Last 30
-            throw "FAIL: MSI installed (exit 0) but Web UI did NOT auto-launch on http://127.0.0.1:3030/"
+            throw "FAIL: MSI installed (exit 0) but Web UI did NOT auto-launch on http://127.0.0.1:5050/"
           }
 
           $startProcs = @(Get-Process -Name start -ErrorAction SilentlyContinue)
           if ($startProcs.Count -eq 0) {
             throw "FAIL: Web UI responded but no start.exe process found after msiexec exit"
           }
-          Write-Host "[+] MSI AUTO-LAUNCH VERIFIED: start.exe (PID=$($startProcs[0].Id)) serving Web UI at http://127.0.0.1:3030/ (HTTP 200, $bodyLen bytes)"
+          Write-Host "[+] MSI AUTO-LAUNCH VERIFIED: start.exe (PID=$($startProcs[0].Id)) serving Web UI at http://127.0.0.1:5050/ (HTTP 200, $bodyLen bytes)"
+
+          if (-not (Test-Path "$env:LOCALAPPDATA\AgentOctopus\bend\LAWS.bend") -or -not (Test-Path "$env:LOCALAPPDATA\AgentOctopus\bend\dist\PROOF.bendtt")) {
+            throw "FAIL: Installed MSI missing bend/ policy or dist artifacts under $env:LOCALAPPDATA\AgentOctopus\bend"
+          }
+          $opToken = $null
+          foreach ($tokPath in @("$env:LOCALAPPDATA\AgentOctopus\logs\.octopus_operator_token", "logs\.octopus_operator_token")) {
+            if (Test-Path $tokPath) {
+              $opToken = (Get-Content -LiteralPath $tokPath -Raw).Trim()
+              if ($opToken) { break }
+            }
+          }
+          if (-not $opToken -and $indexContent -match '<meta\s+name="octopus-token"\s+content="([^"]+)"') {
+            $opToken = $Matches[1]
+          }
+          if ($opToken) {
+            $bendResp = Invoke-RestMethod -Uri "http://127.0.0.1:5050/api/bend/status" -Headers @{ "X-Octopus-Token" = $opToken } -TimeoutSec 5
+            if (-not $bendResp.verified -or -not $bendResp.laws_immutable) {
+              throw "FAIL: Installed MSI /api/bend/status did not report verified=true & laws_immutable=true"
+            }
+            Write-Host "[+] Installed MSI /api/bend/status verified: $($bendResp.laws_proved_count)/$($bendResp.laws_declared_count) laws proved, laws_immutable=$($bendResp.laws_immutable)."
+          } else {
+            Write-Host "[*] Operator token not found on disk/HTML; verified Bend dashboard UI markers in index HTML."
+            if ($indexContent -notmatch "bend-proof-gate-panel") {
+              throw "FAIL: Installed MSI index HTML missing bend-proof-gate-panel"
+            }
+          }
 
           # Stop auto-launched daemon and verify clean MSI uninstall
           $startProcs | Stop-Process -Force -ErrorAction SilentlyContinue

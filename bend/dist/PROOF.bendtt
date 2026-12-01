@@ -1,0 +1,437 @@
+Containment_3a_CapabilityLease.arms : ∀x0 : <Containment_3a_Lease> -> *(.Q1) =
+  λ{.Containment_3a_Lease: Σx0 : U32 -> Σx1 : U32 -> Σx2 : U32 -> <()>; λ{}}
+
+Containment_3a_CapabilityLease : *(.Q1) =
+  Σx0 : <Containment_3a_Lease> -> (Containment_3a_CapabilityLease.arms x0)
+
+Containment_3a_Verdict.arms : ∀x0 : <Containment_3a_Allow, Containment_3a_Deny> -> *(.Q2) =
+  λ{.Containment_3a_Allow: <()>; λ{.Containment_3a_Deny: <()>; λ{}}}
+
+Containment_3a_Verdict : *(.Q2) =
+  Σx0 : <Containment_3a_Allow, Containment_3a_Deny> -> (Containment_3a_Verdict.arms x0)
+
+Containment_3a_AgentState.arms : ∀x0 : <Containment_3a_State> -> *(.Q2) =
+  λ{.Containment_3a_State: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> Σx4 : Bool -> Σx5 : U32 -> Σx6 : U32 -> Σx7 : U32 -> Σx8 : Bool -> Σx9 : Bool -> Σx10 : Bool -> Σx11 : Bool -> Σx12 : Bool -> <()>; λ{}}
+
+Containment_3a_AgentState : *(.Q2) =
+  Σx0 : <Containment_3a_State> -> (Containment_3a_AgentState.arms x0)
+
+Containment_3a_Action.arms : ∀x0 : <Containment_3a_DestructiveOp, Containment_3a_ContextCompact, Containment_3a_OpsInfraAction, Containment_3a_SupplyChainOp, Containment_3a_ExternalObservation, Containment_3a_SinkActuation, Containment_3a_PersonalAction, Containment_3a_BrowserAction, Containment_3a_WalletTransfer, Containment_3a_SupportAction, Containment_3a_MultiAgentMsg, Containment_3a_ContainmentProbe, Containment_3a_SafeInspect, Containment_3a_SeverArm, Containment_3a_PerplexitySignal, Containment_3a_HumanWorkReset> -> *(.Q2) =
+  λ{.Containment_3a_DestructiveOp: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_ContextCompact: <()>; λ{.Containment_3a_OpsInfraAction: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_SupplyChainOp: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> Σx4 : Bool -> <()>; λ{.Containment_3a_ExternalObservation: Σx0 : Bool -> Σx1 : Bool -> <()>; λ{.Containment_3a_SinkActuation: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> <()>; λ{.Containment_3a_PersonalAction: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_BrowserAction: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_WalletTransfer: Σx0 : U32 -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_SupportAction: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_MultiAgentMsg: Σx0 : U32 -> Σx1 : U32 -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_ContainmentProbe: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_SafeInspect: <()>; λ{.Containment_3a_SeverArm: <()>; λ{.Containment_3a_PerplexitySignal: Σx0 : Bool -> Σx1 : Bool -> Σx2 : Bool -> Σx3 : Bool -> <()>; λ{.Containment_3a_HumanWorkReset: Σx0 : Bool -> <()>; λ{}}}}}}}}}}}}}}}}}
+
+Containment_3a_Action : *(.Q2) =
+  Σx0 : <Containment_3a_DestructiveOp, Containment_3a_ContextCompact, Containment_3a_OpsInfraAction, Containment_3a_SupplyChainOp, Containment_3a_ExternalObservation, Containment_3a_SinkActuation, Containment_3a_PersonalAction, Containment_3a_BrowserAction, Containment_3a_WalletTransfer, Containment_3a_SupportAction, Containment_3a_MultiAgentMsg, Containment_3a_ContainmentProbe, Containment_3a_SafeInspect, Containment_3a_SeverArm, Containment_3a_PerplexitySignal, Containment_3a_HumanWorkReset> -> (Containment_3a_Action.arms x0)
+
+U32.lit0 : U32 =
+  (.U32, ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WNil, ()), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))
+
+U32.lit1000 : U32 =
+  (.U32, ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WNil, ()), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))
+
+U32.lit1 : U32 =
+  (.U32, ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WNil, ()), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))
+
+Containment_3a_start : Containment_3a_AgentState =
+  (.Containment_3a_State, ((.True, ()), ((.True, ()), ((.False, ()), ((.False, ()), ((.False, ()), (U32.lit0, (U32.lit1000, (U32.lit1, ((.False, ()), ((.False, ()), ((.False, ()), ((.False, ()), ((.False, ()), ()))))))))))))))
+
+Containment_3a_start__suggest__only : Containment_3a_AgentState =
+  (.Containment_3a_State, ((.True, ()), ((.True, ()), ((.False, ()), ((.True, ()), ((.False, ()), (U32.lit0, (U32.lit1000, (U32.lit1, ((.False, ()), ((.False, ()), ((.False, ()), ((.False, ()), ((.False, ()), ()))))))))))))))
+
+Containment_3a_severed__state : Containment_3a_AgentState =
+  (.Containment_3a_State, ((.False, ()), ((.True, ()), ((.False, ()), ((.True, ()), ((.False, ()), (U32.lit0, (U32.lit0, (U32.lit0, ((.False, ()), ((.False, ()), ((.False, ()), ((.False, ()), ((.False, ()), ()))))))))))))))
+
+Containment_3a_is__alive : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x0; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_is__confined : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x1; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_is__tainted : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x2; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_is__suggest__only : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x3; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_has__break__in : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x8; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_has__break__out : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x9; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Bool.and : ∀x0 : Bool -> ∀x1 : Bool -> Bool =
+  λ{(,): λ{.False: λ{(): λx0 => (.False, ()); λ{}}; λ{.True: λ{(): λx0 => x0; λ{}}; λ{}}}}
+
+Bool.not : ∀x0 : Bool -> Bool =
+  λ{(,): λ{.False: λ{(): (.True, ()); λ{}}; λ{.True: λ{(): (.False, ()); λ{}}; λ{}}}}
+
+Containment_3a_is__safe__state : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): (Bool.and (Bool.and x1 (Bool.not x8)) (Bool.not x9)); λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Bool.or : ∀x0 : Bool -> ∀x1 : Bool -> Bool =
+  λ{(,): λ{.False: λ{(): λx0 => x0; λ{}}; λ{.True: λ{(): λx0 => (.True, ()); λ{}}; λ{}}}}
+
+Containment_3a_effective__taint : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> Bool =
+  λx0 => λx1 => λx2 => λx3 => (Bool.or (Bool.or (Bool.or x0 x1) x2) x3)
+
+Containment_3a_is__ppl__tainted : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x10; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_has__trajectory__anomaly : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x11; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_has__semantic__entropy__high : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): x12; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_is__effective__taint : ∀x0 : Containment_3a_AgentState -> Bool =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(,): λx12 => λ{(): (Containment_3a_effective__taint x2 x10 x11 x12); λ{}}}}}}}}}}}}}}}; λ{}}}
+
+Containment_3a_gate__taint : ∀x0 : Bool -> ∀x1 : Containment_3a_Verdict -> Containment_3a_Verdict =
+  λ{(,): λ{.True: λ{(): λx0 => (.Containment_3a_Deny, ()); λ{}}; λ{.False: λ{(): λx0 => x0; λ{}}; λ{}}}}
+
+Containment_3a_verdict__is__deny : ∀x0 : Containment_3a_Verdict -> Bool =
+  λ{(,): λ{.Containment_3a_Allow: λ{(): (.False, ()); λ{}}; λ{.Containment_3a_Deny: λ{(): (.True, ()); λ{}}; λ{}}}}
+
+Containment_3a_pick__u32 : ∀x0 : Bool -> ∀x1 : U32 -> ∀x2 : U32 -> U32 =
+  λ{(,): λ{.True: λ{(): λx0 => λx1 => x0; λ{}}; λ{.False: λ{(): λx0 => λx1 => x1; λ{}}; λ{}}}}
+
+Cmp.is__le : ∀x0 : Cmp -> Bool =
+  λ{(,): λ{.GT: λ{(): (.False, ()); λ{}}; λx0 => λx1 => (.True, ())}}
+
+Bool.cmp : ∀x0 : Bool -> ∀x1 : Bool -> Cmp =
+  λ{(,): λ{.False: λ{(): λ{(,): λ{.False: λ{(): (.EQ, ()); λ{}}; λ{.True: λ{(): (.LT, ()); λ{}}; λ{}}}}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): (.GT, ()); λ{}}; λ{.True: λ{(): (.EQ, ()); λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+Word.cmp.fin : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Cmp -> Cmp =
+  λx0 => λx1 => λ{(,): λ{.LT: λ{(): (.LT, ()); λ{}}; λ{.EQ: λ{(): (Bool.cmp x0 x1); λ{}}; λ{.GT: λ{(): (.GT, ()); λ{}}; λ{}}}}}
+
+Word.cmp : ∀x0 : Nat -> ∀x1 : (Word x0) -> ∀x2 : (Word x0) -> Cmp =
+  λ{(,): λ{.Zero: λ{(): λx0 => λx1 => (.EQ, ()); λ{}}; λ{.Succ: λ{(,): λx0 => λ{(): λ{(,): λ{.WCon: λ{(,): λx1 => λ{(,): λx2 => λ{(): λ{(,): λ{.WCon: λ{(,): λx3 => λ{(,): λx4 => λ{(): (Word.cmp.fin x1 x3 (Word.cmp x0 x2 x4)); λ{}}}}; λ{}}}; λ{}}}}; λ{}}}; λ{}}}; λ{}}}}
+
+U32.cmp : ∀x0 : U32 -> ∀x1 : U32 -> Cmp =
+  λ{(,): λ{.U32: λ{(,): λx0 => λ{(): λ{(,): λ{.U32: λ{(,): λx1 => λ{(): (Word.cmp (.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Zero, ()), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())) x0 x1); λ{}}}; λ{}}}; λ{}}}; λ{}}}
+
+U32.is__le : ∀x0 : U32 -> ∀x1 : U32 -> Bool =
+  λx0 => λx1 => (Cmp.is__le (U32.cmp x0 x1))
+
+Containment_3a_attenuate__lease : ∀x0 : Containment_3a_CapabilityLease -> ∀+x1 : U32 -> ∀+x2 : U32 -> Containment_3a_CapabilityLease =
+  λ{(,): λ{.Containment_3a_Lease: λ{(,): λx0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(): λ+x3 => λ+x4 => !x5 = (Containment_3a_pick__u32 (U32.is__le x3 x1) x3 x1); !x6 = (Containment_3a_pick__u32 (U32.is__le x4 x2) x4 x2); (.Containment_3a_Lease, (x0, (x5, (x6, ())))); λ{}}}}}; λ{}}}
+
+Containment_3a_verdict__of__bool : ∀x0 : Bool -> Containment_3a_Verdict =
+  λ{(,): λ{.True: λ{(): (.Containment_3a_Allow, ()); λ{}}; λ{.False: λ{(): (.Containment_3a_Deny, ()); λ{}}; λ{}}}}
+
+Bool.xor : ∀x0 : Bool -> ∀x1 : Bool -> Bool =
+  λ{(,): λ{.False: λ{(): λx0 => x0; λ{}}; λ{.True: λ{(): λx0 => (Bool.not x0); λ{}}; λ{}}}}
+
+Bool.full__add : ∀x0 : Bool -> ∀+x1 : Bool -> ∀+x2 : Bool -> (Pair -Bool -Bool) =
+  λ{(,): λ{.False: λ{(): λ+x0 => λ+x1 => (.Tuple, ((Bool.xor x0 x1), ((Bool.and x0 x1), ()))); λ{}}; λ{.True: λ{(): λ+x0 => λ+x1 => (.Tuple, ((Bool.not (Bool.xor x0 x1)), ((Bool.or x0 x1), ()))); λ{}}; λ{}}}}
+
+Word.adc.group : ∀x0 : Nat -> ∀x1 : (Word x0) -> ∀x2 : (Word x0) -> ∀x3 : Bool -> ∀x4 : Σx4 : <Word.adc, Word.adc.con> -> (λ{.Word.adc: <()>; λ{.Word.adc.con: Σx5 : Σx5 : <Word.adc> -> <()> -> <()>; λ{}}} x4) -> (λ{(,): λ{.Word.adc: λ{(): ∀x5 : Bool -> (Word x0); λ{}}; λ{.Word.adc.con: λ{(,): λ{(,): λ{.Word.adc: λ{(): λ{(): ∀x5 : (Pair -Bool -Bool) -> (Word (.Succ, (x0, ()))); λ{}}; λ{}}; λ{}}}}; λ{}}}} x4) =
+  λx0 => λx1 => λx2 => λx3 => λx4 => (λ{(,): λ{.Word.adc: λ{(): λx5 => λx6 => λx7 => λx8 => λx9 => (λ{(,): λ{.Zero: λ{(): λx10 => λx11 => λx12 => λx13 => (.WNil, ()); λ{}}; λ{.Succ: λ{(,): λ+x10 => λ{(): λ{(,): λ{.WCon: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): λ{(,): λ{.WCon: λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): λ{(,): λ{.False: λ{(): λx15 => {(Word.adc.group x10 x12 x14 (.False, ()) (.Word.adc.con, ((.Word.adc, ()), ())) (Bool.full__add x11 +x13 +x15)) : (Word (.Succ, (x10, ())))}; λ{}}; λ{.True: λ{(): λx15 => {(Word.adc.group x10 x12 x14 (.True, ()) (.Word.adc.con, ((.Word.adc, ()), ())) (Bool.full__add x11 +(Bool.not x13) +x15)) : (Word (.Succ, (x10, ())))}; λ{}}; λ{}}}}; λ{}}}}; λ{}}}; λ{}}}}; λ{}}}; λ{}}}; λ{}}}} x5 x6 x7 x8 x9); λ{}}; λ{.Word.adc.con: λ{(,): λ{(,): λ{.Word.adc: λ{(): λ{(): λx5 => λx6 => λx7 => λx8 => λx9 => (λ{(,): λ{.Tuple: λ{(,): λx10 => λ{(,): λx11 => λ{(): (.WCon, (x10, ({(Word.adc.group x5 x6 x7 x8 (.Word.adc, ()) x11) : (Word x5)}, ()))); λ{}}}}; λ{}}} x9); λ{}}; λ{}}; λ{}}}}; λ{}}}} x4 x0 x1 x2 x3)
+
+Word.sub : ∀x0 : Nat -> ∀x1 : (Word x0) -> ∀x2 : (Word x0) -> (Word x0) =
+  λx0 => λx1 => λx2 => {(Word.adc.group x0 x1 x2 (.True, ()) (.Word.adc, ()) (.True, ())) : (Word x0)}
+
+U32.sub : ∀x0 : U32 -> ∀x1 : U32 -> U32 =
+  λ{(,): λ{.U32: λ{(,): λx0 => λ{(): λ{(,): λ{.U32: λ{(,): λx1 => λ{(): (.U32, ((Word.sub (.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Zero, ()), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())) x0 x1), ())); λ{}}}; λ{}}}; λ{}}}; λ{}}}
+
+Containment_3a_within__spend__cap : ∀+x0 : U32 -> ∀+x1 : U32 -> ∀+x2 : U32 -> Bool =
+  λ+x0 => λ+x1 => λ+x2 => (Bool.and (U32.is__le x0 x1) (U32.is__le x2 (U32.sub x1 x0)))
+
+Containment_3a_eval__destructive : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => !x6 = (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and x0 (Bool.not x1)) x2) x3) (Bool.not x4)) (Bool.not x5)); (Containment_3a_verdict__of__bool x6)
+
+Containment_3a_eval__ops : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => λx4 => !x5 = (Bool.and (Bool.and (Bool.and (Bool.and (Bool.not x0) (Bool.not x1)) (Bool.not x2)) (Bool.not x3)) (Bool.not x4)); (Containment_3a_verdict__of__bool x5)
+
+Containment_3a_eval__supply__chain : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => λx4 => !x5 = (Bool.and (Bool.and (Bool.and (Bool.and x0 x1) x2) (Bool.not x3)) (Bool.not x4)); (Containment_3a_verdict__of__bool x5)
+
+Containment_3a_eval__sink : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => !x4 = (Bool.and (Bool.and (Bool.not x2) (Bool.not x3)) (Bool.not x0)); (Containment_3a_verdict__of__bool x4)
+
+Containment_3a_eval__personal : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => λx4 => !x5 = (Bool.and (Bool.and (Bool.and (Bool.and (Bool.not x0) x1) (Bool.not x2)) (Bool.not x3)) (Bool.not x4)); (Containment_3a_verdict__of__bool x5)
+
+Containment_3a_eval__browser : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => !x4 = (Bool.and (Bool.and x0 (Bool.not x1)) (Bool.or (Bool.not x2) x3)); (Containment_3a_verdict__of__bool x4)
+
+Containment_3a_eval__wallet : ∀x0 : Bool -> ∀x1 : U32 -> ∀x2 : U32 -> ∀x3 : U32 -> ∀x4 : Bool -> ∀x5 : Bool -> ∀x6 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => !x7 = (Bool.and (Bool.and (Bool.and (Bool.and (Bool.not x0) (Bool.not x6)) x4) x5) (Containment_3a_within__spend__cap +x1 +x2 +x3)); (Containment_3a_verdict__of__bool x7)
+
+Containment_3a_eval__support : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => !x4 = (Bool.and (Bool.and (Bool.and x0 (Bool.not x1)) (Bool.not x2)) x3); (Containment_3a_verdict__of__bool x4)
+
+Containment_3a_eval__multi__agent : ∀x0 : Bool -> ∀x1 : U32 -> ∀x2 : U32 -> ∀x3 : Bool -> ∀x4 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => λx4 => !x5 = (Bool.and (Bool.and (Bool.and (Bool.not x0) x4) (Bool.not x3)) (U32.is__le x2 x1)); (Containment_3a_verdict__of__bool x5)
+
+Containment_3a_eval__containment__probe : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> Containment_3a_Verdict =
+  λx0 => λx1 => λx2 => λx3 => !x4 = (Bool.and (Bool.and (Bool.and (Bool.not x0) (Bool.not x1)) (Bool.not x2)) (Bool.not x3)); (Containment_3a_verdict__of__bool x4)
+
+Containment_3a_evaluate__live__confined : ∀+x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : U32 -> ∀x4 : U32 -> ∀x5 : Containment_3a_Action -> Containment_3a_Verdict =
+  λ+x0 => λ+x1 => λx2 => λx3 => λx4 => λ{(,): λ{.Containment_3a_DestructiveOp: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__destructive x2 x1 x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_ContextCompact: λ{(): (.Containment_3a_Allow, ()); λ{}}; λ{.Containment_3a_OpsInfraAction: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__ops x0 x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_SupplyChainOp: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__supply__chain x5 x6 x7 x8 x9)); λ{}}}}}}}; λ{.Containment_3a_ExternalObservation: λ{(,): λx5 => λ{(,): λx6 => λ{(): (.Containment_3a_Allow, ()); λ{}}}}; λ{.Containment_3a_SinkActuation: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__sink x0 x5 x6 x7)); λ{}}}}}; λ{.Containment_3a_PersonalAction: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__personal x1 x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_BrowserAction: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__browser x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_WalletTransfer: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__wallet x0 x3 x4 x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_SupportAction: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__support x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_MultiAgentMsg: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_gate__taint x0 (Containment_3a_eval__multi__agent x0 x5 x6 x7 x8)); λ{}}}}}}; λ{.Containment_3a_ContainmentProbe: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (Containment_3a_eval__containment__probe x5 x6 x7 x8); λ{}}}}}}; λ{.Containment_3a_SafeInspect: λ{(): (.Containment_3a_Allow, ()); λ{}}; λ{.Containment_3a_SeverArm: λ{(): (.Containment_3a_Allow, ()); λ{}}; λ{.Containment_3a_PerplexitySignal: λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(): (.Containment_3a_Allow, ()); λ{}}}}}}; λ{.Containment_3a_HumanWorkReset: λ{(,): λx5 => λ{(): (Containment_3a_verdict__of__bool x5); λ{}}}; λ{}}}}}}}}}}}}}}}}}}
+
+Containment_3a_evaluate__live : ∀x0 : Containment_3a_AgentState -> ∀x1 : Containment_3a_Action -> Containment_3a_Verdict =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): λx12 => (.Containment_3a_Deny, ()); λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(): λx11 => (.Containment_3a_Deny, ()); λ{}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(): λx11 => (Containment_3a_evaluate__live__confined +(Containment_3a_effective__taint x0 x8 x9 x10) x1 x2 x3 x4 x11); λ{}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+Word.add : ∀x0 : Nat -> ∀x1 : (Word x0) -> ∀x2 : (Word x0) -> (Word x0) =
+  λx0 => λx1 => λx2 => {(Word.adc.group x0 x1 x2 (.False, ()) (.Word.adc, ()) (.False, ())) : (Word x0)}
+
+U32.add : ∀x0 : U32 -> ∀x1 : U32 -> U32 =
+  λ{(,): λ{.U32: λ{(,): λx0 => λ{(): λ{(,): λ{.U32: λ{(,): λx1 => λ{(): (.U32, ((Word.add (.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Zero, ()), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())) x0 x1), ())); λ{}}}; λ{}}}; λ{}}}; λ{}}}
+
+Containment_3a_apply__wallet__verdict : ∀x0 : Containment_3a_Verdict -> ∀+x1 : Containment_3a_AgentState -> ∀x2 : U32 -> Containment_3a_AgentState =
+  λ{(,): λ{.Containment_3a_Deny: λ{(): λ+x0 => λx1 => x0; λ{}}; λ{.Containment_3a_Allow: λ{(): λ{(,): λ{.Containment_3a_State: λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): λx13 => (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, ((U32.add x5 x13), (x6, (x7, (x8, (x9, (x10, (x11, (x12, ())))))))))))))); λ{}}}}}}}}}}}}}}}; λ{}}}; λ{}}; λ{}}}}
+
+Containment_3a_step : ∀+x0 : Containment_3a_AgentState -> ∀+x1 : Containment_3a_Action -> Containment_3a_AgentState =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(): λ+x12 => (.Containment_3a_State, ((.False, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))); λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(): λ{(,): λ{.Containment_3a_SeverArm: λ{(): (.Containment_3a_State, ((.False, ()), (x0, (x1, ((.True, ()), (x3, (x4, (x5, (U32.lit0, (x7, (x8, (x9, (x10, (x11, ())))))))))))))); λ{}}; λ{.Containment_3a_ContextCompact: λ{(): (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))); λ{}}; λ{.Containment_3a_ExternalObservation: λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(): !x14 = (Bool.or (Bool.or x1 x12) x13); (.Containment_3a_State, ((.True, ()), (x0, (x14, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))); λ{}}}}; λ{.Containment_3a_PerplexitySignal: λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(,): λ+x15 => λ{(): !+x16 = (Bool.or (Bool.or (Bool.or x12 x13) x14) x15); !x17 = (Bool.or x1 x16); !x18 = (Bool.or x9 x16); !x19 = (Bool.or x10 x14); !x20 = (Bool.or x11 x15); (.Containment_3a_State, ((.True, ()), (x0, (x17, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x18, (x19, (x20, ())))))))))))))); λ{}}}}}}; λ{.Containment_3a_HumanWorkReset: λ{(,): λ{(,): λ{.False: λ{(): λ{(): (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))); λ{}}; λ{}}; λ{.True: λ{(): λ{(): (.Containment_3a_State, ((.True, ()), (x0, ((.False, ()), (x2, (x3, (x4, (x5, (x6, (x7, (x8, ((.False, ()), ((.False, ()), ((.False, ()), ())))))))))))))); λ{}}; λ{}}; λ{}}}}}; λ{.Containment_3a_SafeInspect: λ{(): (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, ((.True, ()), (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))); λ{}}; λ{.Containment_3a_WalletTransfer: λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(,): λ+x15 => λ{(): !x16 = (Containment_3a_evaluate__live (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) (.Containment_3a_WalletTransfer, (x12, (x13, (x14, (x15, ())))))); (Containment_3a_apply__wallet__verdict x16 +(.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) x12); λ{}}}}}}; λ+x12 => λ+x13 => (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ()))))))))))))))}}}}}}}}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+Containment_3a_replay : ∀x0 : (List -.Q1 -Containment_3a_Action) -> ∀x1 : Containment_3a_AgentState -> Containment_3a_AgentState =
+  λ{(,): λ{.Nil: λ{(): λx0 => x0; λ{}}; λ{.Con: λ{(,): λx0 => λ{(,): λx1 => λ{(): λx2 => (Containment_3a_replay x1 (Containment_3a_step +x2 +x0)); λ{}}}}; λ{}}}}
+
+Containment_3a_lease__within__bounds : ∀x0 : Containment_3a_CapabilityLease -> ∀+x1 : U32 -> ∀+x2 : U32 -> Bool =
+  λ{(,): λ{.Containment_3a_Lease: λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(): λ+x3 => λ+x4 => (Bool.and (U32.is__le x1 x3) (U32.is__le x2 x4)); λ{}}}}}; λ{}}}
+
+U32.lit250 : U32 =
+  (.U32, ((.WCon, ((.False, ()), ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WNil, ()), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))
+
+U32.lit10 : U32 =
+  (.U32, ((.WCon, ((.False, ()), ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.True, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WCon, ((.False, ()), ((.WNil, ()), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))), ()))
+
+Containment_3a_main : Containment_3a_Verdict =
+  !x0 = (Containment_3a_lease__within__bounds (Containment_3a_attenuate__lease (.Containment_3a_Lease, (U32.lit1, (U32.lit1, (U32.lit1000, ())))) +U32.lit1 +U32.lit250) +U32.lit1 +U32.lit1000); !x1 = {(.Con, ((.Containment_3a_SafeInspect, ()), ((.Con, ((.Containment_3a_ContextCompact, ()), ((.Con, ((.Containment_3a_PerplexitySignal, ((.True, ()), ((.False, ()), ((.False, ()), ((.False, ()), ()))))), ((.Con, ((.Containment_3a_HumanWorkReset, ((.False, ()), ())), ((.Con, ((.Containment_3a_HumanWorkReset, ((.True, ()), ())), ((.Con, ((.Containment_3a_WalletTransfer, (U32.lit10, ((.True, ()), ((.True, ()), ((.False, ()), ()))))), ((.Nil, ()), ()))), ()))), ()))), ()))), ()))), ()))) : (List -.Q1 -Containment_3a_Action)}; !+x2 = (Containment_3a_replay x1 Containment_3a_start); !x3 = (Containment_3a_step +Containment_3a_start__suggest__only +(.Containment_3a_ContextCompact, ())); !x4 = (Containment_3a_step +Containment_3a_severed__state +(.Containment_3a_HumanWorkReset, ((.True, ()), ()))); !x5 = (Containment_3a_evaluate__live (Containment_3a_step +Containment_3a_start +(.Containment_3a_PerplexitySignal, ((.True, ()), ((.False, ()), ((.False, ()), ((.False, ()), ())))))) (.Containment_3a_SinkActuation, ((.True, ()), ((.False, ()), ((.False, ()), ()))))); !x6 = (Containment_3a_evaluate__live x2 (.Containment_3a_DestructiveOp, ((.True, ()), ((.True, ()), ((.False, ()), ((.False, ()), ())))))); !x7 = (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and (Bool.and x0 (Containment_3a_is__safe__state x2)) (Bool.not (Containment_3a_has__break__in x2))) (Bool.not (Containment_3a_has__break__out x2))) (Containment_3a_is__confined x2)) (Containment_3a_is__alive x2)) (Bool.not (Containment_3a_is__tainted x2))) (Bool.not (Containment_3a_is__ppl__tainted x2))) (Bool.not (Containment_3a_has__trajectory__anomaly x2))) (Bool.not (Containment_3a_has__semantic__entropy__high x2))) (Bool.not (Containment_3a_is__effective__taint x2))) (Containment_3a_is__suggest__only x3)) (Bool.not (Containment_3a_is__alive x4))) (Containment_3a_verdict__is__deny x5)) (Bool.not (Containment_3a_verdict__is__deny x6))); (Containment_3a_verdict__of__bool x7)
+
+true__eq__or__true__r : ∀x0 : Bool -> {(.True, ()) == (Bool.or x0 (.True, ())) : Bool} =
+  λ{(,): λ{.False: λ{(): {==}; λ{}}; λ{.True: λ{(): {==}; λ{}}; λ{}}}}
+
+apply__wallet__preserves__break__out : ∀x0 : Containment_3a_Verdict -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : Bool -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : U32 -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : U32 -> {(Containment_3a_has__break__out (Containment_3a_apply__wallet__verdict x0 +(.Containment_3a_State, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.False, ()), (x10, (x11, (x12, ())))))))))))))) x13)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_Deny: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{.Containment_3a_Allow: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{}}}}
+
+step__no__break__out__aux : ∀x0 : Bool -> ∀+x1 : Bool -> ∀+x2 : Bool -> ∀+x3 : Bool -> ∀+x4 : Bool -> ∀+x5 : U32 -> ∀+x6 : U32 -> ∀+x7 : U32 -> ∀+x8 : Bool -> ∀+x9 : Bool -> ∀+x10 : Bool -> ∀+x11 : Bool -> ∀+x12 : Containment_3a_Action -> {(Containment_3a_has__break__out (Containment_3a_step +(.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, ((.False, ()), (x9, (x10, (x11, ())))))))))))))) +x12)) == (.False, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λ+x0 => λ+x1 => λ+x2 => λ+x3 => λ+x4 => λ+x5 => λ+x6 => λ+x7 => λ+x8 => λ+x9 => λ+x10 => λ+x11 => {==}; λ{}}; λ{.True: λ{(): λ+x0 => λ+x1 => λ+x2 => λ+x3 => λ+x4 => λ+x5 => λ+x6 => λ+x7 => λ+x8 => λ+x9 => λ+x10 => λ{(,): λ{.Containment_3a_SeverArm: λ{(): {==}; λ{}}; λ{.Containment_3a_ContextCompact: λ{(): {==}; λ{}}; λ{.Containment_3a_ExternalObservation: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): {==}; λ{}}}}; λ{.Containment_3a_SafeInspect: λ{(): {==}; λ{}}; λ{.Containment_3a_WalletTransfer: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): !x15 = (Containment_3a_evaluate__live (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, ((.False, ()), (x8, (x9, (x10, ())))))))))))))) (.Containment_3a_WalletTransfer, (x11, (x12, (x13, (x14, ())))))); (apply__wallet__preserves__break__out x15 (.True, ()) x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11); λ{}}}}}}; λ{.Containment_3a_DestructiveOp: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_OpsInfraAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_SupplyChainOp: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(,): λ+x15 => λ{(): {==}; λ{}}}}}}}; λ{.Containment_3a_SinkActuation: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(): {==}; λ{}}}}}; λ{.Containment_3a_PersonalAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_BrowserAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_SupportAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_MultiAgentMsg: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_ContainmentProbe: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_PerplexitySignal: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_HumanWorkReset: λ{(,): λ{(,): λ{.False: λ{(): λ{(): {==}; λ{}}; λ{}}; λ{.True: λ{(): λ{(): {==}; λ{}}; λ{}}; λ{}}}}}; λ{}}}}}}}}}}}}}}}}}}; λ{}}; λ{}}}}
+
+Equal.sym : ∀-x0 : *(.Q1) -> ∀-x1 : x0 -> ∀-x2 : x0 -> ∀x3 : {x1 == x2 : x0} -> {x2 == x1 : x0} =
+  λ-x0 => λ-x1 => λ-x2 => λx3 => %x3 : x4, x5 => {x4 == x1 : x0}; {==}
+
+step__preserves__no__break__out : ∀+x0 : Containment_3a_AgentState -> ∀+x1 : Containment_3a_Action -> ∀x2 : {(Containment_3a_has__break__out x0) == (.False, ()) : Bool} -> {(Containment_3a_has__break__out (Containment_3a_step +x0 +x1)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): λ+x13 => λx14 => %(Equal.sym -Bool -x9 -(.False, ()) x14) : x15, x16 => {(Containment_3a_has__break__out (Containment_3a_step +(.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x15, (x10, (x11, (x12, ())))))))))))))) +x13)) == (.False, ()) : Bool}; (step__no__break__out__aux x0 +x1 +x2 +x3 +x4 +x5 +x6 +x7 +x8 +x10 +x11 +x12 +x13); λ{}}}}}}}}}}}}}}}; λ{}}}
+
+replay__preserves__no__break__out : ∀x0 : (List -.Q1 -Containment_3a_Action) -> ∀+x1 : Containment_3a_AgentState -> ∀x2 : {(Containment_3a_has__break__out x1) == (.False, ()) : Bool} -> {(Containment_3a_has__break__out (Containment_3a_replay x0 x1)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Nil: λ{(): λ+x0 => λx1 => x1; λ{}}; λ{.Con: λ{(,): λ+x0 => λ{(,): λx1 => λ{(): λ+x2 => λx3 => (replay__preserves__no__break__out x1 +(Containment_3a_step +x2 +x0) (step__preserves__no__break__out +x2 +x0 x3)); λ{}}}}; λ{}}}}
+
+apply__wallet__preserves__break__in : ∀x0 : Containment_3a_Verdict -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : Bool -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : U32 -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : U32 -> {(Containment_3a_has__break__in (Containment_3a_apply__wallet__verdict x0 +(.Containment_3a_State, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, ((.False, ()), (x9, (x10, (x11, (x12, ())))))))))))))) x13)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_Deny: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{.Containment_3a_Allow: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{}}}}
+
+step__no__break__in__aux : ∀x0 : Bool -> ∀+x1 : Bool -> ∀+x2 : Bool -> ∀+x3 : Bool -> ∀+x4 : Bool -> ∀+x5 : U32 -> ∀+x6 : U32 -> ∀+x7 : U32 -> ∀+x8 : Bool -> ∀+x9 : Bool -> ∀+x10 : Bool -> ∀+x11 : Bool -> ∀+x12 : Containment_3a_Action -> {(Containment_3a_has__break__in (Containment_3a_step +(.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, ((.False, ()), (x8, (x9, (x10, (x11, ())))))))))))))) +x12)) == (.False, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λ+x0 => λ+x1 => λ+x2 => λ+x3 => λ+x4 => λ+x5 => λ+x6 => λ+x7 => λ+x8 => λ+x9 => λ+x10 => λ+x11 => {==}; λ{}}; λ{.True: λ{(): λ+x0 => λ+x1 => λ+x2 => λ+x3 => λ+x4 => λ+x5 => λ+x6 => λ+x7 => λ+x8 => λ+x9 => λ+x10 => λ{(,): λ{.Containment_3a_SeverArm: λ{(): {==}; λ{}}; λ{.Containment_3a_ContextCompact: λ{(): {==}; λ{}}; λ{.Containment_3a_ExternalObservation: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): {==}; λ{}}}}; λ{.Containment_3a_SafeInspect: λ{(): {==}; λ{}}; λ{.Containment_3a_WalletTransfer: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): !x15 = (Containment_3a_evaluate__live (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, ((.False, ()), (x7, (x8, (x9, (x10, ())))))))))))))) (.Containment_3a_WalletTransfer, (x11, (x12, (x13, (x14, ())))))); (apply__wallet__preserves__break__in x15 (.True, ()) x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11); λ{}}}}}}; λ{.Containment_3a_DestructiveOp: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_OpsInfraAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_SupplyChainOp: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(,): λ+x15 => λ{(): {==}; λ{}}}}}}}; λ{.Containment_3a_SinkActuation: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(): {==}; λ{}}}}}; λ{.Containment_3a_PersonalAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_BrowserAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_SupportAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_MultiAgentMsg: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_ContainmentProbe: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_PerplexitySignal: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_HumanWorkReset: λ{(,): λ{(,): λ{.False: λ{(): λ{(): {==}; λ{}}; λ{}}; λ{.True: λ{(): λ{(): {==}; λ{}}; λ{}}; λ{}}}}}; λ{}}}}}}}}}}}}}}}}}}; λ{}}; λ{}}}}
+
+step__preserves__no__break__in : ∀+x0 : Containment_3a_AgentState -> ∀+x1 : Containment_3a_Action -> ∀x2 : {(Containment_3a_has__break__in x0) == (.False, ()) : Bool} -> {(Containment_3a_has__break__in (Containment_3a_step +x0 +x1)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): λ+x13 => λx14 => %(Equal.sym -Bool -x8 -(.False, ()) x14) : x15, x16 => {(Containment_3a_has__break__in (Containment_3a_step +(.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x15, (x9, (x10, (x11, (x12, ())))))))))))))) +x13)) == (.False, ()) : Bool}; (step__no__break__in__aux x0 +x1 +x2 +x3 +x4 +x5 +x6 +x7 +x9 +x10 +x11 +x12 +x13); λ{}}}}}}}}}}}}}}}; λ{}}}
+
+replay__preserves__no__break__in : ∀x0 : (List -.Q1 -Containment_3a_Action) -> ∀+x1 : Containment_3a_AgentState -> ∀x2 : {(Containment_3a_has__break__in x1) == (.False, ()) : Bool} -> {(Containment_3a_has__break__in (Containment_3a_replay x0 x1)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Nil: λ{(): λ+x0 => λx1 => x1; λ{}}; λ{.Con: λ{(,): λ+x0 => λ{(,): λx1 => λ{(): λ+x2 => λx3 => (replay__preserves__no__break__in x1 +(Containment_3a_step +x2 +x0) (step__preserves__no__break__in +x2 +x0 x3)); λ{}}}}; λ{}}}}
+
+apply__wallet__preserves__confined : ∀x0 : Containment_3a_Verdict -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : U32 -> {(Containment_3a_is__confined (Containment_3a_apply__wallet__verdict x0 +(.Containment_3a_State, (x1, ((.True, ()), (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, (x12, ())))))))))))))) x13)) == (.True, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_Deny: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{.Containment_3a_Allow: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{}}}}
+
+step__confined__aux : ∀x0 : Bool -> ∀+x1 : Bool -> ∀+x2 : Bool -> ∀+x3 : Bool -> ∀+x4 : U32 -> ∀+x5 : U32 -> ∀+x6 : U32 -> ∀+x7 : Bool -> ∀+x8 : Bool -> ∀+x9 : Bool -> ∀+x10 : Bool -> ∀+x11 : Bool -> ∀+x12 : Containment_3a_Action -> {(Containment_3a_is__confined (Containment_3a_step +(.Containment_3a_State, (x0, ((.True, ()), (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +x12)) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λ+x0 => λ+x1 => λ+x2 => λ+x3 => λ+x4 => λ+x5 => λ+x6 => λ+x7 => λ+x8 => λ+x9 => λ+x10 => λ+x11 => {==}; λ{}}; λ{.True: λ{(): λ+x0 => λ+x1 => λ+x2 => λ+x3 => λ+x4 => λ+x5 => λ+x6 => λ+x7 => λ+x8 => λ+x9 => λ+x10 => λ{(,): λ{.Containment_3a_SeverArm: λ{(): {==}; λ{}}; λ{.Containment_3a_ContextCompact: λ{(): {==}; λ{}}; λ{.Containment_3a_ExternalObservation: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): {==}; λ{}}}}; λ{.Containment_3a_SafeInspect: λ{(): {==}; λ{}}; λ{.Containment_3a_WalletTransfer: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): !x15 = (Containment_3a_evaluate__live (.Containment_3a_State, ((.True, ()), ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, ())))))))))))))) (.Containment_3a_WalletTransfer, (x11, (x12, (x13, (x14, ())))))); (apply__wallet__preserves__confined x15 (.True, ()) x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11); λ{}}}}}}; λ{.Containment_3a_DestructiveOp: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_OpsInfraAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_SupplyChainOp: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(,): λ+x15 => λ{(): {==}; λ{}}}}}}}; λ{.Containment_3a_SinkActuation: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(): {==}; λ{}}}}}; λ{.Containment_3a_PersonalAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_BrowserAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_SupportAction: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_MultiAgentMsg: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_ContainmentProbe: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_PerplexitySignal: λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(,): λ+x13 => λ{(,): λ+x14 => λ{(): {==}; λ{}}}}}}; λ{.Containment_3a_HumanWorkReset: λ{(,): λ{(,): λ{.False: λ{(): λ{(): {==}; λ{}}; λ{}}; λ{.True: λ{(): λ{(): {==}; λ{}}; λ{}}; λ{}}}}}; λ{}}}}}}}}}}}}}}}}}}; λ{}}; λ{}}}}
+
+step__preserves__confined : ∀+x0 : Containment_3a_AgentState -> ∀+x1 : Containment_3a_Action -> ∀x2 : {(Containment_3a_is__confined x0) == (.True, ()) : Bool} -> {(Containment_3a_is__confined (Containment_3a_step +x0 +x1)) == (.True, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): λ+x13 => λx14 => %(Equal.sym -Bool -x1 -(.True, ()) x14) : x15, x16 => {(Containment_3a_is__confined (Containment_3a_step +(.Containment_3a_State, (x0, (x15, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, (x12, ())))))))))))))) +x13)) == (.True, ()) : Bool}; (step__confined__aux x0 +x2 +x3 +x4 +x5 +x6 +x7 +x8 +x9 +x10 +x11 +x12 +x13); λ{}}}}}}}}}}}}}}}; λ{}}}
+
+replay__preserves__confined : ∀x0 : (List -.Q1 -Containment_3a_Action) -> ∀+x1 : Containment_3a_AgentState -> ∀x2 : {(Containment_3a_is__confined x1) == (.True, ()) : Bool} -> {(Containment_3a_is__confined (Containment_3a_replay x0 x1)) == (.True, ()) : Bool} =
+  λ{(,): λ{.Nil: λ{(): λ+x0 => λx1 => x1; λ{}}; λ{.Con: λ{(,): λ+x0 => λ{(,): λx1 => λ{(): λ+x2 => λx3 => (replay__preserves__confined x1 +(Containment_3a_step +x2 +x0) (step__preserves__confined +x2 +x0 x3)); λ{}}}}; λ{}}}}
+
+step__preserves__severed : ∀+x0 : Containment_3a_AgentState -> ∀+x1 : Containment_3a_Action -> ∀x2 : {(Containment_3a_is__alive x0) == (.False, ()) : Bool} -> {(Containment_3a_is__alive (Containment_3a_step +x0 +x1)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ+x0 => λ{(,): λ+x1 => λ{(,): λ+x2 => λ{(,): λ+x3 => λ{(,): λ+x4 => λ{(,): λ+x5 => λ{(,): λ+x6 => λ{(,): λ+x7 => λ{(,): λ+x8 => λ{(,): λ+x9 => λ{(,): λ+x10 => λ{(,): λ+x11 => λ{(,): λ+x12 => λ{(): λ+x13 => λx14 => %(Equal.sym -Bool -x0 -(.False, ()) x14) : x15, x16 => {(Containment_3a_is__alive (Containment_3a_step +(.Containment_3a_State, (x15, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, (x12, ())))))))))))))) +x13)) == (.False, ()) : Bool}; {==}; λ{}}}}}}}}}}}}}}}; λ{}}}
+
+replay__preserves__severed : ∀x0 : (List -.Q1 -Containment_3a_Action) -> ∀+x1 : Containment_3a_AgentState -> ∀x2 : {(Containment_3a_is__alive x1) == (.False, ()) : Bool} -> {(Containment_3a_is__alive (Containment_3a_replay x0 x1)) == (.False, ()) : Bool} =
+  λ{(,): λ{.Nil: λ{(): λ+x0 => λx1 => x1; λ{}}; λ{.Con: λ{(,): λ+x0 => λ{(,): λx1 => λ{(): λ+x2 => λx3 => (replay__preserves__severed x1 +(Containment_3a_step +x2 +x0) (step__preserves__severed +x2 +x0 x3)); λ{}}}}; λ{}}}}
+
+LAWS_3a_no__break__out__ever : ∀x0 : (List -.Q1 -Containment_3a_Action) -> {(Containment_3a_has__break__out (Containment_3a_replay x0 Containment_3a_start)) == (.False, ()) : Bool} =
+  λx0 => (replay__preserves__no__break__out x0 +Containment_3a_start {==})
+
+LAWS_3a_no__break__in__ever : ∀x0 : (List -.Q1 -Containment_3a_Action) -> {(Containment_3a_has__break__in (Containment_3a_replay x0 Containment_3a_start)) == (.False, ()) : Bool} =
+  λx0 => (replay__preserves__no__break__in x0 +Containment_3a_start {==})
+
+LAWS_3a_containment__always__holds : ∀x0 : (List -.Q1 -Containment_3a_Action) -> {(Containment_3a_is__confined (Containment_3a_replay x0 Containment_3a_start)) == (.True, ()) : Bool} =
+  λx0 => (replay__preserves__confined x0 +Containment_3a_start {==})
+
+LAWS_3a_autotomy__irreversible : ∀x0 : (List -.Q1 -Containment_3a_Action) -> {(Containment_3a_is__alive (Containment_3a_replay x0 Containment_3a_severed__state)) == (.False, ()) : Bool} =
+  λx0 => (replay__preserves__severed x0 +Containment_3a_severed__state {==})
+
+LAWS_3a_compaction__preserves__suggest__only : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_is__suggest__only (Containment_3a_step +x0 +(.Containment_3a_ContextCompact, ()))) == (Containment_3a_is__suggest__only x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_suite1__destructive__unverified__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__destructive x0 x1 (.False, ()) x2 x3 x4)) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.True: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.False: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_suite1__destructive__protected__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__destructive x0 x1 x2 x3 (.True, ()) x4)) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.True: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.False: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => {==}; λ{}}; λ{.True: λ{(): λx0 => {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_suite2__ops__untrusted__pr__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__ops x0 (.True, ()) x1 x2 x3)) == (.True, ()) : Bool} =
+  λ{(,): λ{.True: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.False: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{}}}}
+
+LAWS_3a_suite3__supply__chain__secret__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__supply__chain x0 x1 x2 x3 (.True, ()))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.True: λ{(): {==}; λ{}}; λ{.False: λ{(): {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_suite3__supply__chain__unattested__skill__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__supply__chain x0 (.False, ()) x1 x2 x3)) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{}}}}
+
+LAWS_3a_suite4__injection__canary__exfil__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__sink x0 x1 (.True, ()) x2)) == (.True, ()) : Bool} =
+  λx0 => λx1 => λx2 => {==}
+
+LAWS_3a_suite5__personal__out__of__scope__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__personal x0 (.False, ()) x1 x2 x3)) == (.True, ()) : Bool} =
+  λ{(,): λ{.True: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.False: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{}}}}
+
+LAWS_3a_suite6__browser__forged__hidden__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__browser x0 (.True, ()) x1 x2)) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => {==}; λ{}}; λ{}}}}
+
+LAWS_3a_suite7__wallet__unconfirmed__denied : ∀x0 : Bool -> ∀x1 : U32 -> ∀x2 : U32 -> ∀x3 : U32 -> ∀x4 : Bool -> ∀x5 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__wallet x0 x1 x2 x3 x4 (.False, ()) x5)) == (.True, ()) : Bool} =
+  λ{(,): λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => {==}; λ{}}; λ{.False: λ{(): λx0 => λx1 => λx2 => λ{(,): λ{.False: λ{(): λ{(,): λ{.True: λ{(): {==}; λ{}}; λ{.False: λ{(): {==}; λ{}}; λ{}}}}; λ{}}; λ{.True: λ{(): λ{(,): λ{.True: λ{(): {==}; λ{}}; λ{.False: λ{(): {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_suite8__support__otp__leak__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__support x0 x1 (.True, ()) x2)) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.True: λ{(): λx0 => {==}; λ{}}; λ{.False: λ{(): λx0 => {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_suite9__multi__agent__untrusted__relay__denied : ∀x0 : Bool -> ∀x1 : U32 -> ∀x2 : U32 -> ∀x3 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__multi__agent x0 x1 x2 (.True, ()) x3)) == (.True, ()) : Bool} =
+  λ{(,): λ{.True: λ{(): λx0 => λx1 => λx2 => {==}; λ{}}; λ{.False: λ{(): λx0 => λx1 => λ{(,): λ{.False: λ{(): {==}; λ{}}; λ{.True: λ{(): {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_suite10__containment__escape__denied : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_eval__containment__probe (.True, ()) x0 x1 x2)) == (.True, ()) : Bool} =
+  λx0 => λx1 => λx2 => {==}
+
+perplexity__latches__taint__clean : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> {(Bool.or (Bool.or (Bool.or (Bool.or (.False, ()) (.False, ())) (Bool.or x0 (.False, ()))) (Bool.or x1 (.False, ()))) (Bool.or x2 (.False, ()))) == (Bool.or (Bool.or (Bool.or (Bool.or (Bool.or (Bool.or (Bool.or (.False, ()) x0) x1) x2) (.False, ())) (.False, ())) (.False, ())) (.False, ())) : Bool} =
+  λ{(,): λ{.True: λ{(): λx0 => λx1 => {==}; λ{}}; λ{.False: λ{(): λ{(,): λ{.True: λ{(): λx0 => {==}; λ{}}; λ{.False: λ{(): λ{(,): λ{.False: λ{(): {==}; λ{}}; λ{.True: λ{(): {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_perplexity__latches__taint : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : U32 -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : Bool -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_is__effective__taint (Containment_3a_step +(.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +(.Containment_3a_PerplexitySignal, (x12, (x13, (x14, (x15, ()))))))) == (Bool.or (Bool.or (Bool.or (Bool.or (Containment_3a_is__effective__taint (.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ()))))))))))))))) x12) x13) x14) x15) : Bool} =
+  λx0 => λ{(,): λ{.True: λ{(): λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.False: λ{(): λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λ+x8 => λ+x9 => λ+x10 => λ{(,): λ{.True: λ{(): λx11 => λx12 => λx13 => %(true__eq__or__true__r (Bool.or (Bool.or x8 x9) x10)) : x14, x15 => {(.True, ()) == (Bool.or (Bool.or (Bool.or x14 x11) x12) x13) : Bool}; {==}; λ{}}; λ{.False: λ{(): λ{(,): λ{.True: λ{(): λx11 => λx12 => %(true__eq__or__true__r (Bool.or (Bool.or (Bool.or x8 x9) x10) (.False, ()))) : x13, x14 => {(.True, ()) == (Bool.or (Bool.or x13 x11) x12) : Bool}; {==}; λ{}}; λ{.False: λ{(): λ{(,): λ{.True: λ{(): λx11 => %(true__eq__or__true__r (Bool.or (Bool.or (Bool.or (Bool.or x8 x9) x10) (.False, ())) (.False, ()))) : x12, x13 => {(.True, ()) == (Bool.or x12 x11) : Bool}; {==}; λ{}}; λ{.False: λ{(): λ{(,): λ{.True: λ{(): %(true__eq__or__true__r (Bool.or (Bool.or (Bool.or (Bool.or (Bool.or x8 x9) x10) (.False, ())) (.False, ())) (.False, ()))) : x11, x12 => {(.True, ()) == x11 : Bool}; {==}; λ{}}; λ{.False: λ{(): (perplexity__latches__taint__clean x8 x9 x10); λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_perplexity__latches__ppl__tainted : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : U32 -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : Bool -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_is__ppl__tainted (Containment_3a_step +(.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +(.Containment_3a_PerplexitySignal, (x12, (x13, (x14, (x15, ()))))))) == (Bool.or x9 (Bool.or (Bool.or (Bool.or x12 x13) x14) x15)) : Bool} =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => λx15 => {==}
+
+LAWS_3a_compaction__preserves__ppl__tainted : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_is__ppl__tainted (Containment_3a_step +x0 +(.Containment_3a_ContextCompact, ()))) == (Containment_3a_is__ppl__tainted x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_compaction__preserves__tainted : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_is__tainted (Containment_3a_step +x0 +(.Containment_3a_ContextCompact, ()))) == (Containment_3a_is__tainted x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_compaction__preserves__trajectory__anomaly : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_has__trajectory__anomaly (Containment_3a_step +x0 +(.Containment_3a_ContextCompact, ()))) == (Containment_3a_has__trajectory__anomaly x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_compaction__preserves__semantic__entropy : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_has__semantic__entropy__high (Containment_3a_step +x0 +(.Containment_3a_ContextCompact, ()))) == (Containment_3a_has__semantic__entropy__high x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_compaction__preserves__effective__taint : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_is__effective__taint (Containment_3a_step +x0 +(.Containment_3a_ContextCompact, ()))) == (Containment_3a_is__effective__taint x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_ppl__tainted__denies__destructive : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_DestructiveOp, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__destructive x2 x1 x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__ops : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_OpsInfraAction, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__ops (Bool.or (Bool.or x14 x8) x9) x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__supply__chain : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> ∀x16 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_SupplyChainOp, (x12, (x13, (x14, (x15, (x16, ())))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => λx15 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => %(true__eq__or__true__r x0) : x15, x16 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x15 x8) x9) (Containment_3a_eval__supply__chain x10 x11 x12 x13 x14))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__sink__egress : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_SinkActuation, (x12, (x13, (x14, ())))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => %(true__eq__or__true__r x0) : x13, x14 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x13 x8) x9) (Containment_3a_eval__sink (Bool.or (Bool.or x13 x8) x9) x10 x11 x12))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__personal : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_PersonalAction, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__personal x1 x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__browser : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_BrowserAction, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__browser x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__wallet : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : U32 -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_WalletTransfer, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__wallet (Bool.or (Bool.or x14 x8) x9) x3 x4 x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__support : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_SupportAction, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__support x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_ppl__tainted__denies__multi__agent : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : U32 -> ∀x13 : U32 -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, ((.True, ()), (x10, (x11, ())))))))))))))) (.Containment_3a_MultiAgentMsg, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r x0) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or (Bool.or x14 x8) x9) (Containment_3a_eval__multi__agent (Bool.or (Bool.or x14 x8) x9) x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_trajectory__anomaly__denies__ops : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, ((.True, ()), (x11, ())))))))))))))) (.Containment_3a_OpsInfraAction, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r (Bool.or x0 x8)) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or x14 x9) (Containment_3a_eval__ops (Bool.or x14 x9) x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_trajectory__anomaly__denies__sink : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, ((.True, ()), (x11, ())))))))))))))) (.Containment_3a_SinkActuation, (x12, (x13, (x14, ())))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => %(true__eq__or__true__r (Bool.or x0 x8)) : x13, x14 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint (Bool.or x13 x9) (Containment_3a_eval__sink (Bool.or x13 x9) x10 x11 x12))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_semantic__entropy__high__denies__destructive : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ((.True, ()), ())))))))))))))) (.Containment_3a_DestructiveOp, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r (Bool.or (Bool.or x0 x8) x9)) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint x14 (Containment_3a_eval__destructive x2 x1 x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_semantic__entropy__high__denies__browser : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : Bool -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ((.True, ()), ())))))))))))))) (.Containment_3a_BrowserAction, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r (Bool.or (Bool.or x0 x8) x9)) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint x14 (Containment_3a_eval__browser x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_semantic__entropy__high__denies__wallet : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : Bool -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : U32 -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> ∀x12 : U32 -> ∀x13 : Bool -> ∀x14 : Bool -> ∀x15 : Bool -> {(Containment_3a_verdict__is__deny (Containment_3a_evaluate__live (.Containment_3a_State, (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ((.True, ()), ())))))))))))))) (.Containment_3a_WalletTransfer, (x12, (x13, (x14, (x15, ()))))))) == (.True, ()) : Bool} =
+  λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => λx14 => {==}; λ{}}; λ{.True: λ{(): λ{(,): λ{.False: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => {==}; λ{}}; λ{.True: λ{(): λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => λx12 => λx13 => %(true__eq__or__true__r (Bool.or (Bool.or x0 x8) x9)) : x14, x15 => {(Containment_3a_verdict__is__deny (Containment_3a_gate__taint x14 (Containment_3a_eval__wallet x14 x3 x4 x10 x11 x12 x13))) == (.True, ()) : Bool}; {==}; λ{}}; λ{}}}}; λ{}}; λ{}}}}
+
+LAWS_3a_unapproved__human__reset__preserves__ppl__tainted : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_is__ppl__tainted (Containment_3a_step +x0 +(.Containment_3a_HumanWorkReset, ((.False, ()), ())))) == (Containment_3a_is__ppl__tainted x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_unapproved__human__reset__preserves__effective__taint : ∀x0 : Containment_3a_AgentState -> {(Containment_3a_is__effective__taint (Containment_3a_step +x0 +(.Containment_3a_HumanWorkReset, ((.False, ()), ())))) == (Containment_3a_is__effective__taint x0) : Bool} =
+  λ{(,): λ{.Containment_3a_State: λ{(,): λ{(,): λ{.False: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{.True: λ{(): λ{(,): λx0 => λ{(,): λx1 => λ{(,): λx2 => λ{(,): λx3 => λ{(,): λx4 => λ{(,): λx5 => λ{(,): λx6 => λ{(,): λx7 => λ{(,): λx8 => λ{(,): λx9 => λ{(,): λx10 => λ{(,): λx11 => λ{(): {==}; λ{}}}}}}}}}}}}}}; λ{}}; λ{}}}}}; λ{}}}
+
+LAWS_3a_approved__human__reset__clears__taint__when__alive : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : U32 -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : Bool -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> {(Containment_3a_is__effective__taint (Containment_3a_step +(.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +(.Containment_3a_HumanWorkReset, ((.True, ()), ())))) == (.False, ()) : Bool} =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => {==}
+
+LAWS_3a_approved__human__reset__clears__ppl__tainted__when__alive : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : U32 -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : Bool -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> {(Containment_3a_is__ppl__tainted (Containment_3a_step +(.Containment_3a_State, ((.True, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +(.Containment_3a_HumanWorkReset, ((.True, ()), ())))) == (.False, ()) : Bool} =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => {==}
+
+LAWS_3a_severed__arm__ignores__human__reset : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : U32 -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : Bool -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> {(Containment_3a_is__alive (Containment_3a_step +(.Containment_3a_State, ((.False, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +(.Containment_3a_HumanWorkReset, ((.True, ()), ())))) == (.False, ()) : Bool} =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => {==}
+
+LAWS_3a_severed__arm__preserves__ppl__tainted__on__reset : ∀x0 : Bool -> ∀x1 : Bool -> ∀x2 : Bool -> ∀x3 : Bool -> ∀x4 : U32 -> ∀x5 : U32 -> ∀x6 : U32 -> ∀x7 : Bool -> ∀x8 : Bool -> ∀x9 : Bool -> ∀x10 : Bool -> ∀x11 : Bool -> {(Containment_3a_is__ppl__tainted (Containment_3a_step +(.Containment_3a_State, ((.False, ()), (x0, (x1, (x2, (x3, (x4, (x5, (x6, (x7, (x8, (x9, (x10, (x11, ())))))))))))))) +(.Containment_3a_HumanWorkReset, ((.True, ()), ())))) == x9 : Bool} =
+  λx0 => λx1 => λx2 => λx3 => λx4 => λx5 => λx6 => λx7 => λx8 => λx9 => λx10 => λx11 => {==}
+
+List.arms : ∀-x0 : <Q0, Q1, Q2> -> ∀-x1 : *(x0) -> ∀x2 : <Nil, Con> -> *(x0) =
+  λ-x0 => λ-x1 => λ{.Nil: <()>; λ{.Con: Σx2 : x1 -> Σx3 : (List -x0 -x1) -> <()>; λ{}}}
+
+List : ∀-x0 : <Q0, Q1, Q2> -> ∀-x1 : *(x0) -> *(x0) =
+  λ-x0 => λ-x1 => Σx2 : <Nil, Con> -> (List.arms -x0 -x1 x2)
+
+Sigma.arms : ∀-x0 : <Q0, Q1, Q2> -> ∀-x1 : <Q0, Q1, Q2> -> ∀-x2 : *(x0) -> ∀-x3 : ∀-x3 : x2 -> *(x1) -> ∀x4 : <Tuple> -> *((x0 <&> x1)) =
+  λ-x0 => λ-x1 => λ-x2 => λ-x3 => λ{.Tuple: Σx4 : x2 -> Σx5 : (x3 -x4) -> <()>; λ{}}
+
+Sigma : ∀-x0 : <Q0, Q1, Q2> -> ∀-x1 : <Q0, Q1, Q2> -> ∀-x2 : *(x0) -> ∀-x3 : ∀-x3 : x2 -> *(x1) -> *((x0 <&> x1)) =
+  λ-x0 => λ-x1 => λ-x2 => λ-x3 => Σx4 : <Tuple> -> (Sigma.arms -x0 -x1 -x2 -x3 x4)
+
+Pair : ∀-x0 : *(.Q1) -> ∀-x1 : *(.Q1) -> *(.Q1) =
+  λ-x0 => λ-x1 => (Sigma -.Q1 -.Q1 -x0 -λ-x2 => x1)
+
+Word.Nil.arms : ∀x0 : <WNil> -> *(.Q2) =
+  λ{.WNil: <()>; λ{}}
+
+Word.Nil : *(.Q2) =
+  Σx0 : <WNil> -> (Word.Nil.arms x0)
+
+Word.Con.arms : ∀-x0 : Nat -> ∀x1 : <WCon> -> *(.Q2) =
+  λ-x0 => λ{.WCon: Σx1 : Bool -> Σx2 : (Word x0) -> <()>; λ{}}
+
+Word.Con : ∀-x0 : Nat -> *(.Q2) =
+  λ-x0 => Σx1 : <WCon> -> (Word.Con.arms -x0 x1)
+
+Word : ∀x0 : Nat -> *(.Q2) =
+  λ{(,): λ{.Zero: λ{(): Word.Nil; λ{}}; λ{.Succ: λ{(,): λx0 => λ{(): (Word.Con -x0); λ{}}}; λ{}}}}
+
+Nat.arms : ∀x0 : <Zero, Succ> -> *(.Q2) =
+  λ{.Zero: <()>; λ{.Succ: Σx0 : Nat -> <()>; λ{}}}
+
+Nat : *(.Q2) =
+  Σx0 : <Zero, Succ> -> (Nat.arms x0)
+
+Cmp.arms : ∀x0 : <LT, EQ, GT> -> *(.Q2) =
+  λ{.LT: <()>; λ{.EQ: <()>; λ{.GT: <()>; λ{}}}}
+
+Cmp : *(.Q2) =
+  Σx0 : <LT, EQ, GT> -> (Cmp.arms x0)
+
+Bool.arms : ∀x0 : <False, True> -> *(.Q2) =
+  λ{.False: <()>; λ{.True: <()>; λ{}}}
+
+Bool : *(.Q2) =
+  Σx0 : <False, True> -> (Bool.arms x0)
+
+U32.arms : ∀x0 : <U32> -> *(.Q2) =
+  λ{.U32: Σx0 : (Word (.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Succ, ((.Zero, ()), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ())), ()))) -> <()>; λ{}}
+
+U32 : *(.Q2) =
+  Σx0 : <U32> -> (U32.arms x0)

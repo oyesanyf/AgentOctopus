@@ -4,6 +4,7 @@ use super::types::{
 };
 use crate::containment_ring::arm_ring::{ArmContainmentRing, ArmRingRegistry};
 use crate::core::types::OctopusSecurityError;
+use crate::security::bend_proof_gate::{resolve_bend_gate_root, BendProofGate, BendProofReport};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -68,6 +69,14 @@ impl DreamRsiOptimizerArm {
         self.try_load_checkpoint(&path);
         self.try_ingest_historical_traces(&path);
         self
+    }
+
+    /// Verifies Bend 2 formal containment invariants (`bend/LAWS.bend` immutability,
+    /// SHA-256 manifest, comment-stripped zero `@unsafe`/`?TODO`, 44 laws proved, and
+    /// `bend PROOF.bend --verdict` when toolchain is present) before Arm 110 policy updates.
+    pub fn verify_bend_promotion_gate(&self) -> Result<BendProofReport, OctopusSecurityError> {
+        let gate_root = resolve_bend_gate_root(&self.workspace_root);
+        BendProofGate::verify_promotion_gate(&gate_root)
     }
 
     fn try_load_checkpoint(&self, root: &Path) {
@@ -160,6 +169,14 @@ impl DreamRsiOptimizerArm {
                 ));
             }
         }
+
+        // Fail-closed Bend 2 formal containment gate BEFORE policy optimization or disk persistence
+        self.verify_bend_promotion_gate().map_err(|e| {
+            OctopusSecurityError::EvolutionaryVeto(format!(
+                "BendProofGate blocked Arm 110 policy training/promotion: {}",
+                e
+            ))
+        })?;
 
         let mut opt = self.optimizer.write().await;
         let evolved_policy = opt.optimize_policy(iterations, steps_per_candidate);

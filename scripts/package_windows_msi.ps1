@@ -110,13 +110,27 @@ try {
         }
     }
 
-    Write-Host "[2/5] Verifying release binaries in $BinDir..." -ForegroundColor Cyan
+    Write-Host "[2/5] Verifying release binaries in $BinDir and Bend 2 formal artifacts..." -ForegroundColor Cyan
     foreach ($bin in $BinNames) {
         $p = Join-Path $BinDir $bin
         if (-not (Test-Path $p)) {
             throw "Missing required release binary: $p"
         }
         Invoke-CodeSign -FilePath $p
+    }
+    $BendSourceFiles = @(
+        "bend\Containment.bend",
+        "bend\LAWS.bend",
+        "bend\PROOF.bend",
+        "bend\dist\containment.c",
+        "bend\dist\containment.mjs",
+        "bend\dist\PROOF.bendtt"
+    )
+    foreach ($bf in $BendSourceFiles) {
+        $bp = Join-Path $RepoRoot $bf
+        if (-not (Test-Path $bp)) {
+            throw "Missing required Bend 2 artifact: $bp"
+        }
     }
 
     # Verify WiX manifest enforces Zero-Touch PATH
@@ -184,6 +198,11 @@ try {
                 throw "MSI File table missing expected binary: $bin"
             }
         }
+        foreach ($bfName in @("Containment.bend", "LAWS.bend", "PROOF.bend", "containment.c", "containment.mjs", "PROOF.bendtt")) {
+            if (-not ($msiFiles | Where-Object { $_ -like "*$bfName" })) {
+                throw "MSI File table missing expected Bend 2 artifact: $bfName"
+            }
+        }
 
         # Verify Environment table does not exist (Zero-Touch PATH invariant)
         $tblView = $db.OpenView("SELECT Name FROM _Tables WHERE Name='Environment'")
@@ -221,11 +240,18 @@ try {
     Write-Host "[5/5] Creating portable ZIP bundle and SHA256SUMS..." -ForegroundColor Cyan
     $StageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agentoctopus-zip-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path (Join-Path $StageDir "config") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "bend\dist") -Force | Out-Null
     try {
         foreach ($bin in $BinNames) {
             Copy-Item (Join-Path $BinDir $bin) -Destination $StageDir -Force
         }
         Copy-Item (Join-Path $RepoRoot "config\egress_domains.json") -Destination (Join-Path $StageDir "config\egress_domains.json") -Force
+        foreach ($bf in @("Containment.bend", "LAWS.bend", "PROOF.bend")) {
+            Copy-Item (Join-Path $RepoRoot "bend\$bf") -Destination (Join-Path $StageDir "bend\$bf") -Force
+        }
+        foreach ($df in @("containment.c", "containment.mjs", "PROOF.bendtt")) {
+            Copy-Item (Join-Path $RepoRoot "bend\dist\$df") -Destination (Join-Path $StageDir "bend\dist\$df") -Force
+        }
         Copy-Item (Join-Path $RepoRoot "LICENSE-MIT") -Destination $StageDir -Force -ErrorAction SilentlyContinue
         Copy-Item (Join-Path $RepoRoot "LICENSE-APACHE") -Destination $StageDir -Force -ErrorAction SilentlyContinue
         Copy-Item (Join-Path $RepoRoot "README.md") -Destination $StageDir -Force -ErrorAction SilentlyContinue

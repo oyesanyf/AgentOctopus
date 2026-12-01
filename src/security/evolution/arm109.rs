@@ -4,6 +4,7 @@ use super::types::{
 };
 use crate::containment_ring::arm_ring::{ArmContainmentRing, ArmRingRegistry};
 use crate::core::types::OctopusSecurityError;
+use crate::security::bend_proof_gate::{resolve_bend_gate_root, BendProofGate, BendProofReport};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,6 +47,14 @@ impl EvolutionaryOptimizerArm {
     pub fn with_workspace(mut self, path: PathBuf) -> Self {
         self.workspace_root = path;
         self
+    }
+
+    /// Verifies Bend 2 formal containment invariants (`bend/LAWS.bend` immutability,
+    /// SHA-256 manifest, comment-stripped zero `@unsafe`/`?TODO`, 44 laws proved, and
+    /// `bend PROOF.bend --verdict` when toolchain is present) before any Arm 109 promotion.
+    pub fn verify_bend_promotion_gate(&self) -> Result<BendProofReport, OctopusSecurityError> {
+        let gate_root = resolve_bend_gate_root(&self.workspace_root);
+        BendProofGate::verify_promotion_gate(&gate_root)
     }
 
     fn load_persisted_candidates(root: &Path) -> Vec<EvolutionCandidate> {
@@ -275,6 +284,14 @@ def remediate_{fn_suffix}(request_payload):
             )));
         }
 
+        // Step 2: Fail-closed Bend 2 formal containment promotion gate BEFORE any disk writes
+        self.verify_bend_promotion_gate().map_err(|e| {
+            OctopusSecurityError::EvolutionaryVeto(format!(
+                "BendProofGate blocked Arm 109 auto-remediation promotion: {}",
+                e
+            ))
+        })?;
+
         self.total_evaluated.fetch_add(1, Ordering::Relaxed);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -379,6 +396,14 @@ def remediate_{fn_suffix}(request_payload):
                 candidate.target_path
             )));
         }
+
+        // Invariant: Bend 2 formal proof gate must verify before backup/file write or ApprovedActive
+        self.verify_bend_promotion_gate().map_err(|e| {
+            OctopusSecurityError::EvolutionaryVeto(format!(
+                "BendProofGate blocked Arm 109 promotion for '{}': {}",
+                candidate_id, e
+            ))
+        })?;
 
         let target_full_path = self.workspace_root.join(&candidate.target_path);
         let backup_path = self

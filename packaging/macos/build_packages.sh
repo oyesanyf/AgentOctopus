@@ -40,16 +40,46 @@ for b in "${BINS[@]}"; do
     fi
 done
 
+BEND_SRC_FILES=(
+    "Containment.bend"
+    "LAWS.bend"
+    "PROOF.bend"
+)
+BEND_DIST_FILES=(
+    "containment.c"
+    "containment.mjs"
+    "PROOF.bendtt"
+)
+
+for bf in "${BEND_SRC_FILES[@]}"; do
+    if [ ! -f "${ROOT_DIR}/bend/${bf}" ]; then
+        echo "[-] Missing required Bend policy file: ${ROOT_DIR}/bend/${bf}" >&2
+        exit 1
+    fi
+done
+for df in "${BEND_DIST_FILES[@]}"; do
+    if [ ! -f "${ROOT_DIR}/bend/dist/${df}" ]; then
+        echo "[-] Missing required Bend dist artifact: ${ROOT_DIR}/bend/dist/${df}" >&2
+        exit 1
+    fi
+done
+
 echo "[*] Packaging AgentOctopus v${VERSION} for macOS (${MACOS_ARCH})"
 
 # 1. Portable Tarball (.tar.gz)
 TAR_TMP="$(mktemp -d)"
 STAGE="${TAR_TMP}/${PACKAGE_NAME}-${VERSION}-macos-${MACOS_ARCH}"
-mkdir -p "${STAGE}/bin" "${STAGE}/config"
+mkdir -p "${STAGE}/bin" "${STAGE}/config" "${STAGE}/bend/dist"
 for b in "${BINS[@]}"; do
     install -m 755 "${BIN_DIR}/${b}" "${STAGE}/bin/${b}"
 done
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${STAGE}/config/egress_domains.json"
+for bf in "${BEND_SRC_FILES[@]}"; do
+    install -m 644 "${ROOT_DIR}/bend/${bf}" "${STAGE}/bend/${bf}"
+done
+for df in "${BEND_DIST_FILES[@]}"; do
+    install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${STAGE}/bend/dist/${df}"
+done
 [ -f "${ROOT_DIR}/LICENSE-MIT" ] && install -m 644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/LICENSE-MIT"
 [ -f "${ROOT_DIR}/LICENSE-APACHE" ] && install -m 644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/LICENSE-APACHE"
 
@@ -61,12 +91,20 @@ echo "[+] Created: ${TAR_OUT}"
 # 2. Native macOS Installer (.pkg)
 if command -v pkgbuild >/dev/null 2>&1; then
     PKG_ROOT="$(mktemp -d)"
-    mkdir -p "${PKG_ROOT}/usr/local/bin" "${PKG_ROOT}/Library/Application Support/AgentOctopus/config"
+    mkdir -p "${PKG_ROOT}/usr/local/bin" "${PKG_ROOT}/Library/Application Support/AgentOctopus/config" "${PKG_ROOT}/Library/Application Support/AgentOctopus/bend/dist"
     for b in "${BINS[@]}"; do
         install -m 755 "${BIN_DIR}/${b}" "${PKG_ROOT}/usr/local/bin/${b}"
     done
     install -m 644 "${ROOT_DIR}/config/egress_domains.json" \
         "${PKG_ROOT}/Library/Application Support/AgentOctopus/config/egress_domains.json"
+    for bf in "${BEND_SRC_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/${bf}" \
+            "${PKG_ROOT}/Library/Application Support/AgentOctopus/bend/${bf}"
+    done
+    for df in "${BEND_DIST_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/dist/${df}" \
+            "${PKG_ROOT}/Library/Application Support/AgentOctopus/bend/dist/${df}"
+    done
 
     PKG_OUT="${DIST_DIR}/AgentOctopus-${VERSION}-macos-${MACOS_ARCH}.pkg"
     pkgbuild \
