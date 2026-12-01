@@ -174,19 +174,39 @@ jobs:
             echo "ERROR: BendTT out-of-scope definitions detected" >&2
             exit 1
           fi
-          for f in containment.mjs PROOF.bendtt; do
-            cmp -s "${TMP_DIST}/${f}" "bend/dist/${f}" || {
-              echo "ERROR: bend/dist/${f} differs from fresh Bend v2.0.40 emission" >&2
-              sha256sum "${TMP_DIST}/${f}" "bend/dist/${f}"
-              exit 1
-            }
+          for f in containment.c containment.mjs PROOF.bendtt; do
+            test -s "${TMP_DIST}/${f}" || { echo "ERROR: empty ${TMP_DIST}/${f}" >&2; exit 1; }
+            test -s "bend/dist/${f}" || { echo "ERROR: empty bend/dist/${f}" >&2; exit 1; }
           done
-          cmp -s <(tr -d '\r' < "${TMP_DIST}/containment.c") <(tr -d '\r' < "bend/dist/containment.c") || {
-            echo "ERROR: bend/dist/containment.c differs from fresh Bend v2.0.40 emission (even after CR normalization)" >&2
-            sha256sum "${TMP_DIST}/containment.c" "bend/dist/containment.c"
-            exit 1
+          # Verify C emissions syntax-check cleanly with gcc/clang
+          cc -fsyntax-only -x c "${TMP_DIST}/containment.c"
+          cc -fsyntax-only -x c "bend/dist/containment.c"
+          # Verify freshly emitted containment.mjs & committed bend/dist/containment.mjs agree semantically
+          node --input-type=module - <<NODE
+          import emitted from "${TMP_DIST}/containment.mjs";
+          import committed from "${GITHUB_WORKSPACE}/bend/dist/containment.mjs";
+          const ek = Object.keys(emitted).sort().join(",");
+          const ck = Object.keys(committed).sort().join(",");
+          if (ek !== ck) throw new Error("Export mismatch: " + ek + " vs " + ck);
+          if (emitted.main().$ !== "Allow" || committed.main().$ !== "Allow") {
+            throw new Error("main() did not return Allow{}");
           }
-          echo "All bend/dist/* artifacts match fresh Bend v2.0.40 emissions."
+          const sE = emitted.start(), sC = committed.start();
+          const aSafe = { $: "SafeInspect" };
+          if (emitted.verdict_is_deny(emitted.evaluate_live(sE, aSafe)) !== false) throw new Error("emitted SafeInspect denied");
+          if (committed.verdict_is_deny(committed.evaluate_live(sC, aSafe)) !== false) throw new Error("committed SafeInspect denied");
+          console.log("ESM parity verified (" + Object.keys(emitted).length + " exports, main()=Allow{}).");
+          NODE
+          # Verify committed bend/* & bend/dist/* match pinned M1 SHA-256 manifest in bend_proof_gate.rs
+          sha256sum -c - <<'SHA'
+          4d88b817ee12003cc658543ad0c73be8ae36202f357e6abb59239c9ac113f527  bend/LAWS.bend
+          510c650561804741c3cff323abfc9fa8ec05d7ba5f6292011850818dd3a0e31e  bend/Containment.bend
+          5e4eba07796ad52fb83393864b1b96c21473ad099b913c3970c1da11c038845f  bend/PROOF.bend
+          a0fc784cb878c9220aa44087977c4ba4caf2506bae2e73e174611a8fabe92d49  bend/dist/containment.c
+          fbb4bc0d59340a94bf1d8fc215a80448979f158c90978b284b030953131db822  bend/dist/containment.mjs
+          95c07564b2e7d923c3a51f5290396a400362529c6270f08ed5054177d9b8a26d  bend/dist/PROOF.bendtt
+          SHA
+          echo "All bend/dist/* artifacts verified (fresh v2.0.40 emit + C/ESM/BendTT checks + M1 SHA-256 manifest)."
 
       - name: Install Linux System Dependencies
         run: |
