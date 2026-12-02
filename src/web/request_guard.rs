@@ -292,7 +292,7 @@ pub fn resolve_index_session_token(req: &GuardRequest<'_>) -> (String, Option<St
             sessions.insert(sid.clone(), csrf.clone());
         }
         let cookie_hdr = format!(
-            "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+            "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800\r\n",
             SESSION_COOKIE_NAME, sid
         );
         return (csrf, Some(cookie_hdr));

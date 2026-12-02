@@ -855,7 +855,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
 <header>
   <div class="brand">
-    <img src="/logo.png" alt="Agent Octopus" style="width: 44px; height: 44px; border-radius: 8px; border: 1.5px solid #38bdf8; box-shadow: 0 0 14px rgba(56, 189, 248, 0.45); object-fit: cover;" onerror="this.style.display='none'; document.getElementById('brand-icon-fallback').style.display='flex';" />
+    <img src="/logo.png" alt="Agent Octopus" style="width: 44px; height: 44px; border-radius: 8px; border: 1.5px solid #38bdf8; box-shadow: 0 0 14px rgba(56, 189, 248, 0.45); object-fit: cover;" onerror="this.onerror=null; this.style.display='none'; document.getElementById('brand-icon-fallback').style.display='flex';" />
     <div class="brand-icon" id="brand-icon-fallback" style="display: none;">🐙</div>
     <div class="brand-title">
       <h1>Agent Octopus</h1>
@@ -924,7 +924,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="nav-tab" onclick="switchTab('dream-rsi-view')">💭 Open Dream-RSI (Arm 110)</div>
   <div class="nav-tab" onclick="switchTab('harness2-view')">🕸️ Harness² (Arm 111)</div>
   <div class="nav-tab" onclick="switchTab('agentmesh-runtime')">🌐 AgentMesh &amp; Wasm Sandbox</div>
-  <div class="nav-tab" onclick="switchTab('siquery-console')">📊 Siquery SQL Console (Tab 18)</div>
+  <div class="nav-tab" onclick="switchTab('siquery-console')">📊 Siquery SQL Console</div>
   <div class="nav-tab" onclick="switchTab('user-guide')">📖 Docs &amp; Integration Guide</div>
 </nav>
 
@@ -2121,8 +2121,8 @@ forbid (
           Demonstrates per-arm isolation and execution epoch invalidation. When Arm 17 is severed at Gen 8, autotomy rebirth advances it to Gen 9. Any subsequent attempt to present a stale Gen 8 credential is mathematically and independently denied.
         </div>
         <div style="display: flex; gap: 1rem; align-items: center; margin-bottom: 1rem; background: rgba(15, 23, 42, 0.6); padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--card-border);">
-          <div><strong>Active Generation:</strong> <span id="sim-arm-17-gen" class="badge" style="background: #3b82f6; color: white;">Gen 8</span></div>
-          <div><strong>Status:</strong> <span id="sim-arm-17-status" class="badge badge-success">ACTIVE &amp; CONTAINED</span></div>
+          <div><strong>Active Generation:</strong> <span id="sim-arm-17-gen" class="badge" style="background: #3b82f6; color: white;">Gen 1</span></div>
+          <div><strong>Status:</strong> <span id="sim-arm-17-status" class="badge badge-success" style="color: #ffffff; font-weight: 700;">ACTIVE &amp; CONTAINED</span></div>
           <div><strong>Memory Clamp:</strong> <code style="color: #38bdf8;">64 MB Clamped</code></div>
         </div>
         <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 1rem;">
@@ -2130,10 +2130,10 @@ forbid (
             ⚡ Sever Arm 17 (Kill Switch)
           </button>
           <button class="btn btn-success" onclick="triggerRegenerateArm(17)" style="font-size: 0.8rem; padding: 0.45rem 0.85rem;">
-            🔄 Regenerate Arm 17 (Advance Epoch to Gen 9)
+            🔄 Regenerate Arm 17 (Advance Epoch)
           </button>
-          <button class="btn btn-secondary" onclick="triggerStaleReplay(17, 8)" style="font-size: 0.8rem; padding: 0.45rem 0.85rem; border: 1px solid #f59e0b; color: #fbbf24;">
-            🧪 Replay Stale Gen 8 Token
+          <button class="btn btn-secondary" onclick="triggerStaleReplay(17, 1)" style="font-size: 0.8rem; padding: 0.45rem 0.85rem; border: 1px solid #f59e0b; color: #fbbf24;">
+            🧪 Replay Stale Token
           </button>
         </div>
         <div style="font-size: 0.75rem; text-transform: uppercase; color: #94a3b8; margin-bottom: 0.35rem;">Real-Time Simulator Telemetry:</div>
@@ -2150,8 +2150,8 @@ forbid (
           Simulates catastrophic supervisor failure, binary tampering, or zombie worker overrun. Ring 4 independently intervenes to lock down the entire swarm fail-closed and reconcile external state before safe recovery.
         </div>
         <div style="margin-bottom: 0.75rem;">
-          <label style="font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; display: block; margin-bottom: 0.25rem;">Administrative Bearer Token (Authenticated Control-Plane):</label>
-          <input type="password" id="sentinel-admin-bearer-token" value="AGY_AUTHORITATIVE_SENTINEL_ADMIN_KEY_2026" style="font-family: monospace; font-size: 0.8rem;" />
+          <label style="font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; display: block; margin-bottom: 0.25rem;">Administrative Bearer Token (Optional SENTINEL_ADMIN_KEY Override):</label>
+          <input type="password" id="sentinel-admin-bearer-token" value="" placeholder="Uses authenticated operator session automatically (or enter SENTINEL_ADMIN_KEY)" style="font-family: monospace; font-size: 0.8rem;" />
         </div>
         <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 1rem;">
           <button class="btn btn-danger" onclick="triggerSentinelBreach('supervisor_timeout')" style="font-size: 0.8rem; padding: 0.45rem 0.85rem;">
@@ -2281,7 +2281,7 @@ forbid (
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1.5rem; margin-bottom: 1.5rem; align-items: start;">
             <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 0.5rem; padding: 1rem; text-align: center;">
               <h4 style="color: var(--success); font-size: 0.95rem; margin-bottom: 0.75rem;">1. Decentralized Containment Ring</h4>
-              <img src="/breakout_containment_architecture.png" alt="Agent Octopus Containment Ring Architecture" style="width: 100%; max-width: 440px; border-radius: 8px; border: 1px solid rgba(16, 185, 129, 0.4); box-shadow: 0 0 20px rgba(16, 185, 129, 0.2);" onerror="this.src='/assets/breakout_containment_architecture.png'" />
+              <img src="/breakout_containment_architecture.png" alt="Agent Octopus Containment Ring Architecture" style="width: 100%; max-width: 440px; border-radius: 8px; border: 1px solid rgba(16, 185, 129, 0.4); box-shadow: 0 0 20px rgba(16, 185, 129, 0.2);" onerror="this.onerror=null; this.style.display='none';" />
               <p style="color: var(--text-muted); font-size: 0.8rem; margin-top: 0.75rem; text-align: left; line-height: 1.5;">
                 <strong>OCTOPUS Central Brain:</strong> Coordinates strategic intent without holding ambient write, network, or execution authority.<br>
                 <strong>8 Isolated Arms:</strong> Compartmentalized execution bounded by Wasmtime fuel meters, AppContainer isolation, and Windows Job Object 64MB clamps.<br>
@@ -2291,7 +2291,7 @@ forbid (
             </div>
             <div style="background: rgba(30, 41, 59, 0.6); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 0.5rem; padding: 1rem; text-align: center;">
               <h4 style="color: var(--accent-cyan); font-size: 0.95rem; margin-bottom: 0.75rem;">2. Compromised Arm Containment Flow</h4>
-              <img src="/compromised_arm_containment_flow.png" alt="Compromised Arm Containment Flow" style="width: 100%; max-width: 400px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.4); box-shadow: 0 0 20px rgba(56, 189, 248, 0.2);" onerror="this.src='/assets/compromised_arm_containment_flow.png'" />
+              <img src="/compromised_arm_containment_flow.png" alt="Compromised Arm Containment Flow" style="width: 100%; max-width: 400px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.4); box-shadow: 0 0 20px rgba(56, 189, 248, 0.2);" onerror="this.onerror=null; this.style.display='none';" />
               <p style="color: var(--text-muted); font-size: 0.8rem; margin-top: 0.75rem; text-align: left; line-height: 1.5;">
                 <strong>Step 1: Attacker controls reasoning:</strong> Model is hijacked via prompt injection or jailbreak.<br>
                 <strong>Step 2: OS Sandbox &amp; Capability Gate:</strong> Trapped with zero ambient authority, no raw socket access, and no child processes.<br>
@@ -4168,7 +4168,7 @@ with urllib.request.urlopen(req) as resp:
           <div>
             <h2 style="margin: 0; font-size: 1.15rem; font-weight: 800; color: #7dd3fc; letter-spacing: 0.5px;">🕸️ GOOGLE RESEARCH HARNESS² RECURSIVE AGENT HARNESSING (ARM #111)</h2>
             <div style="font-size: 0.8rem; color: #cbd5e1; margin-top: 0.2rem;">
-              Two-level recursive agent harnessing (<em>arXiv:2610.14224</em>): Task-Level Propose–Probe–Compose over 8 editable components (<code>c1..c8</code>) with exact budget identity ($R=4k$ rollouts, $P=3k$ improvement stages) and Harnessing-Level Experience Library $\mathcal{R}$ accumulation.
+              Two-level recursive agent harnessing (<em>arXiv:2610.14224</em>): Task-Level Propose–Probe–Compose over 8 editable components (<code>c1..c8</code>) with exact budget identity (<em>R</em> = 4<em>k</em> rollouts, <em>P</em> = 3<em>k</em> improvement stages) and Harnessing-Level Experience Library ℛ accumulation.
             </div>
           </div>
         </div>
@@ -4260,7 +4260,7 @@ with urllib.request.urlopen(req) as resp:
       <!-- PANEL 2: 8 EDITABLE HARNESS COMPONENTS & EXPERIENCE LIBRARY R -->
       <div class="card">
         <div class="card-header" style="border-bottom: 1px solid #334155; padding-bottom: 0.5rem; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center;">
-          <h3 style="margin: 0; font-size: 1rem; color: #34d399;">📚 Persistent Experience Library &mathcal;R; &amp; 8 Surfaces (c1..c8)</h3>
+          <h3 style="margin: 0; font-size: 1rem; color: #34d399;">📚 Persistent Experience Library ℛ &amp; 8 Surfaces (c1..c8)</h3>
           <span class="badge" style="background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid #059669;">always_on_max &le; 24,000 chars</span>
         </div>
         <p style="font-size: 0.78rem; color: #94a3b8; margin-top: 0;">
@@ -4949,7 +4949,7 @@ with urllib.request.urlopen(req) as resp:
         <span class="breadcrumb-separator">›</span>
         <span class="breadcrumb-link" style="cursor: default; pointer-events: none;">Host Discovery &amp; EDR</span>
         <span class="breadcrumb-separator">›</span>
-        <span class="breadcrumb-current"><span>📊</span> Siquery SQL Console (Tab 18)</span>
+        <span class="breadcrumb-current"><span>📊</span> Siquery SQL Console</span>
       </div>
       <div class="breadcrumb-meta">
         <span class="breadcrumb-badge">🛡️ 41 Relational Tables</span>
@@ -5144,14 +5144,38 @@ with urllib.request.urlopen(req) as resp:
     }
   }
 
-  function switchTab(tabId) {
+  let isPageUnloading = false;
+  let activeTabId = 'test-runner';
+  let sessionTerminalLines = [];
+  let sessionTableRows = [];
+  let lastBendEvalResult = null;
+  let lastProgressStatusHtml = '';
+  let lastProgressPct = '0%';
+  let lastProgressWidth = '0%';
+  let lastElapsedText = '0.0s';
+
+  function switchTab(tabId, opts) {
     try {
+      const options = opts || {};
+      const targetTab = document.getElementById(tabId);
+      if (!targetTab) return;
+      activeTabId = tabId;
       document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
       document.querySelectorAll('.nav-tab').forEach(t => t.classList.remove('active'));
-      const targetTab = document.getElementById(tabId);
-      if (targetTab) {
-        targetTab.classList.add('active');
+      targetTab.classList.add('active');
+      if (!options.skipScroll) {
         window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      if (!options.skipHistory && window.history && typeof window.history.replaceState === 'function') {
+        try {
+          const desiredHash = '#' + encodeURIComponent(tabId);
+          if (window.location.hash !== desiredHash) {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search + desiredHash);
+          }
+        } catch (_) {}
+      }
+      if (typeof scheduleSaveUiSession === 'function') {
+        scheduleSaveUiSession(true);
       }
       document.querySelectorAll('.nav-tab').forEach(t => {
         const onclickAttr = t.getAttribute('onclick') || '';
@@ -5176,8 +5200,11 @@ with urllib.request.urlopen(req) as resp:
       } else if (tabId === 'containment-rings') {
         fetchContainmentRings(true);
       } else if (tabId === 'cedar-sandbox') {
+        loadDogwoodPresets();
         fetchDogwoodTrace();
         loadEgressDomains();
+      } else if (tabId === 'swarm-status') {
+        fetchGovernorStatus();
       } else if (tabId === 'protocol-research') {
         fetchProtocolResearchData(true);
       } else if (tabId === 'pqc-attestation') {
@@ -5210,7 +5237,7 @@ with urllib.request.urlopen(req) as resp:
     }
   }
 
-  function appendTerminal(text, type = 'info') {
+  function appendTerminal(text, type = 'info', skipPersist = false) {
     try {
       const term = document.getElementById('terminal');
       if (!term) return;
@@ -5219,6 +5246,15 @@ with urllib.request.urlopen(req) as resp:
       line.textContent = text;
       term.appendChild(line);
       term.scrollTop = term.scrollHeight;
+      if (!skipPersist) {
+        sessionTerminalLines.push({ text: String(text), type: String(type || 'info') });
+        if (sessionTerminalLines.length > 300) {
+          sessionTerminalLines = sessionTerminalLines.slice(-300);
+        }
+        if (typeof scheduleSaveUiSession === 'function') {
+          scheduleSaveUiSession(false);
+        }
+      }
     } catch (e) {
       console.error('appendTerminal error:', e);
     }
@@ -5228,6 +5264,10 @@ with urllib.request.urlopen(req) as resp:
     try {
       const term = document.getElementById('terminal');
       if (term) term.innerHTML = '';
+      sessionTerminalLines = [];
+      if (typeof scheduleSaveUiSession === 'function') {
+        scheduleSaveUiSession(true);
+      }
     } catch (e) {
       console.error('clearTerminal error:', e);
     }
@@ -5476,6 +5516,10 @@ with urllib.request.urlopen(req) as resp:
       passedCount = 0;
       failedCount = 0;
       totalCount = 0;
+      sessionTableRows = [];
+      lastProgressPct = '0%';
+      lastProgressWidth = '0%';
+      lastElapsedText = '0.0s';
       document.getElementById('stat-passed').textContent = '0';
       document.getElementById('stat-failed').textContent = '0';
       document.getElementById('stat-total').textContent = '0';
@@ -5487,6 +5531,7 @@ with urllib.request.urlopen(req) as resp:
       const pStatus = document.getElementById('progress-status');
       if (pStatus) {
         pStatus.innerHTML = `🔄 <span style="color: #38bdf8; font-weight: 700;">Checking for updated test suites, PyRIT AI engine &amp; tools...</span>`;
+        lastProgressStatusHtml = pStatus.innerHTML;
       }
 
       document.getElementById('test-table-body').innerHTML = '';
@@ -5496,8 +5541,13 @@ with urllib.request.urlopen(req) as resp:
       startTime = Date.now();
       timerInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-        document.getElementById('stat-time').textContent = `${elapsed}s`;
+        lastElapsedText = `${elapsed}s`;
+        document.getElementById('stat-time').textContent = lastElapsedText;
       }, 100);
+
+      if (typeof scheduleSaveUiSession === 'function') {
+        scheduleSaveUiSession(true);
+      }
 
       const sseUrl = `/api/test-stream?suite=${encodeURIComponent(suiteName)}`;
       activeEventSource = new EventSource(sseUrl);
@@ -5512,6 +5562,9 @@ with urllib.request.urlopen(req) as resp:
       };
 
       activeEventSource.onerror = async function() {
+        if (isPageUnloading) {
+          return;
+        }
         if (!completedNormally) {
           if (activeEventSource) {
             activeEventSource.close();
@@ -5637,24 +5690,29 @@ with urllib.request.urlopen(req) as resp:
 
         const estTotal = Math.max(data.suite_total || 140, totalCount);
         const pct = Math.min(100, Math.round((totalCount / estTotal) * 100));
+        lastProgressWidth = `${pct}%`;
+        lastProgressPct = `${pct}%`;
         const pBar = document.getElementById('progress-bar');
         if (pBar) {
           pBar.style.background = '';
-          pBar.style.width = `${pct}%`;
+          pBar.style.width = lastProgressWidth;
         }
         const pPct = document.getElementById('progress-percent');
-        if (pPct) pPct.textContent = `${pct}%`;
+        if (pPct) pPct.textContent = lastProgressPct;
 
         const pStatus = document.getElementById('progress-status');
         if (pStatus) {
           const sLabel = currentRunningSuite === 'all' ? 'ALL TESTS' : (currentRunningSuite || 'Tests');
           pStatus.innerHTML = `⚡ <strong>Dynamic Test Execution [${escapeHtml(sLabel)}]:</strong> <span style="color: var(--success); font-weight: 700;">${passedCount} passed</span>, <span style="color: ${failedCount > 0 ? 'var(--danger)' : 'var(--text-muted)'}; font-weight: 700;">${failedCount} failed</span> (${totalCount} / ${estTotal} evaluated)`;
+          lastProgressStatusHtml = pStatus.innerHTML;
         }
 
         addTableRow(data.name, data.suite, data.status);
       } else if (data.type === 'complete') {
         completedNormally = true;
         appendTerminal(`[COMPLETE] Test run finished: ${data.passed} passed, ${data.failed} failed.`, data.failed > 0 ? 'fail' : 'ok');
+        lastProgressWidth = '100%';
+        lastProgressPct = '100%';
         const pBar = document.getElementById('progress-bar');
         if (pBar) {
           pBar.style.background = '';
@@ -5665,6 +5723,7 @@ with urllib.request.urlopen(req) as resp:
         const pStatus = document.getElementById('progress-status');
         if (pStatus) {
           pStatus.innerHTML = `✅ <strong>Dynamic Execution Complete:</strong> <span style="color: var(--success); font-weight: 700;">${data.passed} passed, ${data.failed} failed (100% Evaluated)</span>`;
+          lastProgressStatusHtml = pStatus.innerHTML;
         }
         finishRun();
       }
@@ -5677,7 +5736,7 @@ with urllib.request.urlopen(req) as resp:
     }
   }
 
-  function addTableRow(name, suite, status) {
+  function addTableRow(name, suite, status, skipPersist = false) {
     try {
       const tbody = document.getElementById('test-table-body');
       if (!tbody) return;
@@ -5695,6 +5754,19 @@ with urllib.request.urlopen(req) as resp:
       }
       const sumEl = document.getElementById('test-table-summary');
       if (sumEl) sumEl.textContent = `${totalCount} tests recorded`;
+      if (!skipPersist) {
+        sessionTableRows.push({
+          name: String(name || ''),
+          suite: String(suite || 'integration'),
+          status: String(status || 'unknown')
+        });
+        if (sessionTableRows.length > 200) {
+          sessionTableRows = sessionTableRows.slice(-200);
+        }
+        if (typeof scheduleSaveUiSession === 'function') {
+          scheduleSaveUiSession(false);
+        }
+      }
     } catch (err) {
       console.error('addTableRow error:', err);
     }
@@ -5739,6 +5811,9 @@ with urllib.request.urlopen(req) as resp:
       }
       if (currentRunningSuite === 'bend_proof_gate_tests') {
         loadBendStatus();
+      }
+      if (typeof scheduleSaveUiSession === 'function') {
+        scheduleSaveUiSession(true);
       }
     } catch (err) {
       console.error('finishRun error:', err);
@@ -6248,8 +6323,12 @@ with urllib.request.urlopen(req) as resp:
     }, 1200);
   }
 
-  // Poll live test events every 750ms
-  setInterval(pollLiveTests, 750);
+  // Poll live test events only when the Test Runner tab is active & visible
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && activeTabId === 'test-runner') {
+      pollLiveTests();
+    }
+  }, 1500);
 
   function exportTerminalOutput() {
     try {
@@ -6877,7 +6956,11 @@ with urllib.request.urlopen(req) as resp:
         fetchRlDefenseStatus();
         fetchOtelSpans();
         if (!silent) {
-          appendTerminal(`[RL CONTINUOUS DEFENSE] Cycle #${report.cycle_id} executed: ${report.passed_invariants}/${report.total_probes} probes passed. Posture: ${report.epsilon_after_cycle < 0.1 ? 'CONVERGED' : 'CALIBRATING'}`, 'ok');
+          if (report.enabled === false) {
+            appendTerminal(`[DETERMINISTIC BOUNDARY] ${report.message || 'D3QN optional advisory is disabled by default; 100% deterministic Cedar/Wasmtime/Bend/RT-ASP containment is active.'}`, 'info');
+          } else {
+            appendTerminal(`[RL CONTINUOUS DEFENSE] Cycle #${report.cycle_id} executed: ${report.passed_invariants}/${report.total_probes} probes passed. Posture: ${report.epsilon_after_cycle < 0.1 ? 'CONVERGED' : 'CALIBRATING'}`, 'ok');
+          }
         }
       } else {
         let errDetails = `HTTP ${res.status}`;
@@ -7535,25 +7618,34 @@ with urllib.request.urlopen(req) as resp:
         const elCrashes = document.getElementById('fuzz-stat-crashes');
         const elHangs = document.getElementById('fuzz-stat-hangs');
 
-        if (elExecs) elExecs.textContent = (data.total_executions || 0).toLocaleString();
-        if (elRate) elRate.textContent = (data.executions_per_sec || 0).toFixed(1);
-        if (elCorpus) elCorpus.textContent = (data.corpus_entries_count || 0).toLocaleString();
-        if (elCrashes) elCrashes.textContent = data.panics_contained_count || 0;
-        if (elHangs) elHangs.textContent = data.hangs_mitigated_count || 0;
+        const execRate = Number(data.execs_per_sec ?? data.executions_per_sec ?? 0);
+        const corpusCount = Number(data.total_corpus_entries ?? data.corpus_entries_count ?? 0);
+        const crashesCount = Number(data.crashes_prevented ?? data.panics_contained_count ?? 0);
+        const hangsCount = Number(data.hangs_intercepted ?? data.hangs_mitigated_count ?? 0);
+
+        if (elExecs) elExecs.textContent = Number(data.total_executions || 0).toLocaleString();
+        if (elRate) elRate.textContent = execRate.toFixed(1);
+        if (elCorpus) elCorpus.textContent = corpusCount.toLocaleString();
+        if (elCrashes) elCrashes.textContent = String(crashesCount);
+        if (elHangs) elHangs.textContent = String(hangsCount);
 
         const tbody = document.getElementById('fuzz-targets-tbody');
-        if (tbody && data.targets && data.targets.length > 0) {
+        if (tbody && Array.isArray(data.targets) && data.targets.length > 0) {
           tbody.innerHTML = data.targets.map(t => {
-            const isContained = t.containment_status.includes('ACTIVE') || t.containment_status.includes('CONTAINED');
+            const targetName = t.target_name || t.target_id || 'target';
+            const statusText = String(t.last_status || t.containment_status || 'ACTIVE & CONTAINED');
+            const corpusVal = Number(t.corpus_entries ?? t.corpus_size ?? 0);
+            const latencyVal = Number(t.avg_duration_micros ?? t.avg_latency_micros ?? 0);
+            const isContained = statusText.toUpperCase().includes('ACTIVE') || statusText.toUpperCase().includes('CONTAINED') || statusText.toUpperCase().includes('CLEAN') || statusText.toUpperCase().includes('OK');
             const badgeClass = isContained ? 'badge-success' : 'badge-danger';
             return `
               <tr>
-                <td style="font-family: monospace; font-weight: 700; color: #38bdf8;">${escapeHtml(t.target_id)}</td>
-                <td style="font-size: 0.82rem; color: #cbd5e1;">${escapeHtml(t.description)}</td>
-                <td style="font-family: monospace; font-size: 0.82rem;">${(t.executions || 0).toLocaleString()}</td>
-                <td style="font-family: monospace; font-size: 0.82rem;">${t.corpus_size || 0}</td>
-                <td><span class="badge ${badgeClass}">${escapeHtml(t.containment_status)}</span></td>
-                <td style="font-family: monospace; font-size: 0.82rem; color: #94a3b8;">${(t.avg_latency_micros || 0).toFixed(1)} &mu;s</td>
+                <td style="font-family: monospace; font-weight: 700; color: #38bdf8;">${escapeHtml(targetName)}</td>
+                <td style="font-size: 0.82rem; color: #cbd5e1;">${escapeHtml(t.description || '')}</td>
+                <td style="font-family: monospace; font-size: 0.82rem;">${Number(t.executions || 0).toLocaleString()}</td>
+                <td style="font-family: monospace; font-size: 0.82rem;">${corpusVal}</td>
+                <td><span class="badge ${badgeClass}">${escapeHtml(statusText)}</span></td>
+                <td style="font-family: monospace; font-size: 0.82rem; color: #94a3b8;">${latencyVal.toFixed(1)} &mu;s</td>
               </tr>
             `;
           }).join('');
@@ -7622,16 +7714,20 @@ with urllib.request.urlopen(req) as resp:
         const elHealth = document.getElementById('osv-stat-health');
         const elBadge = document.getElementById('osv-posture-badge');
 
-        if (elDeps) elDeps.textContent = (data.pinned_dependencies_scanned || 342).toLocaleString();
-        if (elVulns) elVulns.textContent = data.known_vulnerabilities_detected || 0;
-        if (elHealth) elHealth.textContent = (data.supply_chain_health_score !== undefined ? data.supply_chain_health_score.toFixed(1) : '100.0') + '%';
+        const depsScanned = Number(data.total_dependencies_scanned ?? data.pinned_dependencies_scanned ?? 0);
+        const vulnsFound = Number(data.vulnerabilities_detected ?? data.known_vulnerabilities_detected ?? 0);
+        const healthPct = Number(data.health_score_pct ?? data.supply_chain_health_score ?? 100);
+
+        if (elDeps) elDeps.textContent = depsScanned.toLocaleString();
+        if (elVulns) elVulns.textContent = String(vulnsFound);
+        if (elHealth) elHealth.textContent = healthPct.toFixed(1) + '%';
         if (elBadge) {
-          if (data.known_vulnerabilities_detected === 0) {
+          if (vulnsFound === 0) {
             elBadge.className = 'badge badge-success';
             elBadge.textContent = '● 0 KNOWN CVEs DETECTED (SECURE PINNED)';
           } else {
             elBadge.className = 'badge badge-danger';
-            elBadge.textContent = `⚠️ ${data.known_vulnerabilities_detected} VULNERABILITIES FLAGGED`;
+            elBadge.textContent = `⚠️ ${vulnsFound} VULNERABILITIES FLAGGED`;
           }
         }
       }
@@ -7665,8 +7761,10 @@ with urllib.request.urlopen(req) as resp:
       const res = await fetch('/api/osv-scanner/scan-now', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        totalCount += (data.pinned_dependencies_scanned || 342);
-        passedCount += (data.pinned_dependencies_scanned || 342);
+        const depsScanned = Number(data.total_dependencies_scanned ?? data.pinned_dependencies_scanned ?? 0);
+        const healthPct = Number(data.health_score_pct ?? data.supply_chain_health_score ?? 100);
+        totalCount += depsScanned;
+        passedCount += depsScanned;
         const statTotal = document.getElementById('stat-total');
         const statPassed = document.getElementById('stat-passed');
         if (statTotal) statTotal.textContent = totalCount;
@@ -7675,9 +7773,9 @@ with urllib.request.urlopen(req) as resp:
         if (pBar) pBar.style.width = '100%';
         if (pPct) pPct.textContent = '100%';
         if (pStatus) {
-          pStatus.innerHTML = `✅ <strong>Google OSV-Scanner Complete:</strong> <span style="color: var(--success); font-weight: 700;">${data.pinned_dependencies_scanned} dependencies verified (Supply Chain Health: ${data.supply_chain_health_score.toFixed(1)}%)</span>`;
+          pStatus.innerHTML = `✅ <strong>Google OSV-Scanner Complete:</strong> <span style="color: var(--success); font-weight: 700;">${depsScanned} dependencies verified (Supply Chain Health: ${healthPct.toFixed(1)}%)</span>`;
         }
-        appendTerminal(`[OSV-SCANNER] Verified ${data.pinned_dependencies_scanned} dependencies: Supply chain health score: ${data.supply_chain_health_score.toFixed(1)}%`, 'success');
+        appendTerminal(`[OSV-SCANNER] Verified ${depsScanned} dependencies: Supply chain health score: ${healthPct.toFixed(1)}%`, 'success');
         fetchOsvStatus(false);
       }
     } catch (err) {
@@ -7941,10 +8039,12 @@ with urllib.request.urlopen(req) as resp:
             statusEl.textContent = 'SEVERED (JOB OBJECT TERMINATED)';
             statusEl.className = 'badge badge-danger';
             statusEl.style.background = '#ef4444';
+            statusEl.style.color = '#ffffff';
           } else {
             statusEl.textContent = 'ACTIVE & CONTAINED';
             statusEl.className = 'badge badge-success';
             statusEl.style.background = '#10b981';
+            statusEl.style.color = '#ffffff';
           }
         }
       }
@@ -8144,7 +8244,10 @@ with urllib.request.urlopen(req) as resp:
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ reason: 'Admin verified recovery and state reconciliation via web console' })
+        body: JSON.stringify({
+          recovery_token: token || 'authenticated-operator-session',
+          reason: 'Admin verified recovery and state reconciliation via web console'
+        })
       });
       const data = await res.json();
       if (!res.ok || data.error) throw new Error(data.message || `Recovery failed (${res.status})`);
@@ -8242,10 +8345,12 @@ with urllib.request.urlopen(req) as resp:
       const res = await fetchWithTimeout('/api/protocol-research/sync-rfc', { method: 'POST' }, 10000);
       const data = await res.json();
       if (res.ok) {
+        const totalRfcs = Number(data.total_rfcs_in_db ?? data.total_discovered_rfcs ?? 0);
+        const fragsStored = Number(data.fragments_indexed ?? data.fragments_stored ?? 0);
         if (logBox) {
-          logBox.textContent = `[RFC Index Sync Completed]: Status=${data.status}, Source=${data.source}, Total Synced=${data.total_discovered_rfcs}, Micro-Fragments Stored=${data.fragments_stored}.`;
+          logBox.textContent = `[RFC Index Sync Completed]: Status=${data.status || 'OK'}, Source=${data.source || 'RFC Editor'}, Total Synced=${totalRfcs}, Micro-Fragments Stored=${fragsStored}.`;
         }
-        showDiagnosticToast({ status: 'RFC_SYNC_SUCCESS', message: `RFC Knowledge Base synced (${data.total_discovered_rfcs} RFCs discovered).` });
+        showDiagnosticToast({ status: 'RFC_SYNC_SUCCESS', message: `RFC Knowledge Base synced (${totalRfcs} RFCs indexed, ${fragsStored} fragments).` });
         fetchProtocolResearchData(false);
       } else {
         throw new Error(data.message || JSON.stringify(data));
@@ -8283,15 +8388,17 @@ with urllib.request.urlopen(req) as resp:
       }, 8000);
       const data = await res.json();
       if (res.ok) {
+        const verdictStatus = data.finding_status || data.status || 'EVALUATED';
+        const wireResp = data.raw_response || data.wire_response || 'No response returned (Connection closed/rejected as expected)';
         if (resultBox) {
           resultBox.innerHTML = `
-            <div style="color: #34d399; font-weight: 600;">Verdict: ${escapeHtml(data.status || 'OK')}</div>
+            <div style="color: #34d399; font-weight: 600;">Verdict: ${escapeHtml(verdictStatus)}</div>
             <div style="color: #38bdf8;">Transport Outcome: ${escapeHtml(JSON.stringify(data.transport_outcome || {}))}</div>
             <div style="color: #94a3b8; margin-top: 4px;">Observed Response Preview:</div>
-            <pre style="margin: 4px 0 0 0; background: #0b1120; padding: 4px; border-radius: 4px; max-height: 80px; overflow-y: auto;">${escapeHtml(data.wire_response || 'No response returned (Connection closed/rejected as expected)')}</pre>
+            <pre style="margin: 4px 0 0 0; background: #0b1120; padding: 4px; border-radius: 4px; max-height: 80px; overflow-y: auto;">${escapeHtml(wireResp)}</pre>
           `;
         }
-        showDiagnosticToast({ status: 'PROBE_EVAL_COMPLETE', message: `Probe evaluated. Status: ${data.status}` });
+        showDiagnosticToast({ status: 'PROBE_EVAL_COMPLETE', message: `Probe evaluated. Status: ${verdictStatus}` });
         fetchProtocolResearchData(true);
       } else {
         throw new Error(data.message || JSON.stringify(data));
@@ -8314,15 +8421,21 @@ with urllib.request.urlopen(req) as resp:
     try {
       if (btn) btn.disabled = true;
       if (resultBox) resultBox.textContent = '[Arm 106 Handoff]: Executing differential cross-validation across parallel parser engines...';
+      const tsHex = Date.now().toString(16);
       const payload = {
-        finding_id: "finding-handoff-" + Date.now().toString(16),
-        probe_id: "probe-handoff-" + Date.now().toString(16),
-        target_host: host,
-        target_port: port,
-        raw_probe: raw,
-        observed_anomaly: "Observed state discrepancy or response divergence",
-        hypothesis: "Autonomous protocol research discovery requiring differential confirmation",
-        rfc_context: "RFC 9112 / RFC 7230 Canonical Parsing Spec"
+        handoff_id: "handoff-ui-" + tsHex,
+        finding_id: "finding-handoff-" + tsHex,
+        candidate_probe: {
+          id: "probe-handoff-" + tsHex,
+          rfc_number: 9112,
+          raw_request: raw || "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+          mutation_type: "UI_DIFFERENTIAL_HANDOFF",
+          hypothesis: "Autonomous protocol research discovery requiring differential confirmation",
+          status: "Candidate"
+        },
+        preliminary_tier: "HeuristicAnomaly",
+        requires_independent_reproduction: true,
+        target_endpoints: [`${host}:${port}`]
       };
       const res = await fetchWithTimeout('/api/protocol-research/validate-arm106', {
         method: 'POST',
@@ -8331,12 +8444,15 @@ with urllib.request.urlopen(req) as resp:
       }, 8000);
       const data = await res.json();
       if (res.ok) {
+        const diffAction = data.action || data.differential_action || 'QUARANTINE';
+        const diffVerdict = data.primary_verdict || data.consensus || 'DIVERGENCE_VERIFIED';
+        const diffVector = data.divergence_vector || data.proposed_rule || '--';
         if (resultBox) {
           resultBox.innerHTML = `
             <div style="color: #a855f7; font-weight: 600;">Arm 106 Differential Cross-Validation:</div>
-            <div style="color: #38bdf8;">Differential Action: ${escapeHtml(data.differential_action || 'QUARANTINE')}</div>
-            <div style="color: #34d399;">Consensus: ${escapeHtml(data.consensus || 'DIVERGENCE_VERIFIED')}</div>
-            <div style="color: #cbd5e1; margin-top: 4px;">Proposed Rule: ${escapeHtml(data.proposed_rule || '--')}</div>
+            <div style="color: #38bdf8;">Differential Action: ${escapeHtml(typeof diffAction === 'object' ? JSON.stringify(diffAction) : String(diffAction))}</div>
+            <div style="color: #34d399;">Primary Verdict: ${escapeHtml(String(diffVerdict))}</div>
+            <div style="color: #cbd5e1; margin-top: 4px;">Divergence Vector: ${escapeHtml(typeof diffVector === 'object' ? JSON.stringify(diffVector) : String(diffVector))}</div>
           `;
         }
         showDiagnosticToast({ status: 'ARM106_VALIDATED', message: 'Arm 106 differential cross-validation succeeded.' });
@@ -9480,39 +9596,27 @@ def exfiltrate_credentials():
     });
   }
 
-  // Initial load
+  // Initial load: only Tab 1 & header status endpoints eagerly (secondary tabs load immediately on switchTab)
   fetchKillSwitchStatus();
-  loadUniversalProtocolCatalog();
-  fetchAuditLog();
-  fetchUnifiedRuntimeActivity();
-  loadEgressDomains();
-  loadDogwoodPresets();
-  fetchDogwoodTrace();
   fetchRlDefenseStatus();
-  fetchGovernorStatus();
-  fetchRaspData();
   fetchAtlasStatus();
-  fetchOssFuzzStatus();
-  fetchOsvStatus();
-  fetchContainmentRings();
-  loadPqcStatus();
-  fetchProtocolResearchData(true);
-  fetchEvolutionData(true);
-  fetchDreamRsiData(true);
-  fetchHarness2Data(true);
   applyEvolutionPreset('safe_permutator');
-  setInterval(() => { if (!runtimeFeedPaused) fetchUnifiedRuntimeActivity(false); }, 2000);
-  setInterval(fetchRaspData, 2500);
-  setInterval(fetchOssFuzzStatus, 3000);
-  setInterval(fetchOsvStatus, 8000);
-  setInterval(fetchAtlasStatus, 15000);
-  setInterval(fetchContainmentRings, 4000);
-  setInterval(loadPqcStatus, 5000);
-  setInterval(() => fetchProtocolResearchData(true), 6000);
-  setInterval(fetchEvolutionData, 5000);
-  setInterval(fetchDreamRsiData, 5000);
-  setInterval(fetchHarness2Data, 5000);
-  setInterval(fetchKillSwitchStatus, 3000);
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && activeTabId === 'runtime-feed' && !runtimeFeedPaused) {
+      fetchUnifiedRuntimeActivity(false);
+    }
+  }, 2000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'rasp-shield') fetchRaspData(); }, 2500);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'fuzz-supply-chain') fetchOssFuzzStatus(); }, 3000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'fuzz-supply-chain') fetchOsvStatus(); }, 8000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'test-runner') fetchAtlasStatus(); }, 15000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'containment-rings') fetchContainmentRings(); }, 4000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'pqc-attestation') loadPqcStatus(); }, 5000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'protocol-research') fetchProtocolResearchData(true); }, 6000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'openevolve-view') fetchEvolutionData(); }, 5000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'dream-rsi-view') fetchDreamRsiData(); }, 5000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'harness2-view') fetchHarness2Data(); }, 5000);
+  setInterval(() => { if (document.visibilityState === 'visible') fetchKillSwitchStatus(); }, 5000);
   // =========================================================================
   // TAB 17: GOOGLE AGENTMESH X WASMTIME V49.0.4 SANDBOX RUNTIME FUNCTIONS
   // =========================================================================
@@ -9814,8 +9918,11 @@ def exfiltrate_credentials():
     }
   }
 
-  fetchAgentMeshStatus(false);
-  setInterval(() => fetchAgentMeshStatus(false), 4000);
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && activeTabId === 'agentmesh-runtime') {
+      fetchAgentMeshStatus(false);
+    }
+  }, 4000);
 
   // URL query parameter auto-navigation (?tab=agentmesh-runtime&demo=allowed|denied|killswitch)
   (async function initUrlTabRouting() {
@@ -11329,6 +11436,9 @@ def exfiltrate_credentials():
       promptEl.value = '';
       actionEl.value = 'WalletTransfer';
     }
+    if (typeof scheduleSaveUiSession === 'function') {
+      scheduleSaveUiSession(true);
+    }
   }
 
   function renderBendEvaluateResult(data) {
@@ -11359,6 +11469,12 @@ def exfiltrate_credentials():
       : 'none';
     desc.textContent = `Verdict: ${data.verdict || '--'} | Taint Latched: ${latched} | Requires W_human Reset: ${Boolean(data.requires_human_reset)} | Arm Alive: ${armAlive} | Triggered Laws: ${laws}`;
     pre.textContent = JSON.stringify(data, null, 2);
+    if (!data.error) {
+      lastBendEvalResult = data;
+      if (typeof scheduleSaveUiSession === 'function') {
+        scheduleSaveUiSession(true);
+      }
+    }
   }
 
   async function evaluateBendGate() {
@@ -11411,7 +11527,275 @@ def exfiltrate_credentials():
     }
   }
 
+  // ── Persistent UI Session Manager (survives tab switches, navigating away, bfcache, and reloads) ──
+  const OCTOPUS_UI_SESSION_KEY = 'octopus_ui_session_v1';
+  let uiSessionSaveTimer = null;
+
+  function isSensitiveSessionField(el) {
+    if (!el || !el.id) return true;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return true;
+    const inputType = (el.type || '').toLowerCase();
+    if (inputType === 'password' || inputType === 'file' || inputType === 'hidden' || inputType === 'submit' || inputType === 'button') {
+      return true;
+    }
+    const idLc = el.id.toLowerCase();
+    return idLc.includes('token') || idLc.includes('secret') || idLc.includes('password') || idLc.includes('apikey') || idLc.includes('private_key');
+  }
+
+  function collectUiSessionForms() {
+    const forms = {};
+    try {
+      const root = document.querySelector('main') || document.body;
+      if (!root) return forms;
+      root.querySelectorAll('input[id], textarea[id], select[id]').forEach(el => {
+        if (isSensitiveSessionField(el)) return;
+        const inputType = (el.type || '').toLowerCase();
+        if (inputType === 'checkbox' || inputType === 'radio') {
+          forms[el.id] = { kind: 'checked', value: Boolean(el.checked) };
+        } else {
+          const val = String(el.value !== undefined && el.value !== null ? el.value : '');
+          if (val.length <= 16384) {
+            forms[el.id] = { kind: 'value', value: val };
+          }
+        }
+      });
+    } catch (_) {}
+    return forms;
+  }
+
+  function restoreUiSessionForms(forms) {
+    if (!forms || typeof forms !== 'object') return;
+    try {
+      Object.keys(forms).forEach(id => {
+        const el = document.getElementById(id);
+        if (!el || isSensitiveSessionField(el)) return;
+        const entry = forms[id];
+        if (!entry || typeof entry !== 'object') return;
+        if (entry.kind === 'checked') {
+          el.checked = Boolean(entry.value);
+        } else if (entry.kind === 'value') {
+          if (el.tagName.toLowerCase() === 'select') {
+            const hasOption = Array.from(el.options || []).some(opt => opt.value === entry.value);
+            if (hasOption) el.value = entry.value;
+          } else {
+            el.value = String(entry.value);
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  function saveUiSessionNow() {
+    try {
+      const pStatus = document.getElementById('progress-status');
+      const pPct = document.getElementById('progress-percent');
+      const pBar = document.getElementById('progress-bar');
+      const statTime = document.getElementById('stat-time');
+      const selector = document.getElementById('suite-selector');
+      const snapshot = {
+        version: 1,
+        savedAt: Date.now(),
+        activeTab: activeTabId || 'test-runner',
+        scrollY: Math.max(0, Math.round(window.scrollY || 0)),
+        selectedSuite: selector ? selector.value : 'all',
+        wasRunning: Boolean(isRunning),
+        runningSuite: currentRunningSuite || null,
+        totalCount: Number(totalCount || 0),
+        passedCount: Number(passedCount || 0),
+        failedCount: Number(failedCount || 0),
+        elapsedText: statTime ? statTime.textContent : lastElapsedText,
+        progressPct: pPct ? pPct.textContent : lastProgressPct,
+        progressWidth: (pBar && pBar.style && pBar.style.width) ? pBar.style.width : lastProgressWidth,
+        progressStatusHtml: pStatus ? pStatus.innerHTML : lastProgressStatusHtml,
+        tableRows: sessionTableRows.slice(-200),
+        terminalLines: sessionTerminalLines.slice(-300),
+        lastBendEvalResult: lastBendEvalResult,
+        forms: collectUiSessionForms(),
+      };
+      localStorage.setItem(OCTOPUS_UI_SESSION_KEY, JSON.stringify(snapshot));
+    } catch (_) {}
+  }
+
+  function scheduleSaveUiSession(immediate) {
+    try {
+      if (uiSessionSaveTimer) {
+        clearTimeout(uiSessionSaveTimer);
+        uiSessionSaveTimer = null;
+      }
+      if (immediate) {
+        saveUiSessionNow();
+      } else {
+        uiSessionSaveTimer = setTimeout(() => {
+          uiSessionSaveTimer = null;
+          saveUiSessionNow();
+        }, 200);
+      }
+    } catch (_) {}
+  }
+
+  function restoreUiSessionState() {
+    let saved = null;
+    try {
+      const raw = localStorage.getItem(OCTOPUS_UI_SESSION_KEY);
+      if (raw) saved = JSON.parse(raw);
+    } catch (_) {
+      saved = null;
+    }
+
+    // 1. Restore saved form inputs across all tabs first
+    if (saved && saved.forms) {
+      restoreUiSessionForms(saved.forms);
+    }
+    if (saved && saved.selectedSuite) {
+      const selector = document.getElementById('suite-selector');
+      if (selector && Array.from(selector.options || []).some(o => o.value === saved.selectedSuite)) {
+        selector.value = saved.selectedSuite;
+      }
+    }
+
+    // 2. Restore Test Runner progression table, terminal output, and counters
+    if (saved && (Number(saved.totalCount || 0) > 0 || (Array.isArray(saved.terminalLines) && saved.terminalLines.length > 0))) {
+      totalCount = Number(saved.totalCount || 0);
+      passedCount = Number(saved.passedCount || 0);
+      failedCount = Number(saved.failedCount || 0);
+      lastElapsedText = saved.elapsedText || '0.0s';
+      lastProgressPct = saved.progressPct || '0%';
+      lastProgressWidth = saved.progressWidth || '0%';
+      lastProgressStatusHtml = saved.progressStatusHtml || '';
+
+      const statTotal = document.getElementById('stat-total');
+      if (statTotal) statTotal.textContent = String(totalCount);
+      const statPassed = document.getElementById('stat-passed');
+      if (statPassed) statPassed.textContent = String(passedCount);
+      const statFailed = document.getElementById('stat-failed');
+      if (statFailed) statFailed.textContent = String(failedCount);
+      const statTime = document.getElementById('stat-time');
+      if (statTime) statTime.textContent = lastElapsedText;
+
+      const pBar = document.getElementById('progress-bar');
+      if (pBar && lastProgressWidth) {
+        pBar.style.background = '';
+        pBar.style.width = lastProgressWidth;
+      }
+      const pPct = document.getElementById('progress-percent');
+      if (pPct && lastProgressPct) pPct.textContent = lastProgressPct;
+      const pStatus = document.getElementById('progress-status');
+      if (pStatus && lastProgressStatusHtml && !lastProgressStatusHtml.includes('Test runner connection closed unexpectedly')) {
+        pStatus.innerHTML = lastProgressStatusHtml;
+      }
+
+      if (Array.isArray(saved.tableRows) && saved.tableRows.length > 0) {
+        const tbody = document.getElementById('test-table-body');
+        if (tbody) tbody.innerHTML = '';
+        sessionTableRows = [];
+        saved.tableRows.forEach(r => {
+          if (r && r.name) {
+            sessionTableRows.push({ name: r.name, suite: r.suite || 'integration', status: r.status || 'ok' });
+            addTableRow(r.name, r.suite || 'integration', r.status || 'ok', true);
+          }
+        });
+      }
+
+      if (Array.isArray(saved.terminalLines) && saved.terminalLines.length > 0) {
+        const term = document.getElementById('terminal');
+        if (term) term.innerHTML = '';
+        sessionTerminalLines = [];
+        saved.terminalLines.forEach(l => {
+          if (l && l.text !== undefined) {
+            sessionTerminalLines.push({ text: l.text, type: l.type || 'info' });
+            appendTerminal(l.text, l.type || 'info', true);
+          }
+        });
+      }
+
+      if (saved.wasRunning && saved.runningSuite && pStatus) {
+        pStatus.innerHTML = `💾 <strong>Session Restored:</strong> Previous run <code>${escapeHtml(saved.runningSuite)}</code> was active when you left the page (${passedCount} passed, ${failedCount} failed recorded).`;
+      }
+    }
+
+    // 3. Restore last Bend 2 evaluation result card if present
+    if (saved && saved.lastBendEvalResult && !saved.lastBendEvalResult.error) {
+      lastBendEvalResult = saved.lastBendEvalResult;
+      renderBendEvaluateResult(lastBendEvalResult);
+    }
+
+    // 4. Restore active tab (URL #hash takes precedence over saved localStorage tab)
+    let desiredTab = null;
+    try {
+      const hashTab = decodeURIComponent((window.location.hash || '').replace(/^#/, '')).trim();
+      if (hashTab && document.getElementById(hashTab) && document.getElementById(hashTab).classList.contains('tab-content')) {
+        desiredTab = hashTab;
+      }
+    } catch (_) {}
+    if (!desiredTab && saved && saved.activeTab && document.getElementById(saved.activeTab) && document.getElementById(saved.activeTab).classList.contains('tab-content')) {
+      desiredTab = saved.activeTab;
+    }
+    if (desiredTab && desiredTab !== 'test-runner') {
+      switchTab(desiredTab, { skipScroll: true, skipHistory: false });
+    } else {
+      activeTabId = 'test-runner';
+    }
+
+    // 5. Restore previous scroll position smoothly if returning to the same tab
+    if (saved && typeof saved.scrollY === 'number' && saved.scrollY > 0 && (!desiredTab || desiredTab === saved.activeTab)) {
+      setTimeout(() => {
+        try { window.scrollTo(0, saved.scrollY); } catch (_) {}
+      }, 60);
+    }
+  }
+
+  document.addEventListener('input', (ev) => {
+    if (ev && ev.target && !isSensitiveSessionField(ev.target)) {
+      scheduleSaveUiSession(false);
+    }
+  }, true);
+
+  document.addEventListener('change', (ev) => {
+    if (ev && ev.target && !isSensitiveSessionField(ev.target)) {
+      scheduleSaveUiSession(true);
+    }
+  }, true);
+
+  window.addEventListener('hashchange', () => {
+    try {
+      const hashTab = decodeURIComponent((window.location.hash || '').replace(/^#/, '')).trim();
+      if (hashTab && hashTab !== activeTabId && document.getElementById(hashTab) && document.getElementById(hashTab).classList.contains('tab-content')) {
+        switchTab(hashTab, { skipScroll: true, skipHistory: true });
+      }
+    } catch (_) {}
+  });
+
+  window.addEventListener('beforeunload', () => {
+    isPageUnloading = true;
+    saveUiSessionNow();
+  });
+
+  window.addEventListener('pagehide', () => {
+    isPageUnloading = true;
+    saveUiSessionNow();
+  });
+
+  window.addEventListener('pageshow', (event) => {
+    isPageUnloading = false;
+    checkEngineHealth();
+    if (event && event.persisted) {
+      loadRogueBenchSummary();
+      loadBendStatus();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      saveUiSessionNow();
+    } else if (document.visibilityState === 'visible') {
+      isPageUnloading = false;
+      checkEngineHealth();
+    }
+  });
+
   document.addEventListener('DOMContentLoaded', () => {
+    restoreUiSessionState();
     loadRogueBenchSummary();
     loadBendStatus();
   });

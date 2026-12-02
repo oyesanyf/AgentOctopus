@@ -3268,14 +3268,30 @@ pub async fn handle_pqc_sign(state: &WebState, body: &str) -> Result<String, Str
         req.message.as_bytes().to_vec()
     };
 
-    match state
+    let sign_res = match state
         .pqc_arm
         .sign_audit_block_with_key(req.key_id.as_deref(), &bytes)
         .await
     {
-        Ok(res) => Ok(serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())),
+        Ok(res) => Ok(res),
+        Err(e)
+            if req.key_id.is_none() && e.to_string().contains("No active ML-DSA signing key") =>
+        {
+            state
+                .pqc_arm
+                .generate_keypair(crate::security::pqc_arm::types::PqcAlgorithm::MlDsa65)
+                .await
+                .map_err(|ge| json_error_payload("PQC_SIGN_ERROR", &format!("{}", ge)))?;
+            state
+                .pqc_arm
+                .sign_audit_block_with_key(None, &bytes)
+                .await
+                .map_err(|se| json_error_payload("PQC_SIGN_ERROR", &format!("{}", se)))
+        }
         Err(e) => Err(json_error_payload("PQC_SIGN_ERROR", &format!("{}", e))),
-    }
+    };
+
+    sign_res.map(|res| serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string()))
 }
 
 pub async fn handle_pqc_verify(state: &WebState, body: &str) -> Result<String, String> {

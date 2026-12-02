@@ -293,3 +293,36 @@ fn test_web_ui_html_exposes_rogue_bench_and_lean4_suites() {
         );
     }
 }
+
+#[test]
+fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
+    for needle in [
+        "const OCTOPUS_UI_SESSION_KEY = 'octopus_ui_session_v1';",
+        "function saveUiSessionNow()",
+        "function restoreUiSessionState()",
+        "window.addEventListener('pagehide'",
+        "window.addEventListener('pageshow'",
+        "document.addEventListener('visibilitychange'",
+        "window.addEventListener('hashchange'",
+        "if (isPageUnloading)",
+    ] {
+        assert!(
+            INDEX_HTML.contains(needle),
+            "Expected Web UI INDEX_HTML to include session persistence marker `{}`",
+            needle
+        );
+    }
+
+    let browser_nav = agent_octopus::web::request_guard::GuardRequest {
+        method: "GET",
+        path: "/",
+        query: "",
+        headers: "GET / HTTP/1.1\r\nHost: 127.0.0.1:5050\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Site: none\r\n",
+        local_port: 5050,
+    };
+    let (csrf, cookie_hdr) =
+        agent_octopus::web::request_guard::resolve_index_session_token(&browser_nav);
+    assert_eq!(csrf.len(), 64);
+    let cookie = cookie_hdr.expect("Set-Cookie header must be present");
+    assert!(cookie.contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=604800"));
+}
