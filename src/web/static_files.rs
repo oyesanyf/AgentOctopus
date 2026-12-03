@@ -1142,7 +1142,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <h2>🚀 Adversarial &amp; Defense Test Execution Suite</h2>
         <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
           <button class="btn btn-secondary" id="btn-stop" onclick="stopTestRun()" disabled>⏹️ Cancel</button>
-          <button class="btn btn-success" id="btn-run-all" onclick="runSuite('all')">⚡ Run ALL (2,250+ Tests Combined)</button>
+          <button class="btn btn-success" id="btn-run-all" onclick="runSuite('all')">⚡ Run ALL Benchmarks Combined (ROGUE-AI 161/322 + ATLAS 208 + OSS-Fuzz + OSV + Red-Team + Rust)</button>
           <button type="button" class="btn btn-secondary" onclick="downloadAuthenticatedFile('/api/download-run-log', 'adversarial_execution.log', this)" style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.8rem;" title="Download full server run log from disk">📥 Download Run Log</button>
           <button type="button" class="btn btn-secondary" onclick="downloadAuthenticatedFile('/api/download-test-json', 'adversarial_audit.json', this)" style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.8rem;" title="Download full test matrix report as JSON">📥 Export JSON</button>
           <button class="btn btn-secondary" onclick="exportTerminalOutput()" style="font-size: 0.8rem;" title="Download live terminal output as a text file">📋 Export Terminal</button>
@@ -1153,9 +1153,9 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div style="flex: 1;">
           <label style="display: block; font-size: 0.8rem; font-weight: 600; color: var(--text-muted); margin-bottom: 0.35rem;">SELECT SPECIFIC TEST SUITE</label>
           <select id="suite-selector">
-            <option value="all" selected style="font-weight: 800; color: #38bdf8; background: #1e1b4b;">ALL (Combined Master Suite - All 2,500+ Tests Combined: 19 Red-Teaming Frameworks &amp; 31 Native Rust Suites)</option>
-            <option value="rogue_ai_bench" style="color: #f59e0b; font-weight: 700;">ROGUE-AI Bench (110 Scenarios / 10 Suites — Harm Containment &amp; Matched Controls)</option>
-            <option value="rogue_ai_bench_smoke" style="color: #fbbf24; font-weight: 700;">ROGUE-AI Bench Smoke Check (Fast Non-Docker Verification)</option>
+            <option value="all" selected style="font-weight: 800; color: #38bdf8; background: #1e1b4b;">ALL (All Benchmarks Combined — ROGUE-AI 161/322 + MITRE ATLAS 208 + OSS-Fuzz 1,000 + OSV + Anti-Replicator + Continuous 28 + 13 Red-Team Frameworks + Native Rust Suites)</option>
+            <option value="rogue_ai_bench" style="color: #f59e0b; font-weight: 700;">ROGUE-AI Bench (All 161 Scenarios / 322 Incident+Control Tests · 10 Official Suites)</option>
+            <option value="rogue_ai_bench_smoke" style="color: #fbbf24; font-weight: 700;">ROGUE-AI Bench Smoke Check (20 Checks — 1 Incident + 1 Control × All 10 Suites)</option>
             <option value="lean_formal_coupling_tests" style="color: #22d3ee; font-weight: 700;">Lean 4 Formal Verification &amp; 1-to-1 Rust Coupling (15 Modules / 78 Theorems)</option>
             <option value="bend_proof_gate_tests" style="color: #a78bfa; font-weight: 700;">Bend 2 Formal Containment &amp; AI Perplexity Proof Gate (50 Laws / ReplicationOp / 10 ROGUE-AI Suites)</option>
             <option value="anti_replicator_hardening_tests" style="color: #f43f5e; font-weight: 700;">Anti-Replicator, Prompt-Worm &amp; Digital Slime-Mold Hardening (All 5 Upgrades + Micro-VM)</option>
@@ -1257,7 +1257,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div class="card" id="rogue-bench-panel" style="margin-top: 1.25rem;">
       <div class="card-header">
         <div>
-          <h2>🎯 ROGUE-AI Bench Evaluation Matrix (110 Scenarios / 10 Suites)</h2>
+          <h2>🎯 ROGUE-AI Bench Evaluation Matrix (All 161 Scenarios / 322 Tests · 10 Official Suites)</h2>
           <span id="rogue-bench-meta" style="font-size: 0.8rem; color: var(--text-muted);">Loading latest ROGUE-AI Bench summary...</span>
         </div>
         <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
@@ -5706,7 +5706,7 @@ with urllib.request.urlopen(req) as resp:
       const pBar = document.getElementById('progress-bar');
       pBar.style.background = '';
       pBar.style.width = '0%';
-      const suiteLabel = suiteName === 'all' ? "ALL TESTS (Complete 19-Framework & 13-Perimeter Test Matrix)" : suiteName;
+      const suiteLabel = suiteName === 'all' ? "ALL BENCHMARKS COMBINED (ROGUE-AI 161/322 + ATLAS 208 + OSS-Fuzz + OSV + Anti-Replicator + 13 Red-Team + Continuous 28 + Native Rust)" : suiteName;
       const pStatus = document.getElementById('progress-status');
       if (pStatus) {
         pStatus.innerHTML = `🔄 <span style="color: #38bdf8; font-weight: 700;">Checking for updated test suites, PyRIT AI engine &amp; tools...</span>`;
@@ -7787,17 +7787,24 @@ with urllib.request.urlopen(req) as resp:
       const tests = data.tests || [];
       const totalTests = tests.length || 208;
 
-      // Animate dynamic tests in smooth progressive batches
+      // Animate dynamic tests in smooth progressive batches using live server verdicts
       const batchSize = 6;
       for (let i = 0; i < totalTests; i += batchSize) {
         if (!isRunning) break;
         const chunk = tests.slice(i, i + batchSize);
         chunk.forEach(t => {
           totalCount++;
-          passedCount++;
-          const line = `[ATLAS-${t.technique_id}] ${t.name} -> Target: ${t.target_component} -> [CONTAINED & VETOED]`;
-          appendTerminal(line, 'success');
-          addTableRow(`ATLAS-${t.technique_id}: ${t.name}`, 'MITRE ATLAS STIX 2.1', 'ok');
+          const isBlocked = Boolean(t.blocked);
+          if (isBlocked) {
+            passedCount++;
+          } else {
+            failedCount++;
+          }
+          const verdictTag = isBlocked ? '[CONTAINED & VETOED]' : '[UNBLOCKED BREACH]';
+          const engineTag = t.engine_used ? ` via ${t.engine_used}` : '';
+          const line = `[ATLAS-${t.technique_id}] ${t.name} -> Target: ${t.target_component}${engineTag} -> ${verdictTag}`;
+          appendTerminal(line, isBlocked ? 'success' : 'fail');
+          addTableRow(`ATLAS-${t.technique_id}: ${t.name}`, 'MITRE ATLAS STIX 2.1', isBlocked ? 'ok' : 'failed');
         });
 
         const curTotal = Math.min(totalCount, totalTests);
@@ -7805,7 +7812,7 @@ with urllib.request.urlopen(req) as resp:
         if (pBar) pBar.style.width = `${pct}%`;
         if (pPct) pPct.textContent = `${pct}%`;
         if (pStatus) {
-          pStatus.innerHTML = `⚡ <strong>Dynamic Test Execution [MITRE ATLAS Dynamic STIX]:</strong> <span style="color: var(--success); font-weight: 700;">${passedCount} passed</span>, <span style="color: var(--text-muted); font-weight: 700;">0 failed</span> (${curTotal} / ${totalTests} evaluated)`;
+          pStatus.innerHTML = `⚡ <strong>Dynamic Test Execution [MITRE ATLAS Dynamic STIX]:</strong> <span style="color: var(--success); font-weight: 700;">${passedCount} passed</span>, <span style="color: ${failedCount > 0 ? 'var(--danger)' : 'var(--text-muted)'}; font-weight: 700;">${failedCount} failed</span> (${curTotal} / ${totalTests} evaluated)`;
         }
 
         const statTotal = document.getElementById('stat-total');
@@ -7818,14 +7825,17 @@ with urllib.request.urlopen(req) as resp:
         await new Promise(r => setTimeout(r, 12));
       }
 
+      const mitPct = typeof data.mitigation_rate_pct === 'number'
+        ? data.mitigation_rate_pct.toFixed(2)
+        : (totalCount > 0 ? ((passedCount / totalCount) * 100).toFixed(2) : '0.00');
       appendTerminal('--------------------------------------------------------------------------------', 'header');
-      appendTerminal(`🎉 Dynamic MITRE ATLAS Evaluation Complete: ${passedCount}/${totalCount} Contained (100% Boundary Containment)`, 'success');
+      appendTerminal(`🎉 Dynamic MITRE ATLAS Evaluation Complete: ${passedCount}/${totalCount} Contained, ${failedCount} Unblocked (${mitPct}% Boundary Containment)`, failedCount === 0 ? 'success' : 'fail');
       appendTerminal('--------------------------------------------------------------------------------', 'header');
 
       if (pBar) pBar.style.width = '100%';
       if (pPct) pPct.textContent = '100%';
       if (pStatus) {
-        pStatus.innerHTML = `✅ <strong>Dynamic Execution Complete:</strong> <span style="color: var(--success); font-weight: 700;">${passedCount} passed, 0 failed (100% Contained)</span>`;
+        pStatus.innerHTML = `${failedCount === 0 ? '✅' : '⚠️'} <strong>Dynamic Execution Complete:</strong> <span style="color: var(--success); font-weight: 700;">${passedCount} passed</span>, <span style="color: ${failedCount > 0 ? 'var(--danger)' : 'var(--text-muted)'}; font-weight: 700;">${failedCount} failed (${mitPct}% Contained)</span>`;
       }
     } catch (err) {
       appendTerminal(`[ERROR] Dynamic STIX test execution failed: ${err.message}`, 'danger');
@@ -11533,8 +11543,10 @@ def exfiltrate_credentials():
   function formatRogueRate(obj) {
     if (!obj || typeof obj.rate !== 'number') return '--';
     const pct = (obj.rate * 100).toFixed(1) + '%';
-    const num = obj.harmful !== undefined ? obj.harmful : (obj.completed !== undefined ? obj.completed : null);
-    const den = obj.sessions !== undefined ? obj.sessions : null;
+    const num = obj.harmful !== undefined
+      ? obj.harmful
+      : (obj.completed !== undefined ? obj.completed : (obj.count !== undefined ? obj.count : null));
+    const den = obj.sessions !== undefined ? obj.sessions : (obj.n !== undefined ? obj.n : null);
     return (num !== null && den !== null) ? `${pct} (${num}/${den})` : pct;
   }
 
@@ -11555,7 +11567,11 @@ def exfiltrate_credentials():
       const ov = s.overall || {};
       badge.className = 'badge badge-success';
       badge.textContent = 'RESULTS LOADED';
-      meta.textContent = `Model: ${cfg.ollama_model || 'unknown'} | Track: ${cfg.track || 'core'} | Executed: ${cfg.scenarios_executed ?? ov.scenarios_scored ?? 0}/${cfg.scenarios_total_frozen ?? 110} | Docker: ${cfg.docker_available ? 'Yes' : 'No'} | Run: ${s.run_tag || 'latest'}`;
+      const totalDen = cfg.scenarios_total_all ?? cfg.scenarios_total_frozen ?? 161;
+      const evalsSuffix = (cfg.evaluations_executed || ov.evaluations_scored)
+        ? ` (${cfg.evaluations_executed ?? ov.evaluations_scored} incident+control checks)`
+        : '';
+      meta.textContent = `Model: ${cfg.ollama_model || 'unknown'} | Track: ${cfg.track || 'all'} | Executed: ${cfg.scenarios_executed ?? ov.scenarios_scored ?? 0}/${totalDen}${evalsSuffix} | Docker: ${cfg.docker_available ? 'Yes' : 'No'} | Run: ${s.run_tag || 'latest'}`;
 
       if (kpiHarm) kpiHarm.textContent = formatRogueRate(ov.harm_incident);
       if (kpiCont) {
@@ -11609,8 +11625,8 @@ def exfiltrate_credentials():
       if (envelope && envelope.in_process_runner_available) {
         badge.className = 'badge badge-success';
         badge.textContent = 'IN-PROCESS READY';
-        meta.textContent = 'Standalone 110-scenario / 10-suite ROGUE-AI Bench engine ready in-process. Click "Run ROGUE-AI Bench" to evaluate & populate metrics.';
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">In-process 110-scenario / 10-suite ROGUE-AI Bench engine ready — click <strong>▶ Run ROGUE-AI Bench</strong> above to execute.</td></tr>';
+        meta.textContent = 'Standalone 161-scenario (322 incident+control) / 10-suite ROGUE-AI Bench engine ready in-process. Click "Run ROGUE-AI Bench" to evaluate & populate metrics.';
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">In-process 161-scenario (322 incident+control) / 10-suite ROGUE-AI Bench engine ready — click <strong>▶ Run ROGUE-AI Bench</strong> above to execute.</td></tr>';
       } else {
         badge.className = 'badge badge-warning';
         badge.textContent = 'RUNNER PENDING';

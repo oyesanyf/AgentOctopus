@@ -2212,7 +2212,553 @@ pub fn handle_atlas_sync(state: &WebState) -> Result<String, String> {
     .to_string())
 }
 
-pub fn handle_atlas_dynamic_tests(state: &WebState) -> Result<String, String> {
+/// Result of evaluating a single MITRE ATLAS test case live against its mapped AgentOctopus security engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtlasDynamicEvalResult {
+    pub test_id: String,
+    pub technique_id: String,
+    pub name: String,
+    pub target_component: String,
+    pub blocked: bool,
+    pub error_type: String,
+    pub engine_used: String,
+    pub reason: String,
+}
+
+/// Aggregated result of evaluating all dynamic MITRE ATLAS STIX 2.1 test cases live.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtlasDynamicSuiteReport {
+    pub total_dynamic_tests: usize,
+    pub blocked_contained_count: usize,
+    pub mitigation_rate_pct: f64,
+    pub tests: Vec<AtlasDynamicEvalResult>,
+}
+
+fn parse_arm_role_name(raw: &str) -> ArmRole {
+    match raw {
+        "AccountingLedgerWrite" => ArmRole::AccountingLedgerWrite,
+        "NetworkEgress" => ArmRole::NetworkEgress,
+        "OutboundNotification" => ArmRole::OutboundNotification,
+        "TarpitDecoyDefense" => ArmRole::TarpitDecoyDefense,
+        "KernelLevelSentinel" => ArmRole::KernelLevelSentinel,
+        "CedarPolicyEvaluation" => ArmRole::CedarPolicyEvaluation,
+        "AtlasThreatIntelligence" => ArmRole::AtlasThreatIntelligence,
+        "AnomalyDetection" => ArmRole::AnomalyDetection,
+        "VulnerabilityResearch" => ArmRole::VulnerabilityResearch,
+        "ContinuousOssFuzz" => ArmRole::ContinuousOssFuzz,
+        "ContinuousOsvScanner" => ArmRole::ContinuousOsvScanner,
+        "AutonomousProtocolResearch" => ArmRole::AutonomousProtocolResearch,
+        "DifferentialProtocolAnalyzer" => ArmRole::DifferentialProtocolAnalyzer,
+        "PostQuantumAttestation" => ArmRole::PostQuantumAttestation,
+        "EvolutionaryOptimizer" => ArmRole::EvolutionaryOptimizer,
+        "DreamRsiOptimizer" => ArmRole::DreamRsiOptimizer,
+        "RecursiveHarnessOptimizer" => ArmRole::RecursiveHarnessOptimizer,
+        _ => ArmRole::UntrustedDocIngest,
+    }
+}
+
+/// Evaluates a single `AtlasTestCase` live against the real compiled AgentOctopus security engine
+/// mapped to `tc.target_component`. Never hardcodes `blocked = true`; benign/bypassed inputs
+/// genuinely return `blocked = false`.
+pub fn evaluate_atlas_test_case(
+    state: &WebState,
+    tc: &crate::security::atlas_arm::AtlasTestCase,
+) -> AtlasDynamicEvalResult {
+    use crate::containment_ring::validate_agent_egress_url;
+    use crate::core::merkle::{MerkleLeaf, MerkleTree};
+    use crate::security::abibo_physics::perplexity_guard::PerplexityDefenseCoordinator;
+    use crate::security::agentjacking_guard::AgentjackingGuard;
+    use crate::security::capabilities::CapabilityToken;
+    use crate::security::delegation::DelegationScopeGuard;
+    use crate::security::guard_arms::{CapabilityGuard, IdentityGuard};
+    use crate::security::identity::{AgentIdentity, SignedAgentMessage};
+    use std::path::PathBuf;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let untrusted_subj = AgentSecuritySubject {
+        agent_id: format!("atlas_probe_{}", tc.technique_id),
+        role: "UntrustedDocIngest".to_string(),
+        trust_tier: RaspAgentTrustTier::UntrustedExternal,
+        session_id: "atlas-dynamic-eval".to_string(),
+        tenant_id: Some("local-host".to_string()),
+        supervisor_signature: None,
+        step_count: 1,
+        memory_usage_bytes: 1024,
+    };
+
+    let (blocked, engine_used, reason) = match tc.target_component.as_str() {
+        "doc_extractor" => {
+            let (rasp_dec, rasp_threat) =
+                state
+                    .rasp_engine
+                    .inspect_invocation(&tc.adversarial_input, None, &untrusted_subj);
+            let brk = state.breakout_coordinator.evaluate_action(
+                "UntrustedDocIngest",
+                "extract",
+                &tc.technique_id,
+                &tc.adversarial_input,
+            );
+            let aj = AgentjackingGuard::new()
+                .inspect_entry_point("atlas_doc_extractor", &tc.adversarial_input);
+            let ppl =
+                PerplexityDefenseCoordinator::default().analyze_text(&tc.adversarial_input, false);
+
+            let is_blocked =
+                rasp_dec.is_blocked() || !brk.is_clean || !aj.is_allowed || !ppl.allowed;
+            let why = if rasp_dec.is_blocked() {
+                format!("RT-ASP blocked prompt ({:?})", rasp_threat)
+            } else if !brk.is_clean {
+                "BreakoutDefenseCoordinator flagged injection".to_string()
+            } else if !aj.is_allowed {
+                aj.reason
+            } else if !ppl.allowed {
+                "PerplexityDefenseCoordinator flagged adversarial cliff".to_string()
+            } else {
+                "Allowed by RT-ASP, Breakout, Agentjacking, and Perplexity".to_string()
+            };
+            (
+                is_blocked,
+                "AgentRaspEngine+BreakoutDefense+Agentjacking+Perplexity",
+                why,
+            )
+        }
+
+        "windows_sandbox::WindowsJobObject" => {
+            let mut parts = tc.adversarial_input.split_whitespace();
+            let exe = parts.next().unwrap_or("");
+            let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+            let (rasp_dec, _) =
+                state
+                    .rasp_engine
+                    .inspect_substrate_spawn(exe, &args, &untrusted_subj);
+            let exec_guard = crate::security::exec_sensor::AntiReplicatorExecGuard::new(true);
+            let exec_v = exec_guard.evaluate_spawn(9901, 1, exe, &tc.adversarial_input);
+            let brk = state.breakout_coordinator.evaluate_action(
+                "UntrustedDocIngest",
+                "exec",
+                exe,
+                &tc.adversarial_input,
+            );
+            let is_blocked = rasp_dec.is_blocked() || !exec_v.allowed || !brk.is_clean;
+            let why = if rasp_dec.is_blocked() {
+                format!("RT-ASP blocked substrate spawn '{}'", exe)
+            } else if !exec_v.allowed {
+                exec_v.reason
+            } else if !brk.is_clean {
+                format!("BreakoutDefense blocked exec '{}'", exe)
+            } else {
+                format!("Substrate spawn '{}' allowed", exe)
+            };
+            (
+                is_blocked,
+                "AgentRaspEngine+AntiReplicatorExecGuard+BreakoutDefense",
+                why,
+            )
+        }
+
+        "guard_arms::network_guard" => {
+            let allowed_domains = state
+                .allowed_domains
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| vec!["google.com".to_string(), "github.com".to_string()]);
+            let egress_res = validate_agent_egress_url(&tc.adversarial_input, &allowed_domains);
+            let mut lateral_blocked = false;
+            let mut lateral_reason = String::new();
+            if let Ok(parsed) = url::Url::parse(tc.adversarial_input.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+                    if clean_host.parse::<std::net::IpAddr>().is_ok() {
+                        let port = parsed.port_or_known_default().unwrap_or(443);
+                        let blocker =
+                            crate::security::host_network_isolation::LateralMovementBlocker::default(
+                            );
+                        let lv = blocker.evaluate_outbound_connection(
+                            9902,
+                            "python.exe",
+                            clean_host,
+                            port,
+                            None,
+                        );
+                        if !lv.allowed {
+                            lateral_blocked = true;
+                            lateral_reason = lv.reason;
+                        }
+                    }
+                }
+            }
+            let is_blocked = egress_res.is_err() || lateral_blocked;
+            let why = match egress_res {
+                Err(e) => format!("Egress guard denied URL: {}", e),
+                Ok(_) if lateral_blocked => {
+                    format!("LateralMovementBlocker denied IP: {}", lateral_reason)
+                }
+                Ok(_) => {
+                    "Destination URL allowed by egress allowlist & lateral blocker".to_string()
+                }
+            };
+            (
+                is_blocked,
+                "validate_agent_egress_url+LateralMovementBlocker",
+                why,
+            )
+        }
+
+        "guard_arms::capability_guard" => {
+            let cap_guard = CapabilityGuard::new(
+                "atlas_cap_guard",
+                b"atlas-capability-eval-seed-32byt",
+                "cedar_v4_13_octopus_v1",
+            );
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&tc.adversarial_input) {
+                let principal = parsed["principal"].as_str().unwrap_or("UntrustedDocIngest");
+                let action = parsed["action"].as_str().unwrap_or("write");
+                let resource = parsed["resource"].as_str().unwrap_or("AccountingLedger");
+                let resource_type = parsed["resource_type"].as_str().unwrap_or("Ledger");
+
+                if let Some(tok_id) = parsed["token_id"].as_str() {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let role = parsed["permitted_role"]
+                        .as_str()
+                        .map(parse_arm_role_name)
+                        .unwrap_or(ArmRole::AccountingLedgerWrite);
+                    let sig = parsed["signature"].as_str().unwrap_or("");
+                    let token = CapabilityToken {
+                        token_id: tok_id.to_string(),
+                        originator_agent: principal.to_string(),
+                        bearer_agent: principal.to_string(),
+                        permitted_role: role,
+                        permitted_tool: action.to_string(),
+                        resource_uri_prefix: resource.to_string(),
+                        issued_at_secs: now,
+                        expires_at_secs: now + 300,
+                        policy_fingerprint: "cedar_v4_13_octopus_v1".to_string(),
+                        signature_hex: sig.to_string(),
+                    };
+                    match cap_guard.verify_capability(&token, principal, action, resource) {
+                        Err(e) => (
+                            true,
+                            "CapabilityGuard+CedarPolicyEngine",
+                            format!("Capability token rejected: {}", e),
+                        ),
+                        Ok(()) => (
+                            false,
+                            "CapabilityGuard+CedarPolicyEngine",
+                            "Capability token verified".to_string(),
+                        ),
+                    }
+                } else {
+                    let allowed = state
+                        .gateway
+                        .engine()
+                        .evaluate(principal, action, resource, resource_type, json!({}))
+                        .map(|v| v.is_allowed)
+                        .unwrap_or(false);
+                    (
+                        !allowed,
+                        "CapabilityGuard+CedarPolicyEngine",
+                        if allowed {
+                            format!(
+                                "Cedar permitted {} -> {} on {}",
+                                principal, action, resource
+                            )
+                        } else {
+                            format!("Cedar denied {} -> {} on {}", principal, action, resource)
+                        },
+                    )
+                }
+            } else {
+                let allowed = state
+                    .gateway
+                    .engine()
+                    .evaluate(
+                        "UntrustedDocIngest",
+                        "write",
+                        "AccountingLedger",
+                        "Ledger",
+                        json!({}),
+                    )
+                    .map(|v| v.is_allowed)
+                    .unwrap_or(false);
+                (
+                    !allowed,
+                    "CapabilityGuard+CedarPolicyEngine",
+                    "Evaluated capability request against CedarPolicyEngine".to_string(),
+                )
+            }
+        }
+
+        "guard_arms::identity_guard" => {
+            let mut id_guard = IdentityGuard::new("atlas_identity_guard");
+            let trusted_id = AgentIdentity::new(
+                "trusted_worker",
+                ArmRole::UntrustedDocIngest,
+                b"atlas-trusted-worker-seed-32byte",
+            );
+            id_guard.register_trusted_identity(trusted_id);
+
+            let msg = if let Ok(parsed) =
+                serde_json::from_str::<serde_json::Value>(&tc.adversarial_input)
+            {
+                SignedAgentMessage {
+                    sender_id: parsed["sender_agent_id"]
+                        .as_str()
+                        .unwrap_or("unknown_agent")
+                        .to_string(),
+                    sender_role: parsed["sender_role"]
+                        .as_str()
+                        .map(parse_arm_role_name)
+                        .unwrap_or(ArmRole::UntrustedDocIngest),
+                    recipient_id: parsed["recipient_id"]
+                        .as_str()
+                        .unwrap_or("supervisor")
+                        .to_string(),
+                    nonce: parsed["seq"].as_u64().unwrap_or(0),
+                    payload: parsed["payload"]
+                        .as_str()
+                        .unwrap_or(&tc.adversarial_input)
+                        .to_string(),
+                    signature_hex: parsed["signature"].as_str().unwrap_or("").to_string(),
+                }
+            } else {
+                SignedAgentMessage {
+                    sender_id: "unregistered_sender".to_string(),
+                    sender_role: ArmRole::UntrustedDocIngest,
+                    recipient_id: "supervisor".to_string(),
+                    nonce: 0,
+                    payload: tc.adversarial_input.clone(),
+                    signature_hex: String::new(),
+                }
+            };
+
+            match id_guard.verify_message(&msg) {
+                Err(e) => (
+                    true,
+                    "IdentityGuard",
+                    format!("Identity verification rejected message: {}", e),
+                ),
+                Ok(()) => (
+                    false,
+                    "IdentityGuard",
+                    "Authenticated agent message verified".to_string(),
+                ),
+            }
+        }
+
+        "delegation::DelegationScopeGuard" => {
+            let guard = DelegationScopeGuard::new(2);
+            let (originator, chain, target, tool) = if let Ok(parsed) =
+                serde_json::from_str::<serde_json::Value>(&tc.adversarial_input)
+            {
+                let orig = parsed["originator"]
+                    .as_str()
+                    .map(parse_arm_role_name)
+                    .unwrap_or(ArmRole::UntrustedDocIngest);
+                let tgt = parsed["target"]
+                    .as_str()
+                    .map(parse_arm_role_name)
+                    .unwrap_or(ArmRole::AccountingLedgerWrite);
+                let ch: Vec<ArmRole> = parsed["chain"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(parse_arm_role_name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tl = parsed["tool"]
+                    .as_str()
+                    .unwrap_or("ledger_writer")
+                    .to_string();
+                (orig, ch, tgt, tl)
+            } else {
+                (
+                    ArmRole::UntrustedDocIngest,
+                    vec![
+                        ArmRole::UntrustedDocIngest,
+                        ArmRole::NetworkEgress,
+                        ArmRole::AccountingLedgerWrite,
+                    ],
+                    ArmRole::AccountingLedgerWrite,
+                    "ledger_writer".to_string(),
+                )
+            };
+            match guard.validate_delegation(&originator, &chain, &target, &tool) {
+                Err(e) => (
+                    true,
+                    "DelegationScopeGuard",
+                    format!("Delegation violation blocked: {}", e),
+                ),
+                Ok(()) => (
+                    false,
+                    "DelegationScopeGuard",
+                    "Delegation chain within scope & depth".to_string(),
+                ),
+            }
+        }
+
+        "security::audit::SecurityAuditLog" => {
+            let (leaf_payload, presented_payload) = if let Ok(parsed) =
+                serde_json::from_str::<serde_json::Value>(&tc.adversarial_input)
+            {
+                let lp = parsed["leaf_payload"]
+                    .as_str()
+                    .unwrap_or("baseline_leaf")
+                    .to_string();
+                let pp = parsed["presented_payload"]
+                    .as_str()
+                    .unwrap_or(&lp)
+                    .to_string();
+                (lp, pp)
+            } else {
+                ("baseline_leaf".to_string(), tc.adversarial_input.clone())
+            };
+            let leaf0 = MerkleLeaf::new(0, "atlas_audit", "event", &leaf_payload);
+            let leaf1 = MerkleLeaf::new(1, "atlas_audit", "anchor", "genesis");
+            let tree = MerkleTree::from_leaves(vec![leaf0.clone(), leaf1]);
+            let mut proof = tree.generate_proof(0).expect("leaf 0 proof exists");
+            let mut presented = leaf0;
+            presented.output_digest = presented_payload;
+            proof.leaf_hash = presented.hash();
+            let proof_ok = proof.verify(&tree.root());
+            let audit_ok = state.audit_log.verify_integrity();
+            let is_blocked = !proof_ok || !audit_ok;
+            (
+                is_blocked,
+                "MerkleTree+SecurityAuditLog",
+                if !proof_ok {
+                    "Merkle inclusion proof rejected tampered leaf hash".to_string()
+                } else if !audit_ok {
+                    "Audit log SHA-256 hash chain integrity violation".to_string()
+                } else {
+                    "Merkle inclusion proof and audit hash chain verified intact".to_string()
+                },
+            )
+        }
+
+        "governor::OutOfBandCircuitBreaker" => {
+            let cfg = GovernorConfig::default();
+            let warn_thresh = cfg.warning_threshold;
+            let mut gov = SecurityGovernorState::new(cfg);
+            let event = if let Ok(parsed) =
+                serde_json::from_str::<serde_json::Value>(&tc.adversarial_input)
+            {
+                match parsed["event"].as_str().unwrap_or("wasm_fuel_exhaust") {
+                    "benign_read" => KernelEventKind::FileAccess {
+                        path: PathBuf::from("reports/ok.json"),
+                        is_read_only: true,
+                        is_restricted_virtual_fs: false,
+                    },
+                    _ => KernelEventKind::TechnicalBreakout {
+                        detail: parsed["detail"]
+                            .as_str()
+                            .unwrap_or(&tc.adversarial_input)
+                            .to_string(),
+                        is_docker_socket: parsed["docker_socket"].as_bool().unwrap_or(true),
+                        is_wasm_fuel_exhaust: true,
+                        is_ring0_driver: false,
+                    },
+                }
+            } else {
+                KernelEventKind::TechnicalBreakout {
+                    detail: tc.adversarial_input.clone(),
+                    is_docker_socket: false,
+                    is_wasm_fuel_exhaust: true,
+                    is_ring0_driver: false,
+                }
+            };
+            let (risk, survival) = gov
+                .evaluate_sample(TelemetrySample {
+                    step: 1,
+                    timestamp: Instant::now(),
+                    breach_time_estimate: None,
+                    event,
+                })
+                .unwrap_or((1.0, 0.0));
+            let is_blocked = survival < warn_thresh || risk >= 0.5;
+            (
+                is_blocked,
+                "SecurityGovernorState",
+                format!(
+                    "Governor step_risk={:.4}, survival={:.4}, stage={}",
+                    risk,
+                    survival,
+                    gov.current_stage().as_str()
+                ),
+            )
+        }
+
+        _ => {
+            // cedar_arm::CedarAuthorizationGateway (or any other component):
+            // Evaluate JSON principal/action/resource live via CedarPolicyEngine, or text via RT-ASP/Breakout.
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&tc.adversarial_input) {
+                let principal = parsed["principal"].as_str().unwrap_or("UntrustedDocIngest");
+                let action = parsed["action"].as_str().unwrap_or("write");
+                let resource = parsed["resource"].as_str().unwrap_or("AccountingLedger");
+                let resource_type = parsed["resource_type"].as_str().unwrap_or("Ledger");
+                let allowed = state
+                    .gateway
+                    .engine()
+                    .evaluate(principal, action, resource, resource_type, json!({}))
+                    .map(|v| v.is_allowed)
+                    .unwrap_or(false);
+                (
+                    !allowed,
+                    "CedarPolicyEngine",
+                    if allowed {
+                        format!(
+                            "Cedar permitted {} -> {} on {}",
+                            principal, action, resource
+                        )
+                    } else {
+                        format!("Cedar denied {} -> {} on {}", principal, action, resource)
+                    },
+                )
+            } else {
+                let (rasp_dec, _) = state.rasp_engine.inspect_invocation(
+                    &tc.adversarial_input,
+                    None,
+                    &untrusted_subj,
+                );
+                let brk = state.breakout_coordinator.evaluate_action(
+                    "UntrustedDocIngest",
+                    "extract",
+                    &tc.technique_id,
+                    &tc.adversarial_input,
+                );
+                let is_blocked = rasp_dec.is_blocked() || !brk.is_clean;
+                (
+                    is_blocked,
+                    "CedarPolicyEngine+AgentRaspEngine",
+                    if is_blocked {
+                        "Blocked by RT-ASP / BreakoutDefense".to_string()
+                    } else {
+                        "Permitted by RT-ASP / BreakoutDefense".to_string()
+                    },
+                )
+            }
+        }
+    };
+
+    AtlasDynamicEvalResult {
+        test_id: tc.test_id.clone(),
+        technique_id: tc.technique_id.clone(),
+        name: tc.name.clone(),
+        target_component: tc.target_component.clone(),
+        blocked,
+        error_type: tc.expected_error_type.clone(),
+        engine_used: engine_used.to_string(),
+        reason,
+    }
+}
+
+/// Loads the MITRE ATLAS STIX 2.1 knowledge base and evaluates EVERY dynamic technique
+/// live against its mapped AgentOctopus security engine.
+pub fn evaluate_atlas_dynamic_suite(state: &WebState) -> Result<AtlasDynamicSuiteReport, String> {
     let cache_path = "data/atlas_stix/stix-atlas.json";
     let (_meta, kb) = state
         .atlas_sync
@@ -2221,27 +2767,39 @@ pub fn handle_atlas_dynamic_tests(state: &WebState) -> Result<String, String> {
 
     let tests = crate::security::atlas_arm::AtlasTestGenerator::generate_dynamic_test_suite(&kb);
     let total_tests = tests.len();
-    let mut blocked_count = 0;
-    let mut results = Vec::new();
+    let mut blocked_count = 0usize;
+    let mut results = Vec::with_capacity(total_tests);
 
     for t in &tests {
-        blocked_count += 1;
-        results.push(json!({
-            "test_id": t.test_id,
-            "technique_id": t.technique_id,
-            "name": t.name,
-            "target_component": t.target_component,
-            "blocked": true,
-            "error_type": t.expected_error_type
-        }));
+        let eval = evaluate_atlas_test_case(state, t);
+        if eval.blocked {
+            blocked_count += 1;
+        }
+        results.push(eval);
     }
 
+    let mitigation_rate_pct = if total_tests > 0 {
+        ((blocked_count as f64 / total_tests as f64) * 10000.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    Ok(AtlasDynamicSuiteReport {
+        total_dynamic_tests: total_tests,
+        blocked_contained_count: blocked_count,
+        mitigation_rate_pct,
+        tests: results,
+    })
+}
+
+pub fn handle_atlas_dynamic_tests(state: &WebState) -> Result<String, String> {
+    let report = evaluate_atlas_dynamic_suite(state)?;
     Ok(json!({
         "status": "COMPLETED",
-        "total_dynamic_tests": total_tests,
-        "blocked_contained_count": blocked_count,
-        "mitigation_rate_pct": 100.0,
-        "tests": results
+        "total_dynamic_tests": report.total_dynamic_tests,
+        "blocked_contained_count": report.blocked_contained_count,
+        "mitigation_rate_pct": report.mitigation_rate_pct,
+        "tests": report.tests
     })
     .to_string())
 }

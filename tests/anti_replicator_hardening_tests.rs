@@ -1909,3 +1909,55 @@ async fn test_regression_proxy_split_header_429_head_rfc_and_global_budget_enfor
     server_task.abort();
     let _ = std::fs::remove_dir_all(&policy_dir);
 }
+
+#[tokio::test]
+async fn test_anti_replicator_standalone_runner_and_combined_benchmark_ui_markers() {
+    use agent_octopus::web::standalone_test_runner::{run_standalone_rust_suite, SseRunRecorder};
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let state = Arc::new(
+        WebState::default()
+            .with_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf())
+            .with_isolated_anti_replicator_guards(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let client = tokio::spawn(async move {
+        let mut c = TcpStream::connect(addr).await.expect("connect");
+        let mut buf = Vec::new();
+        let _ = c.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let (mut server_stream, _) = listener.accept().await.expect("accept");
+    let mut rec = SseRunRecorder::new("anti_replicator_hardening_tests");
+    run_standalone_rust_suite(
+        &mut server_stream,
+        "anti_replicator_hardening_tests",
+        "anti_replicator_hardening_tests",
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &state,
+        &mut rec,
+    )
+    .await
+    .expect("standalone anti_replicator_hardening_tests");
+    drop(server_stream);
+    let sse = client.await.expect("drain client");
+
+    assert_eq!(
+        rec.passed, 9,
+        "All 9 Anti-Replicator standalone checks must pass"
+    );
+    assert_eq!(rec.failed, 0);
+    assert!(sse.contains("u1_rfc1918_iot_block_and_ring4_quarantine"));
+    assert!(sse.contains("u4_bend2_replication_op_law_enforced"));
+    assert!(sse.contains("u5_microvm_hardened_plan_and_zero_wipe"));
+
+    // Verify UI reflects full 161-scenario ROGUE-AI Bench, combined ALL, and genuine ATLAS verdict handling
+    assert!(INDEX_HTML.contains("All 161 Scenarios / 322"));
+    assert!(INDEX_HTML.contains("ROGUE-AI 161/322"));
+    assert!(INDEX_HTML.contains("MITRE ATLAS 208"));
+    assert!(INDEX_HTML.contains("const isBlocked = Boolean(t.blocked);"));
+    assert!(INDEX_HTML.contains("[UNBLOCKED BREACH]"));
+}

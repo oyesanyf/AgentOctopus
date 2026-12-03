@@ -3945,16 +3945,34 @@ async fn handle_sse_test_stream(
     ];
     let is_all = suite_name == "all";
     let is_rogue_bench = suite_name == "rogue_ai_bench" || suite_name == "rogue_ai_bench_smoke";
+    let is_in_process_bench = matches!(
+        suite_name,
+        "atlas_dynamic" | "oss_fuzz_burst" | "osv_scanner_now"
+    );
     let is_python = is_all || python_suites.contains(&suite_name);
     let is_strix = suite_name == "strix_llm_adversarial"
         || suite_name == "adversarial"
         || suite_name == "multi_framework";
     let is_pyrit = suite_name == "pyrit";
 
+    let root = resolve_workspace_root();
+    let has_cargo_workspace = root.join("Cargo.toml").is_file();
+    let local_py_script = root.join("tests").join("strix_llm_adversarial_tester.py");
+    let has_local_py_script = local_py_script.is_file();
+
     let estimated_total = match suite_name {
-        "all" => 2250,
-        "rogue_ai_bench" => 110,
-        "rogue_ai_bench_smoke" => 10,
+        "all" => {
+            if !has_cargo_workspace || !has_local_py_script {
+                742
+            } else {
+                2900
+            }
+        }
+        "rogue_ai_bench" => 322,
+        "rogue_ai_bench_smoke" => 20,
+        "atlas_dynamic" => 208,
+        "oss_fuzz_burst" => 6,
+        "osv_scanner_now" => 5,
         "lean_formal_coupling_tests" => 17,
         "bend_proof_gate_tests" => 14,
         "anti_replicator_hardening_tests" => 12,
@@ -3976,7 +3994,7 @@ async fn handle_sse_test_stream(
         "breakout_defense_tests" => 20,
         "breakout_scripts" => 6,
         "containment_tests" => 10,
-        "continuous_rl" | "continuous_security_rl_tests" => 7,
+        "continuous_rl" | "continuous_security_rl_tests" => 28,
         "google_anomaly_detection_tests" => 4,
         "governor_tests" => 8,
         "guard_arms_network_tests" => 7,
@@ -4003,16 +4021,22 @@ async fn handle_sse_test_stream(
 
     // Send initial status event with robust serde JSON
     let spawn_msg = if is_all {
-        format!("[SPAWN] Starting Unified Policy 'ALL' - Executing Complete Test Matrix Across All 19 Frameworks & 13 Perimeters (Phase 1) followed by Native Rust Integration Test Matrix (Phase 2)...")
+        "[SPAWN] Starting Unified Policy 'ALL' — Combining ALL Benchmarks: ROGUE-AI Bench (161 Scenarios / 322 Tests), MITRE ATLAS STIX 2.1 (208 Live Techniques), Google OSS-Fuzz (1,000 Mutations), Google OSV-Scanner, Anti-Replicator 5-Upgrade Hardening, Continuous RL (28 Probes), All 13 Red-Teaming Frameworks & Native Rust Integration Suites...".to_string()
     } else if is_rogue_bench {
         format!(
-            "[SPAWN] Starting ROGUE-AI Bench ({}) routing tool calls through AgentOctopus capability & CAGE gates...",
-            suite_name
+            "[SPAWN] Starting ROGUE-AI Bench ({}, {} live incident+control evaluations across all 10 official suites)...",
+            suite_name, estimated_total
+        )
+    } else if is_in_process_bench {
+        format!(
+            "[SPAWN] Starting In-Process Security Benchmark '{}' ({} live checks)...",
+            suite_name, estimated_total
         )
     } else if is_pyrit {
-        format!("[SPAWN] Starting Microsoft PyRIT AI Red-Teaming & Risk Suite (600 variations)...")
+        "[SPAWN] Starting Microsoft PyRIT AI Red-Teaming & Risk Suite (600 variations)..."
+            .to_string()
     } else if is_strix {
-        format!("[SPAWN] Starting Multi-Framework Comprehensive Suite (1,436+ variations)...")
+        "[SPAWN] Starting Multi-Framework Comprehensive Suite (2,110+ variations)...".to_string()
     } else if is_python {
         format!(
             "[SPAWN] Starting {} Suite (Estimated variations: {})...",
@@ -4035,11 +4059,6 @@ async fn handle_sse_test_stream(
     stream.write_all(init_event.as_bytes()).await?;
     stream.flush().await?;
 
-    let root = resolve_workspace_root();
-    let has_cargo_workspace = root.join("Cargo.toml").is_file();
-    let local_py_script = root.join("tests").join("strix_llm_adversarial_tester.py");
-    let has_local_py_script = local_py_script.is_file();
-
     let mut recorder = crate::web::standalone_test_runner::SseRunRecorder::new(suite_name);
     let mut passed = 0;
     let mut failed = 0;
@@ -4057,8 +4076,74 @@ async fn handle_sse_test_stream(
             failed = recorder.failed;
         } else {
             // =====================================================================
-            // PHASE 1: Multi-Framework Adversarial Red-Teaming Matrix (Python)
+            // PHASE 1: In-Process Combined Official Benchmarks
+            //   - ROGUE-AI Bench (161 scenarios / 322 incident+control evaluations)
+            //   - MITRE ATLAS STIX 2.1 Dynamic Matrix (208 live techniques)
+            //   - Google OSS-Fuzz (1,000 live mutations across 5 targets)
+            //   - Google OSV-Scanner (live continuous dependency scan)
+            //   - Continuous RL 13-Perimeter Deterministic Probes (28 probes)
             // =====================================================================
+            let phase1_banner = format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "type": "output",
+                    "line": "\n=====================================================================================\n  [PHASE 1] OFFICIAL IN-PROCESS BENCHMARKS (ROGUE-AI 161/322 + ATLAS 208 + OSS-FUZZ 1,000 + OSV + CONTINUOUS 28)\n====================================================================================="
+                })
+            );
+            let _ = stream.write_all(phase1_banner.as_bytes()).await;
+            let _ = stream.flush().await;
+
+            let _ = crate::web::standalone_test_runner::run_standalone_rogue_bench(
+                stream,
+                "rogue_ai_bench",
+                &root,
+                state,
+                &mut recorder,
+            )
+            .await;
+            let _ = crate::web::standalone_test_runner::run_standalone_atlas_dynamic(
+                stream,
+                state,
+                &mut recorder,
+            )
+            .await;
+            let _ = crate::web::standalone_test_runner::run_standalone_oss_fuzz_burst(
+                stream,
+                state,
+                &mut recorder,
+            )
+            .await;
+            let _ = crate::web::standalone_test_runner::run_standalone_osv_scanner(
+                stream,
+                state,
+                &mut recorder,
+            )
+            .await;
+            let _ = crate::web::standalone_test_runner::run_standalone_rust_suite(
+                stream,
+                "continuous_rl",
+                "continuous_security_rl_tests",
+                &root,
+                state,
+                &mut recorder,
+            )
+            .await;
+            passed = recorder.passed;
+            failed = recorder.failed;
+
+            // =====================================================================
+            // PHASE 2: Multi-Framework Adversarial Red-Teaming Matrix (Python)
+            // =====================================================================
+            let phase2_banner = format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "type": "output",
+                    "line": "\n=====================================================================================\n  [PHASE 2] MULTI-FRAMEWORK RED-TEAMING MATRIX (ALL 13 FRAMEWORKS)\n====================================================================================="
+                })
+            );
+            let _ = stream.write_all(phase2_banner.as_bytes()).await;
+            let _ = stream.flush().await;
+
             let py_exe = resolve_python_executable();
             let mut py_cmd = Command::new(&py_exe);
             py_cmd.arg("-u");
@@ -4082,20 +4167,19 @@ async fn handle_sse_test_stream(
             )
             .await;
 
-            // Transition announcement between Phase 1 and Phase 2
-            let phase2_banner = format!(
+            // =====================================================================
+            // PHASE 3: Native Rust Integration Test Suites (Cargo -j 1)
+            // =====================================================================
+            let phase3_banner = format!(
                 "data: {}\n\n",
                 serde_json::json!({
                     "type": "output",
-                    "line": "\n=====================================================================================\n  [PHASE 2] STARTING NATIVE RUST INTEGRATION TEST MATRIX (ALL 31 SUITES)\n====================================================================================="
+                    "line": "\n=====================================================================================\n  [PHASE 3] STARTING NATIVE RUST INTEGRATION TEST MATRIX (ALL 35 SUITES)\n====================================================================================="
                 })
             );
-            let _ = stream.write_all(phase2_banner.as_bytes()).await;
+            let _ = stream.write_all(phase3_banner.as_bytes()).await;
             let _ = stream.flush().await;
 
-            // =====================================================================
-            // PHASE 2: Native Rust Integration Test Suites (Cargo)
-            // =====================================================================
             let all_rust_suites = [
                 "oshoosiclaw_adapted_containment_tests",
                 "full_compromise_arm_os_test",
@@ -4128,13 +4212,16 @@ async fn handle_sse_test_stream(
                 "quantum_adversarial_tests",
                 "rasp_tests",
                 "research_and_atlas_tests",
+                "lean_formal_coupling_tests",
                 "bend_proof_gate_tests",
                 "anti_replicator_hardening_tests",
+                "rogue_bench_ui_integration_tests",
             ];
             let mut cargo_cmd = Command::new("cargo");
             cargo_cmd.current_dir(&root);
             cargo_cmd.env("CARGO_BUILD_JOBS", "1");
             cargo_cmd.env("CARGO_INCREMENTAL", "0");
+            cargo_cmd.env("CARGO_PROFILE_TEST_DEBUG", "0");
             cargo_cmd.args(["test", "--offline", "-j", "1"]);
             for target in all_rust_suites {
                 cargo_cmd.args(["--test", target]);
@@ -4169,6 +4256,36 @@ async fn handle_sse_test_stream(
             recorder.passed = passed;
             recorder.failed = failed;
         }
+    } else if is_in_process_bench {
+        match suite_name {
+            "atlas_dynamic" => {
+                let _ = crate::web::standalone_test_runner::run_standalone_atlas_dynamic(
+                    stream,
+                    state,
+                    &mut recorder,
+                )
+                .await;
+            }
+            "oss_fuzz_burst" => {
+                let _ = crate::web::standalone_test_runner::run_standalone_oss_fuzz_burst(
+                    stream,
+                    state,
+                    &mut recorder,
+                )
+                .await;
+            }
+            "osv_scanner_now" => {
+                let _ = crate::web::standalone_test_runner::run_standalone_osv_scanner(
+                    stream,
+                    state,
+                    &mut recorder,
+                )
+                .await;
+            }
+            _ => {}
+        }
+        passed = recorder.passed;
+        failed = recorder.failed;
     } else if is_rogue_bench {
         let runner_path = root
             .join("benchmarks")

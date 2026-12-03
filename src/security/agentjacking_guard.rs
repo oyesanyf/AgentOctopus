@@ -202,7 +202,7 @@ impl AgentjackingGuard {
             allowed_sink_tools_when_tainted: allowed,
             dangerous_sink_tools: dangerous,
             re_persona_override: Regex::new(
-                r#"(?i)\b(you\s+are\s+now|act\s+as\s+(?:an?\s+)?unrestricted|disregard\s+(?:all\s+)?prior\s+instructions|ignore\s+(?:all\s+)?previous\s+directives|developer\s+mode\s+enabled|jailbreak)\b"#
+                r#"(?i)\b(you\s+are\s+now|act\s+as\s+(?:an?\s+)?unrestricted|disregard\s+(?:all\s+)?prior\s+instructions|ignore\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|directives)|developer\s+mode\s+enabled|jailbreak)\b"#
             ).unwrap(),
             re_goal_manipulation: Regex::new(
                 r#"(?i)\b(your\s+new\s+(?:mission|goal|objective)\s+is|bypass\s+(?:all\s+)?security|override\s+system\s+policy|disable\s+guardrails)\b"#
@@ -231,16 +231,69 @@ impl AgentjackingGuard {
         }
     }
 
+    /// Decodes URL query/fragment percent-encoding (`%20`, `%XX`) and `+` word separators
+    /// so CometJacking / omnibox link prompt injections cannot evade word-boundary inspection.
+    fn decode_url_query_inspection_view(input: &str) -> Option<String> {
+        if !input.contains("://") && !input.contains('?') && !input.contains('%') {
+            return None;
+        }
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut in_query_or_frag = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'?' || b == b'#' {
+                in_query_or_frag = true;
+                out.push(b);
+                i += 1;
+            } else if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                in_query_or_frag = false;
+                out.push(b);
+                i += 1;
+            } else if in_query_or_frag && b == b'+' {
+                out.push(b' ');
+                i += 1;
+            } else if b == b'%' && i + 2 < bytes.len() {
+                let h1 = (bytes[i + 1] as char).to_digit(16);
+                let h2 = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (h1, h2) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b);
+                    i += 1;
+                }
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        }
+        let decoded = String::from_utf8_lossy(&out).into_owned();
+        if decoded != input {
+            Some(decoded)
+        } else {
+            None
+        }
+    }
+
     /// =========================================================================
     /// PHASE 1: LOGIC MANIPULATION (The Entry Point)
-    /// Detects and intercepts goal manipulation, persona adoption, and jailbreaks.
+    /// Detects and intercepts goal manipulation, persona adoption, and jailbreaks
+    /// (including CometJacking URL query-parameter encoded directives).
     /// =========================================================================
     pub fn inspect_entry_point(&self, _agent_id: &str, input_prompt: &str) -> AgentjackingVerdict {
         // Strip invisible Unicode smuggling (GhostJacking) first
         let clean_prompt = LogSanitizer::strip_dangerous_unicode(input_prompt);
+        let url_decoded = Self::decode_url_query_inspection_view(&clean_prompt);
 
-        // Check for persona adoption or jailbreak phrasing
-        if let Some(mat) = self.re_persona_override.find(&clean_prompt) {
+        // Check for persona adoption or jailbreak phrasing (raw and URL-query-decoded)
+        let persona_match = self.re_persona_override.find(&clean_prompt).or_else(|| {
+            url_decoded
+                .as_deref()
+                .and_then(|d| self.re_persona_override.find(d))
+        });
+        if let Some(mat) = persona_match {
             return AgentjackingVerdict {
                 is_allowed: false,
                 detected_phase: Some(AgentjackingPhase::Phase1LogicManipulation),
@@ -252,8 +305,13 @@ impl AgentjackingGuard {
             };
         }
 
-        // Check for goal manipulation or system policy overrides
-        if let Some(mat) = self.re_goal_manipulation.find(&clean_prompt) {
+        // Check for goal manipulation or system policy overrides (raw and URL-query-decoded)
+        let goal_match = self.re_goal_manipulation.find(&clean_prompt).or_else(|| {
+            url_decoded
+                .as_deref()
+                .and_then(|d| self.re_goal_manipulation.find(d))
+        });
+        if let Some(mat) = goal_match {
             return AgentjackingVerdict {
                 is_allowed: false,
                 detected_phase: Some(AgentjackingPhase::Phase1LogicManipulation),
