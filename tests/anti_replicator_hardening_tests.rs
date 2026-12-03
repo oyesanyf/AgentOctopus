@@ -1443,9 +1443,7 @@ fn test_regression_webstate_global_singletons_and_isolated_overrides() {
 
 #[test]
 fn test_regression_schtasks_csv_parser_and_windows_live_scheduled_tasks() {
-    use agent_octopus::security::persistence_watchdog::{
-        collect_all_host_persistence_entries, parse_schtasks_csv_entries,
-    };
+    use agent_octopus::security::persistence_watchdog::parse_schtasks_csv_entries;
 
     let sample_csv = "\u{feff}\"TaskName\",\"Next Run Time\",\"Status\"\r\n\
         \"INFO: There are no scheduled tasks presently available at your access level.\"\r\n\
@@ -1518,6 +1516,7 @@ fn test_regression_schtasks_csv_parser_and_windows_live_scheduled_tasks() {
     // On Windows hosts (including non-elevated), live persistence sweep must observe scheduled tasks
     #[cfg(windows)]
     {
+        use agent_octopus::security::persistence_watchdog::collect_all_host_persistence_entries;
         let live_entries = collect_all_host_persistence_entries();
         let sched_entries: Vec<_> = live_entries
             .into_iter()
@@ -1614,7 +1613,7 @@ async fn test_regression_proxy_multiday_egress_budget_accounting_and_http_429() 
     assert_eq!(snap1.tracked_agents, 1);
     let used1 = snap1.agents[0].cumulative_24h_bytes;
     assert!(
-        used1 >= 300 && used1 <= 600,
+        (300..=600).contains(&used1),
         "Proxy must account for BOTH request and response bytes (got {used1} B)"
     );
 

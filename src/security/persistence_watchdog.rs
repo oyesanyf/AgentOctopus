@@ -32,6 +32,7 @@ pub const DEFAULT_24H_EGRESS_BUDGET_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB / 2
 pub const DEFAULT_7D_EGRESS_BUDGET_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB / 7d
 
 const MAX_PERSISTENCE_READ_BYTES: u64 = 256 * 1024;
+#[cfg(windows)]
 const MAX_WINDOWS_SCHEDULED_TASKS: usize = 512;
 #[cfg(windows)]
 const MAX_SCHTASKS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
