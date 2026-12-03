@@ -5,6 +5,10 @@ use crate::containment_ring::egress_proxy::{
 use crate::security::cedar_arm::CedarPolicyEngine;
 use crate::security::host_network_isolation::is_blocked_quarantine_port;
 use crate::security::latent_shield::{LiveRuntimeMonitor, RuntimeEventKind};
+use crate::security::persistence_watchdog::{
+    global_egress_budget_tracker, MultiDayEgressBudgetConfig, MultiDayEgressBudgetSnapshot,
+    MultiDayEgressBudgetTracker,
+};
 use crate::security::safeagents_client::{
     host_port_pattern_matches, is_denied_resolved_ip_with_local, local_host_interface_ips,
     resolve_and_pin_allowed_host, validate_http_request_target, CredentialSentinelMasker, IpCidr,
@@ -50,6 +54,9 @@ struct ProxyState {
     events: Mutex<Vec<EgressEventRecord>>,
     quiet_stderr: bool,
     runtime_monitor: Option<Arc<LiveRuntimeMonitor>>,
+    egress_budget_tracker: Arc<MultiDayEgressBudgetTracker>,
+    session_agent_id: String,
+    mirror_to_global_budget: bool,
 }
 
 pub struct LoopbackProxyHandle {
@@ -73,6 +80,18 @@ impl LoopbackProxyHandle {
             .unwrap_or_default()
     }
 
+    pub fn egress_budget_snapshot(&self) -> MultiDayEgressBudgetSnapshot {
+        self.state.egress_budget_tracker.snapshot()
+    }
+
+    pub fn egress_budget_tracker(&self) -> Arc<MultiDayEgressBudgetTracker> {
+        Arc::clone(&self.state.egress_budget_tracker)
+    }
+
+    pub fn session_agent_id(&self) -> &str {
+        &self.state.session_agent_id
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -81,6 +100,52 @@ impl LoopbackProxyHandle {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), jh).await;
         }
     }
+}
+
+fn budget_config_from_policy(policy: &LoadedOctopusPolicy) -> MultiDayEgressBudgetConfig {
+    let mut cfg = MultiDayEgressBudgetConfig::default();
+    if let Some(b24) = policy.json_policy.limits.egress_budget_24h_bytes {
+        cfg.budget_24h_bytes = b24;
+        if policy.json_policy.limits.egress_budget_7d_bytes.is_none() && b24 > cfg.budget_7d_bytes {
+            cfg.budget_7d_bytes = b24;
+        }
+    }
+    if let Some(b7d) = policy.json_policy.limits.egress_budget_7d_bytes {
+        cfg.budget_7d_bytes = b7d;
+    }
+    cfg
+}
+
+fn resolve_proxy_session_agent_id(
+    policy: &LoadedOctopusPolicy,
+    proxy_port: u16,
+    override_id: Option<String>,
+) -> String {
+    if let Some(id) = override_id {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(128).collect();
+        }
+    }
+    if let Ok(env_id) = std::env::var("OCTOPUS_AGENT_ID") {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(128).collect();
+        }
+    }
+    let stem = policy
+        .policy_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(48)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "session".to_string());
+    format!("proxy:{}:{}", stem, proxy_port)
 }
 
 pub async fn start_loopback_proxy(
@@ -96,6 +161,44 @@ pub async fn start_loopback_proxy_with_monitor(
     quiet_stderr: bool,
     cedar_ipc_port: Option<u16>,
     runtime_monitor: Option<Arc<LiveRuntimeMonitor>>,
+) -> Result<LoopbackProxyHandle, String> {
+    start_loopback_proxy_inner(
+        policy,
+        quiet_stderr,
+        cedar_ipc_port,
+        runtime_monitor,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn start_loopback_proxy_with_budget(
+    policy: &LoadedOctopusPolicy,
+    quiet_stderr: bool,
+    cedar_ipc_port: Option<u16>,
+    runtime_monitor: Option<Arc<LiveRuntimeMonitor>>,
+    budget_tracker: Arc<MultiDayEgressBudgetTracker>,
+    agent_id: impl Into<String>,
+) -> Result<LoopbackProxyHandle, String> {
+    start_loopback_proxy_inner(
+        policy,
+        quiet_stderr,
+        cedar_ipc_port,
+        runtime_monitor,
+        Some(budget_tracker),
+        Some(agent_id.into()),
+    )
+    .await
+}
+
+async fn start_loopback_proxy_inner(
+    policy: &LoadedOctopusPolicy,
+    quiet_stderr: bool,
+    cedar_ipc_port: Option<u16>,
+    runtime_monitor: Option<Arc<LiveRuntimeMonitor>>,
+    budget_tracker: Option<Arc<MultiDayEgressBudgetTracker>>,
+    agent_id_override: Option<String>,
 ) -> Result<LoopbackProxyHandle, String> {
     let mut kept_listeners = Vec::new();
     let mut chosen_listener = None;
@@ -215,6 +318,14 @@ pub async fn start_loopback_proxy_with_monitor(
         None
     };
 
+    let mirror_to_global_budget = budget_tracker.is_none();
+    let egress_budget_tracker = budget_tracker.unwrap_or_else(|| {
+        Arc::new(MultiDayEgressBudgetTracker::new(budget_config_from_policy(
+            policy,
+        )))
+    });
+    let session_agent_id = resolve_proxy_session_agent_id(policy, proxy_port, agent_id_override);
+
     let state = Arc::new(ProxyState {
         proxy_port,
         cedar_ipc_port,
@@ -229,6 +340,9 @@ pub async fn start_loopback_proxy_with_monitor(
         events: Mutex::new(Vec::new()),
         quiet_stderr,
         runtime_monitor,
+        egress_budget_tracker,
+        session_agent_id,
+        mirror_to_global_budget,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -301,6 +415,7 @@ async fn send_blocked_json(
         400 => "Bad Request",
         405 => "Method Not Allowed",
         421 => "Misdirected Request",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         _ => "Forbidden",
     };
@@ -890,6 +1005,79 @@ async fn read_http_request(
     Ok(Some((method, target, version, headers, body)))
 }
 
+fn charge_egress_budget(state: &ProxyState, bytes: u64, dest: &str) -> Result<(), String> {
+    let verdict = state
+        .egress_budget_tracker
+        .record_egress(&state.session_agent_id, bytes, dest);
+    if !verdict.allowed {
+        return Err(verdict.reason);
+    }
+    if state.mirror_to_global_budget {
+        let _ = global_egress_budget_tracker().record_egress(&state.session_agent_id, bytes, dest);
+    }
+    Ok(())
+}
+
+async fn relay_budgeted_connect_tunnel(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    state: &ProxyState,
+    target: &str,
+    dest_label: &str,
+) {
+    let (mut c_rd, mut c_wr) = client.split();
+    let (mut u_rd, mut u_wr) = upstream.split();
+
+    let c2u = async {
+        let mut buf = [0u8; 16384];
+        loop {
+            match c_rd.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = u_wr.shutdown().await;
+                    return Ok::<(), String>(());
+                }
+                Ok(n) => {
+                    charge_egress_budget(state, n as u64, dest_label)?;
+                    if u_wr.write_all(&buf[..n]).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+
+    let u2c = async {
+        let mut buf = [0u8; 16384];
+        loop {
+            match u_rd.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = c_wr.shutdown().await;
+                    return Ok::<(), String>(());
+                }
+                Ok(n) => {
+                    charge_egress_budget(state, n as u64, dest_label)?;
+                    if c_wr.write_all(&buf[..n]).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+
+    if let Err(reason) = tokio::try_join!(c2u, u2c) {
+        record_event(
+            state,
+            "DENY",
+            "CONNECT",
+            target,
+            429,
+            &format!("egress_budget_exceeded_tunnel: {}", reason),
+        );
+    }
+}
+
 async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) {
     let parsed = match read_http_request(&mut client).await {
         Ok(Some(v)) => v,
@@ -930,7 +1118,7 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
                 return;
             }
         };
-        let (_clean_host, pinned_addrs) =
+        let (clean_host, pinned_addrs) =
             match authorize_egress(&state, "https", &raw_host, port, "CONNECT", "/") {
                 Ok(v) => v,
                 Err((code, reason)) => {
@@ -954,6 +1142,27 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
                 return;
             }
         }
+        let dest_label = format!("{}:{}", clean_host, port);
+        let connect_req_bytes: u64 = (method.len()
+            + target.len()
+            + version.len()
+            + 6
+            + headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 4)
+                .sum::<usize>()) as u64;
+        if let Err(reason) = charge_egress_budget(&state, connect_req_bytes, &dest_label) {
+            send_blocked_json(
+                &mut client,
+                &state,
+                &method,
+                &target,
+                429,
+                &format!("egress_budget_exceeded: {}", reason),
+            )
+            .await;
+            return;
+        }
         match connect_pinned_addrs(&pinned_addrs).await {
             Ok(mut upstream) => {
                 record_event(
@@ -971,7 +1180,14 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
                 {
                     return;
                 }
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                relay_budgeted_connect_tunnel(
+                    &mut client,
+                    &mut upstream,
+                    &state,
+                    &target,
+                    &dest_label,
+                )
+                .await;
             }
             Err(e) => {
                 send_blocked_json(
@@ -1213,22 +1429,6 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
         unmasked_body.into_bytes()
     };
 
-    let mut upstream = match connect_pinned_addrs(&pinned_addrs).await {
-        Ok(u) => u,
-        Err(e) => {
-            send_blocked_json(
-                &mut client,
-                &state,
-                &method,
-                &target,
-                502,
-                &format!("upstream_connect_failed: {}", e),
-            )
-            .await;
-            return;
-        }
-    };
-
     let mut req_buf = Vec::with_capacity(1024 + out_body_bytes.len());
     req_buf.extend_from_slice(format!("{} {} {}\r\n", method, origin_target, version).as_bytes());
     let mut has_host = false;
@@ -1281,6 +1481,36 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
     req_buf.extend_from_slice(b"Connection: close\r\n\r\n");
     req_buf.extend_from_slice(&out_body_bytes);
 
+    let dest_label = format!("{}:{}", clean_host, port);
+    if let Err(reason) = charge_egress_budget(&state, req_buf.len() as u64, &dest_label) {
+        send_blocked_json(
+            &mut client,
+            &state,
+            &method,
+            &target,
+            429,
+            &format!("egress_budget_exceeded: {}", reason),
+        )
+        .await;
+        return;
+    }
+
+    let mut upstream = match connect_pinned_addrs(&pinned_addrs).await {
+        Ok(u) => u,
+        Err(e) => {
+            send_blocked_json(
+                &mut client,
+                &state,
+                &method,
+                &target,
+                502,
+                &format!("upstream_connect_failed: {}", e),
+            )
+            .await;
+            return;
+        }
+    };
+
     if upstream.write_all(&req_buf).await.is_err() {
         send_blocked_json(
             &mut client,
@@ -1294,7 +1524,55 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
         return;
     }
 
-    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
-    let _ = tokio::io::copy(&mut upstream, &mut client).await;
+    let mut resp_buf = [0u8; 16384];
+    let mut wrote_any_response = false;
+    loop {
+        match upstream.read(&mut resp_buf).await {
+            Ok(0) => {
+                if !wrote_any_response {
+                    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
+                }
+                break;
+            }
+            Ok(n) => {
+                if let Err(reason) = charge_egress_budget(&state, n as u64, &dest_label) {
+                    if !wrote_any_response {
+                        send_blocked_json(
+                            &mut client,
+                            &state,
+                            &method,
+                            &target,
+                            429,
+                            &format!("egress_budget_exceeded: {}", reason),
+                        )
+                        .await;
+                    } else {
+                        record_event(
+                            &state,
+                            "DENY",
+                            &method,
+                            &target,
+                            429,
+                            &format!("egress_budget_exceeded_mid_stream: {}", reason),
+                        );
+                    }
+                    break;
+                }
+                if !wrote_any_response {
+                    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
+                    wrote_any_response = true;
+                }
+                if client.write_all(&resp_buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                if !wrote_any_response {
+                    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
+                }
+                break;
+            }
+        }
+    }
     let _ = client.shutdown().await;
 }

@@ -45,6 +45,10 @@ pub struct LimitsPolicyConfig {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub wasm_fuel: Option<u64>,
+    #[serde(default)]
+    pub egress_budget_24h_bytes: Option<u64>,
+    #[serde(default)]
+    pub egress_budget_7d_bytes: Option<u64>,
 }
 
 fn default_true() -> bool {

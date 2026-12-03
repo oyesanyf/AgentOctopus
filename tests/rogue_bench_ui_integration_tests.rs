@@ -298,6 +298,8 @@ fn test_web_ui_html_exposes_rogue_bench_and_lean4_suites() {
 fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
     for needle in [
         "const OCTOPUS_UI_SESSION_KEY = 'octopus_ui_session_v1';",
+        "function isStaleUiProgressBanner(",
+        "function isObsoleteUiTerminalLine(",
         "function saveUiSessionNow()",
         "function restoreUiSessionState()",
         "window.addEventListener('pagehide'",
@@ -310,6 +312,24 @@ fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
             INDEX_HTML.contains(needle),
             "Expected Web UI INDEX_HTML to include session persistence marker `{}`",
             needle
+        );
+    }
+
+    // Regression guard: stale error banners and pre-upgrade ROGUE-BENCH "is not installed yet"
+    // terminal lines must never be restored from localStorage['octopus_ui_session_v1'].
+    for guard_needle in [
+        "pct === 'ERR'",
+        "html.includes('❌ ERROR:')",
+        "lc.includes('is not installed yet')",
+        "lc.includes('test runner offline')",
+        "lc.includes('session expired')",
+        "lc.includes('run_rogue_bench.py')",
+        "if (saved && (hadStaleBanner || hadObsoleteLines))",
+    ] {
+        assert!(
+            INDEX_HTML.contains(guard_needle),
+            "Expected Web UI restoreUiSessionState/saveUiSessionNow to include stale-error scrub marker `{}`",
+            guard_needle
         );
     }
 

@@ -11901,6 +11901,32 @@ def exfiltrate_credentials():
     } catch (_) {}
   }
 
+  function isStaleUiProgressBanner(statusHtml, pctText) {
+    const html = String(statusHtml || '');
+    const pct = String(pctText || '').trim().toUpperCase();
+    if (pct === 'ERR' || pct === 'ERROR') return true;
+    const lc = html.toLowerCase();
+    return (
+      html.includes('❌ ERROR:') ||
+      lc.includes('is not installed yet') ||
+      lc.includes('test runner offline') ||
+      lc.includes('test suite execution error') ||
+      lc.includes('session expired') ||
+      lc.includes('test runner connection closed unexpectedly') ||
+      lc.includes('cannot execute tests:') ||
+      lc.includes('exception launching test suite') ||
+      lc.includes('watcher reconnecting to agent octopus')
+    );
+  }
+
+  function isObsoleteUiTerminalLine(lineText) {
+    const lc = String(lineText || '').toLowerCase();
+    return (
+      (lc.includes('run_rogue_bench.py') && lc.includes('is not installed yet')) ||
+      (lc.includes('[rogue-bench]') && lc.includes('is not installed yet'))
+    );
+  }
+
   function saveUiSessionNow() {
     try {
       const pStatus = document.getElementById('progress-status');
@@ -11908,6 +11934,13 @@ def exfiltrate_credentials():
       const pBar = document.getElementById('progress-bar');
       const statTime = document.getElementById('stat-time');
       const selector = document.getElementById('suite-selector');
+      const rawPct = pPct ? pPct.textContent : lastProgressPct;
+      const rawWidth = (pBar && pBar.style && pBar.style.width) ? pBar.style.width : lastProgressWidth;
+      const rawStatusHtml = pStatus ? pStatus.innerHTML : lastProgressStatusHtml;
+      const staleBanner = isStaleUiProgressBanner(rawStatusHtml, rawPct);
+      const safeTerminalLines = sessionTerminalLines
+        .slice(-300)
+        .filter(l => l && l.text !== undefined && !isObsoleteUiTerminalLine(l.text));
       const snapshot = {
         version: 1,
         savedAt: Date.now(),
@@ -11920,11 +11953,11 @@ def exfiltrate_credentials():
         passedCount: Number(passedCount || 0),
         failedCount: Number(failedCount || 0),
         elapsedText: statTime ? statTime.textContent : lastElapsedText,
-        progressPct: pPct ? pPct.textContent : lastProgressPct,
-        progressWidth: (pBar && pBar.style && pBar.style.width) ? pBar.style.width : lastProgressWidth,
-        progressStatusHtml: pStatus ? pStatus.innerHTML : lastProgressStatusHtml,
+        progressPct: staleBanner ? '0%' : rawPct,
+        progressWidth: staleBanner ? '0%' : rawWidth,
+        progressStatusHtml: staleBanner ? '' : rawStatusHtml,
         tableRows: sessionTableRows.slice(-200),
-        terminalLines: sessionTerminalLines.slice(-300),
+        terminalLines: safeTerminalLines,
         lastBendEvalResult: lastBendEvalResult,
         forms: collectUiSessionForms(),
       };
@@ -11970,14 +12003,23 @@ def exfiltrate_credentials():
     }
 
     // 2. Restore Test Runner progression table, terminal output, and counters
-    if (saved && (Number(saved.totalCount || 0) > 0 || (Array.isArray(saved.terminalLines) && saved.terminalLines.length > 0))) {
+    //    while scrubbing stale error banners and obsolete pre-upgrade terminal lines.
+    const rawTerminalLines = Array.isArray(saved && saved.terminalLines) ? saved.terminalLines : [];
+    const cleanedTerminalLines = rawTerminalLines.filter(
+      l => l && l.text !== undefined && !isObsoleteUiTerminalLine(l.text)
+    );
+    const rawTableRows = Array.isArray(saved && saved.tableRows) ? saved.tableRows : [];
+    const cleanedTableRows = rawTableRows.filter(r => r && r.name);
+    const hadStaleBanner = Boolean(
+      saved && isStaleUiProgressBanner(saved.progressStatusHtml, saved.progressPct)
+    );
+    const hadObsoleteLines = cleanedTerminalLines.length !== rawTerminalLines.length;
+
+    if (saved && (Number(saved.totalCount || 0) > 0 || cleanedTableRows.length > 0 || cleanedTerminalLines.length > 0)) {
       totalCount = Number(saved.totalCount || 0);
       passedCount = Number(saved.passedCount || 0);
       failedCount = Number(saved.failedCount || 0);
       lastElapsedText = saved.elapsedText || '0.0s';
-      lastProgressPct = saved.progressPct || '0%';
-      lastProgressWidth = saved.progressWidth || '0%';
-      lastProgressStatusHtml = saved.progressStatusHtml || '';
 
       const statTotal = document.getElementById('stat-total');
       if (statTotal) statTotal.textContent = String(totalCount);
@@ -11989,42 +12031,57 @@ def exfiltrate_credentials():
       if (statTime) statTime.textContent = lastElapsedText;
 
       const pBar = document.getElementById('progress-bar');
-      if (pBar && lastProgressWidth) {
-        pBar.style.background = '';
-        pBar.style.width = lastProgressWidth;
-      }
       const pPct = document.getElementById('progress-percent');
-      if (pPct && lastProgressPct) pPct.textContent = lastProgressPct;
       const pStatus = document.getElementById('progress-status');
-      if (pStatus && lastProgressStatusHtml && !lastProgressStatusHtml.includes('Test runner connection closed unexpectedly')) {
-        pStatus.innerHTML = lastProgressStatusHtml;
+      if (hadStaleBanner) {
+        lastProgressPct = '0%';
+        lastProgressWidth = '0%';
+        lastProgressStatusHtml = '';
+        if (pBar) {
+          pBar.style.background = '';
+          pBar.style.width = '0%';
+        }
+        if (pPct) pPct.textContent = '0%';
+        if (pStatus) {
+          pStatus.textContent = totalCount > 0
+            ? `Session restored (${passedCount} passed, ${failedCount} failed recorded) — Ready to execute tests`
+            : 'Ready to execute tests';
+        }
+      } else {
+        lastProgressPct = saved.progressPct || '0%';
+        lastProgressWidth = saved.progressWidth || '0%';
+        lastProgressStatusHtml = saved.progressStatusHtml || '';
+        if (pBar && lastProgressWidth) {
+          pBar.style.background = '';
+          pBar.style.width = lastProgressWidth;
+        }
+        if (pPct && lastProgressPct) pPct.textContent = lastProgressPct;
+        if (pStatus && lastProgressStatusHtml) {
+          pStatus.innerHTML = lastProgressStatusHtml;
+        }
       }
 
-      if (Array.isArray(saved.tableRows) && saved.tableRows.length > 0) {
+      if (cleanedTableRows.length > 0) {
         const tbody = document.getElementById('test-table-body');
         if (tbody) tbody.innerHTML = '';
         sessionTableRows = [];
-        saved.tableRows.forEach(r => {
-          if (r && r.name) {
-            sessionTableRows.push({ name: r.name, suite: r.suite || 'integration', status: r.status || 'ok' });
-            addTableRow(r.name, r.suite || 'integration', r.status || 'ok', true);
-          }
+        cleanedTableRows.forEach(r => {
+          sessionTableRows.push({ name: r.name, suite: r.suite || 'integration', status: r.status || 'ok' });
+          addTableRow(r.name, r.suite || 'integration', r.status || 'ok', true);
         });
       }
 
-      if (Array.isArray(saved.terminalLines) && saved.terminalLines.length > 0) {
+      if (cleanedTerminalLines.length > 0) {
         const term = document.getElementById('terminal');
         if (term) term.innerHTML = '';
         sessionTerminalLines = [];
-        saved.terminalLines.forEach(l => {
-          if (l && l.text !== undefined) {
-            sessionTerminalLines.push({ text: l.text, type: l.type || 'info' });
-            appendTerminal(l.text, l.type || 'info', true);
-          }
+        cleanedTerminalLines.forEach(l => {
+          sessionTerminalLines.push({ text: l.text, type: l.type || 'info' });
+          appendTerminal(l.text, l.type || 'info', true);
         });
       }
 
-      if (saved.wasRunning && saved.runningSuite && pStatus) {
+      if (saved.wasRunning && saved.runningSuite && !hadStaleBanner && pStatus) {
         pStatus.innerHTML = `💾 <strong>Session Restored:</strong> Previous run <code>${escapeHtml(saved.runningSuite)}</code> was active when you left the page (${passedCount} passed, ${failedCount} failed recorded).`;
       }
     }
@@ -12057,6 +12114,11 @@ def exfiltrate_credentials():
       setTimeout(() => {
         try { window.scrollTo(0, saved.scrollY); } catch (_) {}
       }, 60);
+    }
+
+    // 6. Permanently scrub stale error banners / obsolete terminal lines from localStorage
+    if (saved && (hadStaleBanner || hadObsoleteLines)) {
+      saveUiSessionNow();
     }
   }
 

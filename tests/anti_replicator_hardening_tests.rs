@@ -1345,3 +1345,398 @@ fn test_regression_lateral_zone_udp_fp_listen_spoof_persistence_utf16_outbound_j
         "Live Micro-VM launch with missing rootfs/backend must fail closed"
     );
 }
+
+#[test]
+fn test_regression_webstate_global_singletons_and_isolated_overrides() {
+    use agent_octopus::security::exec_sensor::record_exec_event;
+    use agent_octopus::security::host_network_isolation::global_lateral_movement_blocker;
+    use std::sync::Arc;
+
+    // 1. Default WebState shares global exec_guard (subscribed to EXEC_SENSOR_BUFFER) & global_lateral_movement_blocker
+    let shared_state = WebState::default()
+        .with_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
+    let before_status: serde_json::Value =
+        serde_json::from_str(&handle_anti_replicator_status(&shared_state)).unwrap();
+    let before_exec_blocks = before_status["upgrade2_weight_and_exec_guard"]["exec_guard"]
+        ["total_blocked"]
+        .as_u64()
+        .unwrap_or(0);
+    let before_lat_blocks = before_status["upgrade1_lateral_blocker"]["total_blocked"]
+        .as_u64()
+        .unwrap_or(0);
+
+    // Push a live process spawn threat through EXEC_SENSOR_BUFFER -> GLOBAL_EXEC_GUARD
+    let unique_cmd = "ollama serve --host 0.0.0.0 --tag live_sensor_bridge_check";
+    record_exec_event(ExecEvent::new_start(
+        54320,
+        1,
+        "ollama.exe".to_string(),
+        unique_cmd.to_string(),
+        None,
+        None,
+    ));
+
+    // Evaluate a live block directly on global_lateral_movement_blocker()
+    let lat_verdict = global_lateral_movement_blocker().evaluate_outbound_connection(
+        54321,
+        "python.exe",
+        "192.168.77.88",
+        5555,
+        None,
+    );
+    assert!(!lat_verdict.allowed);
+    global_lateral_movement_blocker().clear_quarantine_for_pid(54321);
+
+    let after_status: serde_json::Value =
+        serde_json::from_str(&handle_anti_replicator_status(&shared_state)).unwrap();
+    let after_exec_blocks = after_status["upgrade2_weight_and_exec_guard"]["exec_guard"]
+        ["total_blocked"]
+        .as_u64()
+        .unwrap_or(0);
+    let after_lat_blocks = after_status["upgrade1_lateral_blocker"]["total_blocked"]
+        .as_u64()
+        .unwrap_or(0);
+
+    assert!(
+        after_exec_blocks > before_exec_blocks,
+        "GET /api/anti-replicator/status must reflect live EXEC_SENSOR_BUFFER -> GLOBAL_EXEC_GUARD blocks ({before_exec_blocks} -> {after_exec_blocks})"
+    );
+    assert!(
+        after_status["upgrade2_weight_and_exec_guard"]["exec_guard"]["recent_alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["cmdline"] == unique_cmd),
+        "Live EXEC_SENSOR_BUFFER alert must appear in /api/anti-replicator/status recent_alerts"
+    );
+    assert!(
+        after_lat_blocks > before_lat_blocks,
+        "GET /api/anti-replicator/status must reflect live global_lateral_movement_blocker() blocks ({before_lat_blocks} -> {after_lat_blocks})"
+    );
+
+    // 2. Isolated override builder keeps test state cleanly separated from globals
+    let isolated_state = WebState::default()
+        .with_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf())
+        .with_isolated_anti_replicator_guards();
+    let iso_status: serde_json::Value =
+        serde_json::from_str(&handle_anti_replicator_status(&isolated_state)).unwrap();
+    assert_eq!(
+        iso_status["upgrade2_weight_and_exec_guard"]["exec_guard"]["total_blocked"],
+        0
+    );
+    assert_eq!(iso_status["upgrade1_lateral_blocker"]["total_blocked"], 0);
+
+    // Individual override builder also works
+    let custom_exec = Arc::new(AntiReplicatorExecGuard::new(true));
+    let _ = custom_exec.evaluate_spawn(1, 1, "nc", "nc 10.0.0.1 4444");
+    let custom_state = WebState::default()
+        .with_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf())
+        .with_exec_guard(custom_exec);
+    let custom_status: serde_json::Value =
+        serde_json::from_str(&handle_anti_replicator_status(&custom_state)).unwrap();
+    assert_eq!(
+        custom_status["upgrade2_weight_and_exec_guard"]["exec_guard"]["total_blocked"],
+        1
+    );
+}
+
+#[test]
+fn test_regression_schtasks_csv_parser_and_windows_live_scheduled_tasks() {
+    use agent_octopus::security::persistence_watchdog::{
+        collect_all_host_persistence_entries, parse_schtasks_csv_entries,
+    };
+
+    let sample_csv = "\u{feff}\"TaskName\",\"Next Run Time\",\"Status\"\r\n\
+        \"INFO: There are no scheduled tasks presently available at your access level.\"\r\n\
+        \"\\OneDrive Startup Task-S-1-5-21\",\"N/A\",\"Ready\"\r\n\
+        \"\\GoogleUser\\GoogleUpdater\\Updater, \"\"v2\"\"\",\"12/3/2026 5:57:29 AM\",\"Ready\"\r\n\
+        \"\\GoogleUser\\GoogleUpdater\\Updater, \"\"v2\"\"\",\"12/3/2026 6:57:29 AM\",\"Ready\"\r\n\
+        \"\\Microsoft\\Windows\\Backup\\DisabledJob\",\"N/A\",\"Disabled\"\r\n\
+        \"\\Rogue\\powershell_beacon\",\"12/3/2026 6:00:00 AM\",\"Running\"\r\n";
+
+    let entries = parse_schtasks_csv_entries(sample_csv, 64);
+    assert_eq!(
+        entries.len(),
+        4,
+        "must skip header/INFO lines and deduplicate repeated trigger rows"
+    );
+    assert!(entries
+        .iter()
+        .all(|e| e.surface == PersistenceSurfaceKind::WindowsScheduledTask));
+    assert!(entries.iter().any(|e| e.name == r#"Updater, "v2""#));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "powershell_beacon" && e.suspicious),
+        "suspicious task name containing powershell must be flagged"
+    );
+
+    // Bounded max_entries enforcement
+    assert_eq!(parse_schtasks_csv_entries(sample_csv, 2).len(), 2);
+    assert_eq!(parse_schtasks_csv_entries(sample_csv, 0).len(), 0);
+
+    // Next Run Time tick + Ready<->Running transition must NOT false-positive as Modified drift
+    let ticked_csv = "\"\\OneDrive Startup Task-S-1-5-21\",\"12/4/2026 9:00:00 AM\",\"Running\"\r\n\
+        \"\\GoogleUser\\GoogleUpdater\\Updater, \"\"v2\"\"\",\"12/4/2026 10:00:00 AM\",\"Ready\"\r\n\
+        \"\\Microsoft\\Windows\\Backup\\DisabledJob\",\"N/A\",\"Disabled\"\r\n\
+        \"\\Rogue\\powershell_beacon\",\"12/4/2026 11:00:00 AM\",\"Ready\"\r\n";
+    let pw = PersistenceWatchdog::new();
+    pw.capture_baseline_from_entries(&entries);
+    let stable_diff = pw.diff_entries(&parse_schtasks_csv_entries(ticked_csv, 64));
+    assert_eq!(
+        stable_diff.modified_count, 0,
+        "Next Run Time ticks and Ready/Running jitter must not cause false Modified drift"
+    );
+    assert_eq!(stable_diff.added_count, 0);
+
+    // Enabling a previously Disabled task + adding a new task MUST trigger Modified + Added alerts
+    let drifted_csv = "\"\\OneDrive Startup Task-S-1-5-21\",\"N/A\",\"Ready\"\r\n\
+        \"\\GoogleUser\\GoogleUpdater\\Updater, \"\"v2\"\"\",\"N/A\",\"Ready\"\r\n\
+        \"\\Microsoft\\Windows\\Backup\\DisabledJob\",\"12/4/2026 12:00:00 PM\",\"Ready\"\r\n\
+        \"\\Rogue\\powershell_beacon\",\"N/A\",\"Ready\"\r\n\
+        \"\\NewWorm\\mshta_respawn\",\"12/4/2026 12:05:00 PM\",\"Ready\"\r\n";
+    let drift_report = pw.diff_entries(&parse_schtasks_csv_entries(drifted_csv, 64));
+    assert_eq!(drift_report.modified_count, 1);
+    assert_eq!(drift_report.added_count, 1);
+
+    // On Windows hosts (including non-elevated), live persistence sweep must observe scheduled tasks
+    #[cfg(windows)]
+    {
+        let live_entries = collect_all_host_persistence_entries();
+        let sched_entries: Vec<_> = live_entries
+            .into_iter()
+            .filter(|e| e.surface == PersistenceSurfaceKind::WindowsScheduledTask)
+            .collect();
+        assert!(
+            !sched_entries.is_empty(),
+            "Non-elevated Windows host must observe real scheduled tasks via System32\\Tasks or schtasks CSV fallback"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_regression_proxy_multiday_egress_budget_accounting_and_http_429() {
+    use agent_octopus::cli::policy::load_octopus_policy;
+    use agent_octopus::cli::proxy::{start_loopback_proxy, start_loopback_proxy_with_budget};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // Start an upstream loopback mock HTTP server counting requests and serving a 256-byte body.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&upstream_hits);
+    let upstream_task = tokio::spawn(async move {
+        let payload = "X".repeat(256);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        loop {
+            let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let hits_c = Arc::clone(&hits_bg);
+            let resp_c = resp.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(resp_c.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // Helper: send one HTTP request via loopback proxy and return the raw response string.
+    async fn send_raw(port: u16, req: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect proxy");
+        s.write_all(req.as_bytes()).await.expect("write req");
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    // Write a temporary policy JSON allowing only 127.0.0.1:{upstream_port} with tight 24h budget
+    let policy_dir =
+        std::env::temp_dir().join(format!("octopus_proxy_budget_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&policy_dir);
+    std::fs::create_dir_all(&policy_dir).expect("mkdir");
+    let policy_path = policy_dir.join("budget_policy.json");
+    let policy_json = serde_json::json!({
+        "allowed_domains": [format!("127.0.0.1:{upstream_port}")],
+        "limits": {
+            "egress_budget_24h_bytes": 600,
+            "egress_budget_7d_bytes": 1200
+        }
+    });
+    std::fs::write(&policy_path, policy_json.to_string()).expect("write policy");
+    let loaded = load_octopus_policy(&policy_path).expect("load policy");
+
+    // 1. Policy-driven 24h budget: Request #1 (~70B req + ~330B resp = ~400B <= 600B) succeeds!
+    let proxy = start_loopback_proxy(&loaded, true, None)
+        .await
+        .expect("start proxy");
+    let http_get = format!(
+        "GET http://127.0.0.1:{upstream_port}/data HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
+    );
+    let r1 = send_raw(proxy.port, &http_get).await;
+    assert!(
+        r1.starts_with("HTTP/1.1 200 OK"),
+        "First request within 600B budget must succeed, got: {r1}"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    let snap1 = proxy.egress_budget_snapshot();
+    assert_eq!(snap1.tracked_agents, 1);
+    let used1 = snap1.agents[0].cumulative_24h_bytes;
+    assert!(
+        used1 >= 300 && used1 <= 600,
+        "Proxy must account for BOTH request and response bytes (got {used1} B)"
+    );
+
+    // 2. Request #2: request fits (~70B), but 256B+ response pushes cumulative > 600B -> fail-closed HTTP 429!
+    let r2 = send_raw(proxy.port, &http_get).await;
+    assert!(
+        r2.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "Response exceeding remaining 24h budget must return HTTP 429 fail-closed, got: {r2}"
+    );
+    assert!(r2.contains("egress_budget_exceeded"));
+
+    // 3. Request #3: POST with 400B body exceeds remaining 24h budget BEFORE upstream connect -> HTTP 429 & zero upstream hit!
+    let hits_before_r3 = upstream_hits.load(Ordering::SeqCst);
+    let big_body = "W".repeat(400);
+    let http_post = format!(
+        "POST http://127.0.0.1:{upstream_port}/upload HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        big_body.len(),
+        big_body
+    );
+    let r3 = send_raw(proxy.port, &http_post).await;
+    assert!(
+        r3.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "Request breaching 24h budget must fail closed with HTTP 429, got: {r3}"
+    );
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        hits_before_r3,
+        "Breached request must never reach upstream server"
+    );
+    assert!(proxy
+        .events_snapshot()
+        .iter()
+        .any(|e| e.decision == "DENY" && e.status == 429));
+    proxy.shutdown().await;
+
+    // 4. Shared 7-day slow-drip budget breach (24h usage is 0, but prior 3 days already used 950/1000 B!)
+    let shared_tracker = Arc::new(MultiDayEgressBudgetTracker::new(
+        MultiDayEgressBudgetConfig {
+            budget_24h_bytes: 500,
+            budget_7d_bytes: 1_000,
+            slow_drip_warning_ratio: 0.70,
+            slow_drip_min_active_days: 3,
+        },
+    ));
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for days_ago in [4u64, 3, 2] {
+        let v = shared_tracker.record_egress_at(
+            "slow_drip_proxy_agent",
+            320,
+            "127.0.0.1:443",
+            now_secs.saturating_sub(days_ago * SECS_24H),
+        );
+        assert!(v.allowed);
+    }
+    let proxy_7d = start_loopback_proxy_with_budget(
+        &loaded,
+        true,
+        None,
+        None,
+        Arc::clone(&shared_tracker),
+        "slow_drip_proxy_agent",
+    )
+    .await
+    .expect("start 7d budget proxy");
+    let hits_before_7d = upstream_hits.load(Ordering::SeqCst);
+    let r_7d = send_raw(proxy_7d.port, &http_get).await;
+    assert!(
+        r_7d.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "7-day slow-drip cumulative breach must return HTTP 429 even when 24h usage is 0, got: {r_7d}"
+    );
+    assert!(r_7d.contains("EGRESS_7D_BUDGET_EXCEEDED"));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_7d);
+
+    // 5. CONNECT tunnel also returns HTTP 429 fail-closed when budget is exhausted
+    let connect_req = format!(
+        "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\n\r\n"
+    );
+    let r_conn = send_raw(proxy_7d.port, &connect_req).await;
+    assert!(
+        r_conn.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "CONNECT on exhausted budget must return HTTP 429 fail-closed, got: {r_conn}"
+    );
+    proxy_7d.shutdown().await;
+
+    // 6. CONNECT tunnel mid-stream byte accounting aborts tunnel when cumulative bytes breach budget
+    let tunnel_tracker = Arc::new(MultiDayEgressBudgetTracker::new(
+        MultiDayEgressBudgetConfig {
+            budget_24h_bytes: 200,
+            budget_7d_bytes: 1_000,
+            slow_drip_warning_ratio: 0.70,
+            slow_drip_min_active_days: 3,
+        },
+    ));
+    let proxy_tunnel = start_loopback_proxy_with_budget(
+        &loaded,
+        true,
+        None,
+        None,
+        Arc::clone(&tunnel_tracker),
+        "tunnel_agent",
+    )
+    .await
+    .expect("start tunnel proxy");
+    let mut t_stream = TcpStream::connect(("127.0.0.1", proxy_tunnel.port))
+        .await
+        .expect("connect tunnel proxy");
+    t_stream
+        .write_all(connect_req.as_bytes())
+        .await
+        .expect("write connect");
+    let mut hdr_buf = [0u8; 128];
+    let n = t_stream
+        .read(&mut hdr_buf)
+        .await
+        .expect("read connect resp");
+    let conn_hdr = String::from_utf8_lossy(&hdr_buf[..n]);
+    assert!(
+        conn_hdr.starts_with("HTTP/1.1 200 Connection Established"),
+        "Expected CONNECT tunnel established, got: {conn_hdr}"
+    );
+    // Push 512 bytes (> remaining ~130B budget) through the open CONNECT tunnel -> proxy must sever & record DENY 429
+    let _ = t_stream.write_all(&vec![b'Z'; 512]).await;
+    let mut drain = Vec::new();
+    let _ = t_stream.read_to_end(&mut drain).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        proxy_tunnel
+            .events_snapshot()
+            .iter()
+            .any(|e| e.decision == "DENY" && e.method == "CONNECT" && e.status == 429),
+        "Mid-tunnel budget breach must sever CONNECT tunnel and record DENY 429 event; events: {:?}",
+        proxy_tunnel.events_snapshot()
+    );
+    proxy_tunnel.shutdown().await;
+
+    upstream_task.abort();
+    let _ = std::fs::remove_dir_all(&policy_dir);
+}

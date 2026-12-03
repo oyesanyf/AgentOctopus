@@ -131,12 +131,13 @@ pub struct WebState {
     pub abibo_coordinator: Arc<crate::security::abibo_physics::AbiboMediationCoordinator>,
     pub workspace_root: std::path::PathBuf,
     pub bend_session_state: Arc<std::sync::Mutex<crate::security::bend_proof_gate::BendAgentState>>,
-    pub lateral_blocker: Arc<crate::security::host_network_isolation::LateralMovementBlocker>,
+    pub lateral_blocker_override:
+        Option<Arc<crate::security::host_network_isolation::LateralMovementBlocker>>,
     pub dlp_lineage: Arc<crate::security::dlp_lineage::DlpLineageEngine>,
-    pub exec_guard: Arc<crate::security::exec_sensor::AntiReplicatorExecGuard>,
+    pub exec_guard_override: Option<Arc<crate::security::exec_sensor::AntiReplicatorExecGuard>>,
     pub persistence_watchdog: Arc<crate::security::persistence_watchdog::PersistenceWatchdog>,
-    pub egress_budget_tracker:
-        Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>,
+    pub egress_budget_override:
+        Option<Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>>,
     pub listen_socket_watchdog: Arc<crate::security::active_sockets::ListenSocketWatchdog>,
 }
 
@@ -350,15 +351,10 @@ impl Default for WebState {
         let bend_session_state = Arc::new(std::sync::Mutex::new(
             crate::security::bend_proof_gate::BendAgentState::start(),
         ));
-        let lateral_blocker =
-            Arc::new(crate::security::host_network_isolation::LateralMovementBlocker::default());
         let dlp_lineage = Arc::new(crate::security::dlp_lineage::DlpLineageEngine::new());
         crate::security::exec_sensor::ensure_exec_guard_subscribed();
-        let exec_guard = Arc::new(crate::security::exec_sensor::AntiReplicatorExecGuard::default());
         let persistence_watchdog =
             Arc::new(crate::security::persistence_watchdog::PersistenceWatchdog::default());
-        let egress_budget_tracker =
-            Arc::new(crate::security::persistence_watchdog::MultiDayEgressBudgetTracker::default());
         let listen_socket_watchdog =
             Arc::new(crate::security::active_sockets::ListenSocketWatchdog::default());
 
@@ -400,11 +396,11 @@ impl Default for WebState {
             abibo_coordinator,
             workspace_root,
             bend_session_state,
-            lateral_blocker,
+            lateral_blocker_override: None,
             dlp_lineage,
-            exec_guard,
+            exec_guard_override: None,
             persistence_watchdog,
-            egress_budget_tracker,
+            egress_budget_override: None,
             listen_socket_watchdog,
         }
     }
@@ -464,6 +460,76 @@ impl WebState {
         match self.kernel_shield_override.as_deref() {
             Some(shield) => shield,
             None => crate::security::kernel_patcher::global_kernel_shield(),
+        }
+    }
+
+    /// Builder method to supply an isolated `LateralMovementBlocker` (primarily for tests).
+    pub fn with_lateral_blocker(
+        mut self,
+        blocker: Arc<crate::security::host_network_isolation::LateralMovementBlocker>,
+    ) -> Self {
+        self.lateral_blocker_override = Some(blocker);
+        self
+    }
+
+    /// Builder method to supply an isolated `AntiReplicatorExecGuard` (primarily for tests).
+    pub fn with_exec_guard(
+        mut self,
+        guard: Arc<crate::security::exec_sensor::AntiReplicatorExecGuard>,
+    ) -> Self {
+        self.exec_guard_override = Some(guard);
+        self
+    }
+
+    /// Builder method to supply an isolated `MultiDayEgressBudgetTracker` (primarily for tests).
+    pub fn with_egress_budget_tracker(
+        mut self,
+        tracker: Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>,
+    ) -> Self {
+        self.egress_budget_override = Some(tracker);
+        self
+    }
+
+    /// Convenience builder isolating lateral blocker, exec guard, and egress budget tracker for tests.
+    pub fn with_isolated_anti_replicator_guards(mut self) -> Self {
+        self.lateral_blocker_override = Some(Arc::new(
+            crate::security::host_network_isolation::LateralMovementBlocker::default(),
+        ));
+        self.exec_guard_override = Some(Arc::new(
+            crate::security::exec_sensor::AntiReplicatorExecGuard::default(),
+        ));
+        self.egress_budget_override = Some(Arc::new(
+            crate::security::persistence_watchdog::MultiDayEgressBudgetTracker::default(),
+        ));
+        self
+    }
+
+    /// Returns the configured lateral-movement blocker override or the global production singleton.
+    pub fn lateral_blocker(
+        &self,
+    ) -> &crate::security::host_network_isolation::LateralMovementBlocker {
+        match self.lateral_blocker_override.as_deref() {
+            Some(b) => b,
+            None => crate::security::host_network_isolation::global_lateral_movement_blocker(),
+        }
+    }
+
+    /// Returns the configured execution guard override or the global production singleton
+    /// subscribed to live `EXEC_SENSOR_BUFFER` process-spawn telemetry.
+    pub fn exec_guard(&self) -> &crate::security::exec_sensor::AntiReplicatorExecGuard {
+        match self.exec_guard_override.as_deref() {
+            Some(g) => g,
+            None => crate::security::exec_sensor::global_exec_guard(),
+        }
+    }
+
+    /// Returns the configured multi-day egress budget tracker override or the global singleton.
+    pub fn egress_budget_tracker(
+        &self,
+    ) -> &crate::security::persistence_watchdog::MultiDayEgressBudgetTracker {
+        match self.egress_budget_override.as_deref() {
+            Some(t) => t,
+            None => crate::security::persistence_watchdog::global_egress_budget_tracker(),
         }
     }
 }
@@ -7233,16 +7299,16 @@ pub fn handle_anti_replicator_status(state: &WebState) -> String {
     json!({
         "status": "ACTIVE",
         "upgrades_installed": 5,
-        "upgrade1_lateral_blocker": state.lateral_blocker.status_snapshot(),
+        "upgrade1_lateral_blocker": state.lateral_blocker().status_snapshot(),
         "upgrade2_weight_and_exec_guard": {
             "non_egressable_tracked_files": state.abibo_coordinator.lineage_tracker().non_egressable_count(),
             "protected_extensions": [".gguf", ".safetensors", ".onnx", ".pt", ".pth", ".bin", ".ckpt"],
             "default_max_upload_bytes": crate::security::file_lineage::DEFAULT_MAX_AGENT_UPLOAD_BYTES,
-            "exec_guard": state.exec_guard.snapshot(),
+            "exec_guard": state.exec_guard().snapshot(),
         },
         "upgrade3_persistence_and_drift": {
             "persistence_watchdog": state.persistence_watchdog.snapshot(),
-            "egress_budgets": state.egress_budget_tracker.snapshot(),
+            "egress_budgets": state.egress_budget_tracker().snapshot(),
             "listen_socket_watchdog": state.listen_socket_watchdog.snapshot(),
         },
         "upgrade4_outbound_worm_and_bend": {
@@ -7315,10 +7381,10 @@ pub async fn handle_anti_replicator_evaluate_lateral(
     };
 
     if req.reset_pid_quarantine {
-        state.lateral_blocker.clear_quarantine_for_pid(req.pid);
+        state.lateral_blocker().clear_quarantine_for_pid(req.pid);
     }
 
-    let verdict = state.lateral_blocker.evaluate_outbound_connection(
+    let verdict = state.lateral_blocker().evaluate_outbound_connection(
         req.pid,
         &req.process_name,
         &req.remote_ip,
@@ -7334,7 +7400,7 @@ pub async fn handle_anti_replicator_evaluate_lateral(
     }
 
     let fw_plan = state
-        .lateral_blocker
+        .lateral_blocker()
         .generate_os_firewall_rules(&req.process_name);
     let sentinel_snap = state.sentinel.snapshot().await;
 
@@ -7409,7 +7475,7 @@ pub fn handle_anti_replicator_evaluate_exfil(
 
     let exec_verdict = req.spawn_cmdline.as_deref().map(|cmd| {
         let img = req.spawn_image.as_deref().unwrap_or(cmd);
-        state.exec_guard.evaluate_spawn(9999, 1000, img, cmd)
+        state.exec_guard().evaluate_spawn(9999, 1000, img, cmd)
     });
 
     let overall_allowed = lineage_verdict.as_ref().map(|v| v.allowed).unwrap_or(true)
@@ -7482,7 +7548,7 @@ pub fn handle_anti_replicator_persistence_scan(
         .evaluate_socket_rows(&live_sockets);
     let lateral_socket_blocks = crate::security::active_sockets::scan_sockets_for_lateral_movement(
         &live_sockets,
-        state.lateral_blocker.as_ref(),
+        state.lateral_blocker(),
         Some(state.sentinel.as_ref()),
     );
 
@@ -7493,7 +7559,7 @@ pub fn handle_anti_replicator_persistence_scan(
                 .unwrap_or_else(|| "https://external.example/upload".to_string());
             Some(
                 state
-                    .egress_budget_tracker
+                    .egress_budget_tracker()
                     .record_egress(&agent, bytes, &dest),
             )
         }
@@ -7507,7 +7573,7 @@ pub fn handle_anti_replicator_persistence_scan(
             "new_listen_socket_alerts": listen_alerts,
             "lateral_socket_blocks": lateral_socket_blocks,
             "egress_budget_verdict": egress_verdict,
-            "egress_budget_snapshot": state.egress_budget_tracker.snapshot(),
+            "egress_budget_snapshot": state.egress_budget_tracker().snapshot(),
         })
         .to_string(),
     )

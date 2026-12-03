@@ -3,8 +3,9 @@
 //! Fast prompt worms spike CPU/network; slow autonomous replicators hide over days.
 //! This module implements:
 //! 1. **Persistence Surface Watchdog (`PersistenceWatchdog`)**:
-//!    Zero-subprocess native enumeration and baseline drift detection across:
-//!    - Windows Scheduled Tasks (`C:\Windows\System32\Tasks` XML inspection)
+//!    Native enumeration and baseline drift detection across:
+//!    - Windows Scheduled Tasks (`C:\Windows\System32\Tasks` XML inspection, with bounded read-only
+//!      `schtasks /query /fo CSV /nh` fallback via `output_hidden` when non-elevated NTFS ACLs hide `System32\Tasks`)
 //!    - Windows `Run` / `RunOnce` Registry Keys (`HKCU` & `HKLM` via native Win32 Registry API)
 //!    - Windows Startup Folders (User & All-Users)
 //!    - Windows Services (`HKLM\SYSTEM\CurrentControlSet\Services` `ImagePath`)
@@ -31,6 +32,9 @@ pub const DEFAULT_24H_EGRESS_BUDGET_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB / 2
 pub const DEFAULT_7D_EGRESS_BUDGET_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB / 7d
 
 const MAX_PERSISTENCE_READ_BYTES: u64 = 256 * 1024;
+const MAX_WINDOWS_SCHEDULED_TASKS: usize = 512;
+#[cfg(windows)]
+const MAX_SCHTASKS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 const SUSPICIOUS_PERSISTENCE_TOKENS: &[&str] = &[
     "powershell",
@@ -318,8 +322,8 @@ pub fn parse_ssh_authorized_keys_entries(path: &Path, content: &str) -> Vec<Pers
     out
 }
 
-/// Collects live cross-OS persistence entries across all applicable host surfaces without spawning
-/// external subprocesses.
+/// Collects live cross-OS persistence entries across all applicable host surfaces (native APIs first,
+/// with bounded read-only `schtasks /query /fo CSV /nh` fallback via `output_hidden` on non-elevated Windows).
 #[must_use]
 pub fn collect_all_host_persistence_entries() -> Vec<PersistenceEntry> {
     let mut entries = Vec::new();
@@ -578,11 +582,168 @@ fn collect_windows_scheduled_tasks_dir(
     }
 }
 
+fn parse_csv_row_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if !in_quotes && cur.is_empty() => {
+                in_quotes = true;
+            }
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut cur));
+            }
+            ch => cur.push(ch),
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn sanitize_schtasks_field(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() || c == ' ')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Parses bounded, sanitized `PersistenceEntry` records from read-only
+/// `schtasks /query /fo CSV /nh` output (used as a non-elevated Windows fallback when
+/// `C:\Windows\System32\Tasks` returns zero entries due to NTFS ACL restrictions).
+///
+/// Deduplicates multi-trigger rows by normalized task path and excludes the volatile
+/// `Next Run Time` column from the digest so normal timer ticks never trigger false drift alerts.
+#[must_use]
+pub fn parse_schtasks_csv_entries(csv: &str, max_entries: usize) -> Vec<PersistenceEntry> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw_line in csv.lines() {
+        if out.len() >= max_entries {
+            break;
+        }
+        let trimmed = raw_line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields = parse_csv_row_fields(trimmed);
+        if fields.len() < 3 {
+            continue;
+        }
+        let task_path = sanitize_schtasks_field(&fields[0], 512);
+        // Valid Task Scheduler paths begin with `\`; this skips header rows ("TaskName", ...)
+        // and informational messages ("INFO: ...").
+        if !task_path.starts_with('\\') || task_path.len() < 2 {
+            continue;
+        }
+        let dedup_key = task_path.to_ascii_lowercase();
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let status_raw = sanitize_schtasks_field(&fields[2], 64);
+        let status_display = if status_raw.is_empty() {
+            "unknown"
+        } else {
+            status_raw.as_str()
+        };
+        // Treat transient `Ready`/`Running`/`Queued` states identically for digest stability while
+        // still detecting `Disabled <-> Enabled` transitions and any newly added tasks.
+        let stable_state = if status_raw.eq_ignore_ascii_case("disabled") {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        let name = task_path
+            .rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&task_path)
+            .to_string();
+        let location = format!("schtasks:{task_path}");
+        let preview = format!("schtasks[{status_display}] {task_path}");
+        let full_content = format!("task={task_path} state={stable_state}");
+
+        out.push(PersistenceEntry::with_full_content(
+            PersistenceSurfaceKind::WindowsScheduledTask,
+            name,
+            location,
+            preview,
+            &full_content,
+        ));
+    }
+
+    out
+}
+
+#[cfg(windows)]
+fn collect_windows_scheduled_tasks_via_schtasks(entries: &mut Vec<PersistenceEntry>) {
+    let sys_exe = std::env::var_os("SystemRoot")
+        .map(|sr| PathBuf::from(sr).join("System32").join("schtasks.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let fallback = PathBuf::from(r"C:\Windows\System32\schtasks.exe");
+            fallback.is_file().then_some(fallback)
+        });
+    let mut cmd = match sys_exe {
+        Some(ref p) => std::process::Command::new(p),
+        None => std::process::Command::new("schtasks.exe"),
+    };
+    cmd.args(["/query", "/fo", "CSV", "/nh"]);
+
+    let Ok(output) =
+        crate::security::output_hidden(&mut cmd, "persistence_watchdog:schtasks_query_csv")
+    else {
+        return;
+    };
+    if !output.status.success() || output.stdout.is_empty() {
+        return;
+    }
+    let bounded = if output.stdout.len() > MAX_SCHTASKS_OUTPUT_BYTES {
+        &output.stdout[..MAX_SCHTASKS_OUTPUT_BYTES]
+    } else {
+        &output.stdout[..]
+    };
+    let text = if bounded.starts_with(&[0xFF, 0xFE])
+        || bounded.starts_with(&[0xFE, 0xFF])
+        || (bounded.len() >= 4 && bounded[1] == 0 && bounded[3] == 0)
+    {
+        decode_utf8_or_utf16_bytes(bounded)
+            .unwrap_or_else(|| String::from_utf8_lossy(bounded).into_owned())
+    } else {
+        String::from_utf8_lossy(bounded).into_owned()
+    };
+    entries.extend(parse_schtasks_csv_entries(
+        &text,
+        MAX_WINDOWS_SCHEDULED_TASKS,
+    ));
+}
+
 #[cfg(windows)]
 fn collect_windows_scheduled_tasks(entries: &mut Vec<PersistenceEntry>) {
     let tasks_root = Path::new(r"C:\Windows\System32\Tasks");
-    let mut remaining = 512usize;
+    let before = entries.len();
+    let mut remaining = MAX_WINDOWS_SCHEDULED_TASKS;
     collect_windows_scheduled_tasks_dir(tasks_root, 0, &mut remaining, entries);
+    if entries.len() == before {
+        // Non-elevated Windows users typically cannot read C:\Windows\System32\Tasks due to
+        // NTFS ACLs; fall back cleanly to bounded read-only `schtasks /query /fo CSV /nh`.
+        collect_windows_scheduled_tasks_via_schtasks(entries);
+    }
 }
 
 #[cfg(windows)]
@@ -960,7 +1121,7 @@ impl PersistenceWatchdog {
         }
     }
 
-    /// Runs a live zero-subprocess host persistence sweep and diffs against baseline.
+    /// Runs a live host persistence sweep and diffs against baseline.
     #[must_use]
     pub fn scan_live_and_diff(&self) -> PersistenceDriftReport {
         let entries = collect_all_host_persistence_entries();
@@ -1337,4 +1498,11 @@ impl MultiDayEgressBudgetTracker {
     pub fn snapshot(&self) -> MultiDayEgressBudgetSnapshot {
         self.snapshot_at(unix_now_secs())
     }
+}
+
+/// Global 24h–7d Cumulative Egress Budget Tracker shared across the L7 loopback proxy
+/// and the Web Dashboard telemetry API.
+pub fn global_egress_budget_tracker() -> &'static MultiDayEgressBudgetTracker {
+    static TRACKER: std::sync::OnceLock<MultiDayEgressBudgetTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(MultiDayEgressBudgetTracker::default)
 }

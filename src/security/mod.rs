@@ -420,12 +420,13 @@ pub use microvm_runner::{
     DEFAULT_MICROVM_TIMEOUT_SECS,
 };
 pub use persistence_watchdog::{
-    collect_all_host_persistence_entries, decode_utf8_or_utf16_bytes,
-    parse_ssh_authorized_keys_entries, AgentEgressBudgetSummary, EgressBudgetVerdict,
-    MultiDayEgressBudgetConfig, MultiDayEgressBudgetSnapshot, MultiDayEgressBudgetTracker,
-    PersistenceDriftAlert, PersistenceDriftKind, PersistenceDriftReport, PersistenceEntry,
-    PersistenceSurfaceKind, PersistenceWatchdog, PersistenceWatchdogSnapshot,
-    DEFAULT_24H_EGRESS_BUDGET_BYTES, DEFAULT_7D_EGRESS_BUDGET_BYTES, SECS_24H, SECS_7D,
+    collect_all_host_persistence_entries, decode_utf8_or_utf16_bytes, global_egress_budget_tracker,
+    parse_schtasks_csv_entries, parse_ssh_authorized_keys_entries, AgentEgressBudgetSummary,
+    EgressBudgetVerdict, MultiDayEgressBudgetConfig, MultiDayEgressBudgetSnapshot,
+    MultiDayEgressBudgetTracker, PersistenceDriftAlert, PersistenceDriftKind,
+    PersistenceDriftReport, PersistenceEntry, PersistenceSurfaceKind, PersistenceWatchdog,
+    PersistenceWatchdogSnapshot, DEFAULT_24H_EGRESS_BUDGET_BYTES, DEFAULT_7D_EGRESS_BUDGET_BYTES,
+    SECS_24H, SECS_7D,
 };
 pub use process_immunity::{
     inspect_process_lineage, is_immutable_os_kernel_anchor, is_process_immune,
