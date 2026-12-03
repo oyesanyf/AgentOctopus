@@ -191,6 +191,7 @@ pub mod deterministic;
 pub mod edr_bench;
 pub mod enclave;
 pub mod fprime_flight;
+pub mod harness;
 pub mod ledger;
 pub mod neural_mesh;
 pub mod quantum;
@@ -203,6 +204,12 @@ pub mod telemetry;
 pub mod verify;
 pub mod web;
 
+pub use harness::{
+    audit_workspace_grounding, evaluate_antigravity_pre_tool_use_json, AgentHarness,
+    GroundingCheckItem, HarnessAction, HarnessCheckpoint, HarnessConfig, HarnessDecision,
+    HarnessSelfCheckCase, HarnessSelfCheckReport, HarnessVerdictKind, WorkspaceGroundingReport,
+    MAX_AGENTS_MD_BYTES,
+};
 pub use service::{
     default_service_manager, execute_host_disarm_unauthenticated, handle_service_cli,
     NativeServiceManager, ServiceConfig, ServiceError, ServiceState, ServiceStatus,

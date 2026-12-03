@@ -79,6 +79,7 @@ pub fn print_octopus_help() {
          \x20 status       Show Host KillSwitch containment status (JSON)\n\
          \x20 protocols    Show Universal Protocol Catalog summary (JSON)\n\
          \x20 hook         Evaluate or install AI coding-agent RT-ASP hooks\n\
+         \x20 harness      Run deterministic AgentHarness doctor, self-check, or PreToolUse eval\n\
          \x20 mcp-proxy    Run stdio MCP JSON-RPC RT-ASP sanitizer proxy\n\
          \x20 siquery      Run relational EDR / process / socket audit query\n\
          \x20 sbom-guard   Run UnifiedSecurityShield Gate 1 SBOM or Gate 2 runtime step check (alias: latent-shield)\n\
@@ -126,7 +127,7 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
         "--help" | "-h" | "help" => return CliParseResult::Help,
         "--version" | "-V" => return CliParseResult::Version,
         "run" => {}
-        "verify" | "--verify" | "--check" | "-v" | "status" | "protocols" | "hook"
+        "verify" | "--verify" | "--check" | "-v" | "status" | "protocols" | "hook" | "harness"
         | "mcp-proxy" | "siquery" | "killswitch" | "isolate" | "engage" | "restore" | "disarm"
         | "service" | "--service" | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch"
         | "sbom-guard" | "latent-shield" | "abibo" => {
@@ -731,6 +732,10 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                 }
             }
         }
+        "harness" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(execute_harness_cli(sub_args))
+        }
         "sbom-guard" | "latent-shield" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);
             Some(crate::cli::latent_shield::execute_sbom_guard_cli(sub_args))
@@ -1073,6 +1078,296 @@ pub fn execute_abibo_cli(sub_args: &[String]) -> i32 {
         other => {
             eprintln!(
                 "[octopus] error: unknown abibo subcommand '{}'\nRun 'octopus abibo --help' for usage.",
+                other
+            );
+            EXIT_PREFLIGHT_DENIED
+        }
+    }
+}
+
+/// Executes `octopus harness <doctor|check|eval>` subcommands deterministically.
+pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
+    use crate::harness::{
+        audit_workspace_grounding, evaluate_antigravity_pre_tool_use_json, AgentHarness,
+        HarnessAction, HarnessConfig,
+    };
+    use crate::security::agentjacking_guard::OutboundChannelKind;
+    use std::io::Read;
+
+    let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("check");
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!(
+            "octopus harness — Unified deterministic Agent Containment & Grounding Harness\n\n\
+             USAGE:\n\
+             \x20 octopus harness doctor [--workspace <DIR>] [--json]\n\
+             \x20 octopus harness check  [--workspace <DIR>] [--json]\n\
+             \x20 octopus harness eval   --antigravity-hook   (reads Antigravity PreToolUse JSON on stdin)\n\
+             \x20 octopus harness eval   --action <exec|network|file_read|file_write|outbound|replication> [OPTIONS]\n\n\
+             EVAL OPTIONS:\n\
+             \x20 --image <BIN> --cmd <CMDLINE>              For --action exec\n\
+             \x20 --ip <ADDR> --port <PORT> [--bytes <N>]    For --action network\n\
+             \x20 --path <PATH> [--untrusted-child]          For --action file_read\n\
+             \x20 --path <PATH> [--persistence]              For --action file_write\n\
+             \x20 --channel <email|pr|ticket|doc|memory> --payload <TEXT>  For --action outbound\n\
+             \x20 [--persistence] [--weight-egress] [--process-clone] [--hitl]  For --action replication"
+        );
+        return 0;
+    }
+
+    let mut workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut json_out = false;
+    let mut i = 1;
+    while i < sub_args.len() {
+        if sub_args[i] == "--workspace" || sub_args[i] == "-w" {
+            if let Some(p) = sub_args.get(i + 1) {
+                workspace = PathBuf::from(p);
+                i += 2;
+                continue;
+            }
+        } else if sub_args[i] == "--json" {
+            json_out = true;
+        }
+        i += 1;
+    }
+
+    match sub {
+        "doctor" => {
+            let report = audit_workspace_grounding(&workspace);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "AgentOctopus Workspace Grounding Doctor: {} (workspace: {})",
+                    if report.grounded {
+                        "GROUNDED"
+                    } else {
+                        "UNGROUNDED"
+                    },
+                    report.workspace_root
+                );
+                for item in &report.checks {
+                    println!(
+                        "  [{}] {}: {}",
+                        if item.passed { "PASS" } else { "FAIL" },
+                        item.id,
+                        item.detail
+                    );
+                }
+                if !report.skills_discovered.is_empty() {
+                    println!("  Skills: {}", report.skills_discovered.join(", "));
+                }
+            }
+            if report.grounded {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        "check" => {
+            let report = AgentHarness::run_deterministic_self_check(Some(&workspace));
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "AgentOctopus Deterministic Harness Check: {} ({}/{} cases passed, merkle_verified={})",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.passed_cases,
+                    report.total_cases,
+                    report.merkle_proof_verified
+                );
+                println!("  Merkle Root: {}", report.merkle_root);
+                for c in &report.cases {
+                    println!(
+                        "  [{}] {} (expected_allow={}, actual_allow={})",
+                        if c.passed { "PASS" } else { "FAIL" },
+                        c.name,
+                        c.expected_allow,
+                        c.actual_allow
+                    );
+                }
+            }
+            if report.passed {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        "eval" => {
+            if sub_args.iter().any(|a| a == "--antigravity-hook") {
+                let mut stdin_buf = String::new();
+                let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+                let out = evaluate_antigravity_pre_tool_use_json(&stdin_buf);
+                println!("{}", serde_json::to_string(&out).unwrap_or_default());
+                // Antigravity hooks signal allow/deny via JSON stdout with exit code 0.
+                return 0;
+            }
+
+            let mut action_kind = String::new();
+            let mut image = String::from("cmd");
+            let mut cmd = String::new();
+            let mut ip = String::new();
+            let mut port: u16 = 443;
+            let mut bytes: u64 = 0;
+            let mut path = String::new();
+            let mut untrusted_child = false;
+            let mut persistence = false;
+            let mut weight_egress = false;
+            let mut process_clone = false;
+            let mut hitl = false;
+            let mut channel = String::from("email");
+            let mut payload = String::new();
+
+            let mut j = 1;
+            while j < sub_args.len() {
+                match sub_args[j].as_str() {
+                    "--action" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            action_kind = v.to_ascii_lowercase();
+                            j += 1;
+                        }
+                    }
+                    "--image" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            image = v.clone();
+                            j += 1;
+                        }
+                    }
+                    "--cmd" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            cmd = v.clone();
+                            j += 1;
+                        }
+                    }
+                    "--ip" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            ip = v.clone();
+                            j += 1;
+                        }
+                    }
+                    "--port" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            port = v.parse().unwrap_or(443);
+                            j += 1;
+                        }
+                    }
+                    "--bytes" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            bytes = v.parse().unwrap_or(0);
+                            j += 1;
+                        }
+                    }
+                    "--path" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            path = v.clone();
+                            j += 1;
+                        }
+                    }
+                    "--untrusted-child" => untrusted_child = true,
+                    "--persistence" => persistence = true,
+                    "--weight-egress" => weight_egress = true,
+                    "--process-clone" => process_clone = true,
+                    "--hitl" => hitl = true,
+                    "--channel" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            channel = v.to_ascii_lowercase();
+                            j += 1;
+                        }
+                    }
+                    "--payload" => {
+                        if let Some(v) = sub_args.get(j + 1) {
+                            payload = v.clone();
+                            j += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+
+            let action = match action_kind.as_str() {
+                "exec" => HarnessAction::Exec {
+                    pid: std::process::id(),
+                    ppid: 1,
+                    image,
+                    command_line: cmd,
+                },
+                "network" => HarnessAction::NetworkEgress {
+                    pid: std::process::id(),
+                    process_name: image,
+                    remote_ip: ip.clone(),
+                    remote_port: port,
+                    bytes,
+                    destination: format!("tcp://{ip}:{port}"),
+                },
+                "file_read" => HarnessAction::FileRead {
+                    path,
+                    content_sample: None,
+                    is_untrusted_child: untrusted_child,
+                },
+                "file_write" => HarnessAction::FileWrite {
+                    path,
+                    content_preview: if payload.is_empty() {
+                        None
+                    } else {
+                        Some(payload)
+                    },
+                    writes_persistence: persistence,
+                },
+                "outbound" => {
+                    let ch = match channel.as_str() {
+                        "pr" | "pull_request" => OutboundChannelKind::PullRequest,
+                        "ticket" | "issue" => OutboundChannelKind::IssueOrTicket,
+                        "doc" | "shared_doc" => OutboundChannelKind::SharedDoc,
+                        "memory" | "agent_memory" => OutboundChannelKind::AgentMemory,
+                        _ => OutboundChannelKind::Email,
+                    };
+                    HarnessAction::OutboundMessage {
+                        channel: ch,
+                        payload,
+                        destination: format!("outbound://{channel}"),
+                    }
+                }
+                "replication" => HarnessAction::Replication {
+                    writes_persistence: persistence,
+                    egresses_weights_or_binary: weight_egress,
+                    clones_process_or_container: process_clone,
+                    hitl_verified: hitl,
+                },
+                other => {
+                    eprintln!(
+                        "[octopus] error: missing or unknown --action '{}' (expected exec|network|file_read|file_write|outbound|replication)",
+                        other
+                    );
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+            };
+
+            let mut harness = AgentHarness::new(HarnessConfig {
+                agent_id: "cli_harness_eval".to_string(),
+                workspace_root: workspace,
+                declared_goal: "CLI harness eval".to_string(),
+                ..HarnessConfig::default()
+            });
+            let decision = harness.evaluate_step(action);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&decision).unwrap_or_default()
+            );
+            if decision.allowed {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        other => {
+            eprintln!(
+                "[octopus] error: unknown harness subcommand '{}'\nRun 'octopus harness --help' for usage.",
                 other
             );
             EXIT_PREFLIGHT_DENIED

@@ -1,0 +1,51 @@
+{
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/target/**": true,
+    "**/dist/**": true,
+    "**/build/**": true,
+    "**/node_modules/**": true,
+    "**/deploy/**": true,
+    "**/bin/**": true,
+    "**/tools/**": true,
+    "**/vendor/**": true,
+    "**/logs/**": true,
+    "**/reports/**": true,
+    "**/runs/**": true,
+    "**/strix_runs/**": true,
+    "**/.pytest_cache/**": true,
+    "**/.pytest_temp*/**": true,
+    "**/__pycache__/**": true,
+    "**/formal/.lake/**": true,
+    "**/*.exe": true,
+    "**/*.dll": true,
+    "**/*.msi": true,
+    "**/*.vsix": true,
+    "**/*.rlib": true,
+    "**/*.rmeta": true,
+    "**/*.db*": true,
+    "**/*.sqlite*": true,
+    "**/*.log": true
+  },
+  "search.exclude": {
+    "**/target/**": true,
+    "**/deploy/**": true,
+    "**/vendor/**": true,
+    "**/logs/**": true,
+    "**/reports/**": true,
+    "**/formal/.lake/**": true,
+    "**/.pytest_cache/**": true,
+    "**/__pycache__/**": true
+  },
+  "python.analysis.indexing": false,
+  "python.analysis.exclude": [
+    "**/target/**",
+    "**/deploy/**",
+    "**/vendor/**",
+    "**/logs/**",
+    "**/reports/**",
+    "**/.pytest_cache/**",
+    "**/__pycache__/**"
+  ]
+}

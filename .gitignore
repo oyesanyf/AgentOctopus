@@ -25,16 +25,20 @@ extract_paper.py
 .env.*
 !.env.example
 
-# IDE & OS files
-.vscode/
+# IDE & OS files (keep watcher-hygiene .vscode/settings.json tracked)
+.vscode/*
+!.vscode/settings.json
 .idea/
 Thumbs.db
 Desktop.ini
 
-# Compressed archives & agent subagent workspaces
+# Compressed archives & agent subagent workspaces (track grounding skills & opt-in hooks)
 *.zip
 *.tar.gz
-.agents/
+.agents/*
+!.agents/skills/
+!.agents/skills/**
+!.agents/hooks.json
 examples/agentmesh-wasm-sandbox/.run/
 
 # SQLite databases

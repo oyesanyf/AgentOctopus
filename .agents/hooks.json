@@ -1,0 +1,17 @@
+{
+  "agent-octopus-harness-gate": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "octopus harness eval --antigravity-hook",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
