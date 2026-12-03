@@ -11906,8 +11906,10 @@ def exfiltrate_credentials():
     const pct = String(pctText || '').trim().toUpperCase();
     if (pct === 'ERR' || pct === 'ERROR') return true;
     const lc = html.toLowerCase();
+    const plainLc = html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
     return (
       html.includes('❌ ERROR:') ||
+      plainLc.includes('❌ error:') ||
       lc.includes('is not installed yet') ||
       lc.includes('test runner offline') ||
       lc.includes('test suite execution error') ||
@@ -11929,6 +11931,7 @@ def exfiltrate_credentials():
 
   function saveUiSessionNow() {
     try {
+      const opts = arguments.length > 0 ? arguments[0] : null;
       const pStatus = document.getElementById('progress-status');
       const pPct = document.getElementById('progress-percent');
       const pBar = document.getElementById('progress-bar');
@@ -11941,11 +11944,14 @@ def exfiltrate_credentials():
       const safeTerminalLines = sessionTerminalLines
         .slice(-300)
         .filter(l => l && l.text !== undefined && !isObsoleteUiTerminalLine(l.text));
+      const scrollVal = (opts && typeof opts.preserveScrollY === 'number' && opts.preserveScrollY > 0)
+        ? Math.max(0, Math.round(opts.preserveScrollY))
+        : Math.max(0, Math.round(window.scrollY || 0));
       const snapshot = {
         version: 1,
         savedAt: Date.now(),
         activeTab: activeTabId || 'test-runner',
-        scrollY: Math.max(0, Math.round(window.scrollY || 0)),
+        scrollY: scrollVal,
         selectedSuite: selector ? selector.value : 'all',
         wasRunning: Boolean(isRunning),
         runningSuite: currentRunningSuite || null,
@@ -12015,6 +12021,10 @@ def exfiltrate_credentials():
     );
     const hadObsoleteLines = cleanedTerminalLines.length !== rawTerminalLines.length;
 
+    const pBar = document.getElementById('progress-bar');
+    const pPct = document.getElementById('progress-percent');
+    const pStatus = document.getElementById('progress-status');
+
     if (saved && (Number(saved.totalCount || 0) > 0 || cleanedTableRows.length > 0 || cleanedTerminalLines.length > 0)) {
       totalCount = Number(saved.totalCount || 0);
       passedCount = Number(saved.passedCount || 0);
@@ -12030,9 +12040,6 @@ def exfiltrate_credentials():
       const statTime = document.getElementById('stat-time');
       if (statTime) statTime.textContent = lastElapsedText;
 
-      const pBar = document.getElementById('progress-bar');
-      const pPct = document.getElementById('progress-percent');
-      const pStatus = document.getElementById('progress-status');
       if (hadStaleBanner) {
         lastProgressPct = '0%';
         lastProgressWidth = '0%';
@@ -12084,6 +12091,20 @@ def exfiltrate_credentials():
       if (saved.wasRunning && saved.runningSuite && !hadStaleBanner && pStatus) {
         pStatus.innerHTML = `💾 <strong>Session Restored:</strong> Previous run <code>${escapeHtml(saved.runningSuite)}</code> was active when you left the page (${passedCount} passed, ${failedCount} failed recorded).`;
       }
+    } else if (saved && (hadStaleBanner || hadObsoleteLines)) {
+      // Stale-only session (zero tests / zero remaining terminal lines): force-clean progress DOM & terminal buffer
+      lastProgressPct = '0%';
+      lastProgressWidth = '0%';
+      lastProgressStatusHtml = '';
+      if (pBar) {
+        pBar.style.background = '';
+        pBar.style.width = '0%';
+      }
+      if (pPct) pPct.textContent = '0%';
+      if (pStatus) pStatus.textContent = 'Ready to execute tests';
+      if (hadObsoleteLines) {
+        sessionTerminalLines = [];
+      }
     }
 
     // 3. Restore last Bend 2 evaluation result card if present
@@ -12110,7 +12131,10 @@ def exfiltrate_credentials():
     }
 
     // 5. Restore previous scroll position smoothly if returning to the same tab
-    if (saved && typeof saved.scrollY === 'number' && saved.scrollY > 0 && (!desiredTab || desiredTab === saved.activeTab)) {
+    const shouldRestoreScroll = Boolean(
+      saved && typeof saved.scrollY === 'number' && saved.scrollY > 0 && (!desiredTab || desiredTab === saved.activeTab)
+    );
+    if (shouldRestoreScroll) {
       setTimeout(() => {
         try { window.scrollTo(0, saved.scrollY); } catch (_) {}
       }, 60);
@@ -12118,7 +12142,7 @@ def exfiltrate_credentials():
 
     // 6. Permanently scrub stale error banners / obsolete terminal lines from localStorage
     if (saved && (hadStaleBanner || hadObsoleteLines)) {
-      saveUiSessionNow();
+      saveUiSessionNow({ preserveScrollY: shouldRestoreScroll ? saved.scrollY : 0 });
     }
   }
 

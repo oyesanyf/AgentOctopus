@@ -320,10 +320,13 @@ fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
     for guard_needle in [
         "pct === 'ERR'",
         "html.includes('❌ ERROR:')",
+        "plainLc.includes('❌ error:')",
         "lc.includes('is not installed yet')",
         "lc.includes('test runner offline')",
         "lc.includes('session expired')",
         "lc.includes('run_rogue_bench.py')",
+        "else if (saved && (hadStaleBanner || hadObsoleteLines))",
+        "preserveScrollY",
         "if (saved && (hadStaleBanner || hadObsoleteLines))",
     ] {
         assert!(
@@ -332,6 +335,12 @@ fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
             guard_needle
         );
     }
+    assert!(
+        !INDEX_HTML.contains(
+            "Runner script benchmarks/rogue_ai_bench/run_rogue_bench.py is not installed yet"
+        ),
+        "Web UI must never embed the obsolete pre-upgrade ROGUE-BENCH missing-runner error string"
+    );
 
     let browser_nav = agent_octopus::web::request_guard::GuardRequest {
         method: "GET",

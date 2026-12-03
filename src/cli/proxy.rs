@@ -57,6 +57,7 @@ struct ProxyState {
     egress_budget_tracker: Arc<MultiDayEgressBudgetTracker>,
     session_agent_id: String,
     mirror_to_global_budget: bool,
+    enforce_global_budget: bool,
 }
 
 pub struct LoopbackProxyHandle {
@@ -319,11 +320,13 @@ async fn start_loopback_proxy_inner(
     };
 
     let mirror_to_global_budget = budget_tracker.is_none();
-    let egress_budget_tracker = budget_tracker.unwrap_or_else(|| {
-        Arc::new(MultiDayEgressBudgetTracker::new(budget_config_from_policy(
-            policy,
-        )))
-    });
+    let policy_budget_cfg = budget_config_from_policy(policy);
+    let default_budget_cfg = MultiDayEgressBudgetConfig::default();
+    let enforce_global_budget = mirror_to_global_budget
+        && policy_budget_cfg.budget_24h_bytes <= default_budget_cfg.budget_24h_bytes
+        && policy_budget_cfg.budget_7d_bytes <= default_budget_cfg.budget_7d_bytes;
+    let egress_budget_tracker = budget_tracker
+        .unwrap_or_else(|| Arc::new(MultiDayEgressBudgetTracker::new(policy_budget_cfg)));
     let session_agent_id = resolve_proxy_session_agent_id(policy, proxy_port, agent_id_override);
 
     let state = Arc::new(ProxyState {
@@ -343,6 +346,7 @@ async fn start_loopback_proxy_inner(
         egress_budget_tracker,
         session_agent_id,
         mirror_to_global_budget,
+        enforce_global_budget,
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1005,15 +1009,95 @@ async fn read_http_request(
     Ok(Some((method, target, version, headers, body)))
 }
 
+const MAX_RESP_HEADER_PREBUF_BYTES: usize = 64 * 1024;
+
+fn find_http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_http_response_head_info(header_bytes: &[u8]) -> (Option<u16>, Option<u64>, bool) {
+    let head = String::from_utf8_lossy(header_bytes);
+    let mut lines = head.split("\r\n");
+    let status_code = lines
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    let mut content_length: Option<u64> = None;
+    let mut has_transfer_encoding = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let n = name.trim();
+            if n.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+            } else if n.eq_ignore_ascii_case("content-length") {
+                if let Ok(parsed) = val.trim().parse::<u64>() {
+                    content_length = Some(content_length.map_or(parsed, |prev| prev.max(parsed)));
+                }
+            }
+        }
+    }
+    (status_code, content_length, has_transfer_encoding)
+}
+
+fn check_projected_egress_budget(state: &ProxyState, bytes: u64, dest: &str) -> Result<(), String> {
+    if let Some(verdict) = state.egress_budget_tracker.check_projected_egress_deny(
+        &state.session_agent_id,
+        bytes,
+        dest,
+    ) {
+        if state.mirror_to_global_budget {
+            global_egress_budget_tracker().record_external_block_alert(verdict.clone());
+        }
+        return Err(verdict.reason);
+    }
+    if state.enforce_global_budget {
+        if let Some(global_verdict) = global_egress_budget_tracker().check_projected_egress_deny(
+            &state.session_agent_id,
+            bytes,
+            dest,
+        ) {
+            state
+                .egress_budget_tracker
+                .record_external_block_alert(global_verdict.clone());
+            return Err(global_verdict.reason);
+        }
+    }
+    Ok(())
+}
+
 fn charge_egress_budget(state: &ProxyState, bytes: u64, dest: &str) -> Result<(), String> {
+    if state.enforce_global_budget {
+        if let Some(global_verdict) = global_egress_budget_tracker().check_projected_egress_deny(
+            &state.session_agent_id,
+            bytes,
+            dest,
+        ) {
+            state
+                .egress_budget_tracker
+                .record_external_block_alert(global_verdict.clone());
+            return Err(global_verdict.reason);
+        }
+    }
     let verdict = state
         .egress_budget_tracker
         .record_egress(&state.session_agent_id, bytes, dest);
     if !verdict.allowed {
+        if state.mirror_to_global_budget {
+            global_egress_budget_tracker().record_external_block_alert(verdict.clone());
+        }
         return Err(verdict.reason);
     }
     if state.mirror_to_global_budget {
-        let _ = global_egress_budget_tracker().record_egress(&state.session_agent_id, bytes, dest);
+        let global_verdict =
+            global_egress_budget_tracker().record_egress(&state.session_agent_id, bytes, dest);
+        if !global_verdict.allowed && state.enforce_global_budget {
+            state
+                .egress_budget_tracker
+                .record_external_block_alert(global_verdict.clone());
+            return Err(global_verdict.reason);
+        }
     }
     Ok(())
 }
@@ -1039,10 +1123,14 @@ async fn relay_budgeted_connect_tunnel(
                 Ok(n) => {
                     charge_egress_budget(state, n as u64, dest_label)?;
                     if u_wr.write_all(&buf[..n]).await.is_err() {
+                        let _ = u_wr.shutdown().await;
                         return Ok(());
                     }
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    let _ = u_wr.shutdown().await;
+                    return Ok(());
+                }
             }
         }
     };
@@ -1058,10 +1146,14 @@ async fn relay_budgeted_connect_tunnel(
                 Ok(n) => {
                     charge_egress_budget(state, n as u64, dest_label)?;
                     if c_wr.write_all(&buf[..n]).await.is_err() {
+                        let _ = c_wr.shutdown().await;
                         return Ok(());
                     }
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    let _ = c_wr.shutdown().await;
+                    return Ok(());
+                }
             }
         }
     };
@@ -1524,19 +1616,52 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
         return;
     }
 
+    // Pre-buffer up to the end of HTTP response headers (<= 64 KiB) so split-TCP-packet
+    // responses declaring a `Content-Length` exceeding remaining 24h/7d budget fail closed with
+    // HTTP 429 before any `200 OK` status/header bytes are flushed to the client.
+    let mut head_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut resp_buf = [0u8; 16384];
-    let mut wrote_any_response = false;
-    loop {
-        match upstream.read(&mut resp_buf).await {
+    let mut upstream_eof = false;
+    while head_buf.len() < MAX_RESP_HEADER_PREBUF_BYTES {
+        let to_read = resp_buf
+            .len()
+            .min(MAX_RESP_HEADER_PREBUF_BYTES - head_buf.len());
+        match upstream.read(&mut resp_buf[..to_read]).await {
             Ok(0) => {
-                if !wrote_any_response {
-                    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
-                }
+                upstream_eof = true;
                 break;
             }
             Ok(n) => {
-                if let Err(reason) = charge_egress_budget(&state, n as u64, &dest_label) {
-                    if !wrote_any_response {
+                head_buf.extend_from_slice(&resp_buf[..n]);
+                if find_http_header_end(&head_buf).is_some() {
+                    break;
+                }
+            }
+            Err(_) => {
+                upstream_eof = true;
+                break;
+            }
+        }
+    }
+
+    if head_buf.is_empty() {
+        record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
+        let _ = client.shutdown().await;
+        return;
+    }
+
+    if let Some(header_end) = find_http_header_end(&head_buf) {
+        let (status_code, content_length, has_te) =
+            parse_http_response_head_info(&head_buf[..header_end - 4]);
+        let body_forbidden_by_rfc = upper_method == "HEAD"
+            || matches!(status_code, Some(100..=199) | Some(204) | Some(304));
+        if !body_forbidden_by_rfc && !has_te {
+            if let Some(cl) = content_length {
+                let declared_total = (header_end as u64).saturating_add(cl);
+                if declared_total > head_buf.len() as u64 {
+                    if let Err(reason) =
+                        check_projected_egress_budget(&state, declared_total, &dest_label)
+                    {
                         send_blocked_json(
                             &mut client,
                             &state,
@@ -1546,7 +1671,40 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
                             &format!("egress_budget_exceeded: {}", reason),
                         )
                         .await;
-                    } else {
+                        let _ = client.shutdown().await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(reason) = charge_egress_budget(&state, head_buf.len() as u64, &dest_label) {
+        send_blocked_json(
+            &mut client,
+            &state,
+            &method,
+            &target,
+            429,
+            &format!("egress_budget_exceeded: {}", reason),
+        )
+        .await;
+        let _ = client.shutdown().await;
+        return;
+    }
+
+    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
+    if client.write_all(&head_buf).await.is_err() {
+        let _ = client.shutdown().await;
+        return;
+    }
+
+    if !upstream_eof {
+        loop {
+            match upstream.read(&mut resp_buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Err(reason) = charge_egress_budget(&state, n as u64, &dest_label) {
                         record_event(
                             &state,
                             "DENY",
@@ -1555,22 +1713,12 @@ async fn handle_proxy_connection(mut client: TcpStream, state: Arc<ProxyState>) 
                             429,
                             &format!("egress_budget_exceeded_mid_stream: {}", reason),
                         );
+                        break;
                     }
-                    break;
+                    if client.write_all(&resp_buf[..n]).await.is_err() {
+                        break;
+                    }
                 }
-                if !wrote_any_response {
-                    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
-                    wrote_any_response = true;
-                }
-                if client.write_all(&resp_buf[..n]).await.is_err() {
-                    break;
-                }
-            }
-            Err(_) => {
-                if !wrote_any_response {
-                    record_event(&state, "ALLOW", &method, &target, 200, "allowed_by_policy");
-                }
-                break;
             }
         }
     }

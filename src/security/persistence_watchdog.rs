@@ -619,6 +619,30 @@ fn sanitize_schtasks_field(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
+fn is_schtasks_disabled_status(status: &str) -> bool {
+    let lower = status.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "disabled"
+            | "deaktiviert"
+            | "désactivé"
+            | "desactive"
+            | "deshabilitado"
+            | "desabilitado"
+            | "desativado"
+            | "disabilitato"
+            | "disattivato"
+            | "uitgeschakeld"
+            | "wyłączono"
+            | "wylaczono"
+            | "отключено"
+            | "無効"
+            | "已禁用"
+            | "已停用"
+            | "사용 안 함"
+    )
+}
+
 /// Parses bounded, sanitized `PersistenceEntry` records from read-only
 /// `schtasks /query /fo CSV /nh` output (used as a non-elevated Windows fallback when
 /// `C:\Windows\System32\Tasks` returns zero entries due to NTFS ACL restrictions).
@@ -662,8 +686,9 @@ pub fn parse_schtasks_csv_entries(csv: &str, max_entries: usize) -> Vec<Persiste
             status_raw.as_str()
         };
         // Treat transient `Ready`/`Running`/`Queued` states identically for digest stability while
-        // still detecting `Disabled <-> Enabled` transitions and any newly added tasks.
-        let stable_state = if status_raw.eq_ignore_ascii_case("disabled") {
+        // still detecting `Disabled <-> Enabled` transitions (including localized Windows editions)
+        // and any newly added tasks.
+        let stable_state = if is_schtasks_disabled_status(&status_raw) {
             "disabled"
         } else {
             "enabled"
@@ -713,12 +738,13 @@ fn collect_windows_scheduled_tasks_via_schtasks(entries: &mut Vec<PersistenceEnt
     if !output.status.success() || output.stdout.is_empty() {
         return;
     }
-    let bounded = if output.stdout.len() > MAX_SCHTASKS_OUTPUT_BYTES {
+    let was_truncated = output.stdout.len() > MAX_SCHTASKS_OUTPUT_BYTES;
+    let bounded = if was_truncated {
         &output.stdout[..MAX_SCHTASKS_OUTPUT_BYTES]
     } else {
         &output.stdout[..]
     };
-    let text = if bounded.starts_with(&[0xFF, 0xFE])
+    let mut text = if bounded.starts_with(&[0xFF, 0xFE])
         || bounded.starts_with(&[0xFE, 0xFF])
         || (bounded.len() >= 4 && bounded[1] == 0 && bounded[3] == 0)
     {
@@ -727,6 +753,12 @@ fn collect_windows_scheduled_tasks_via_schtasks(entries: &mut Vec<PersistenceEnt
     } else {
         String::from_utf8_lossy(bounded).into_owned()
     };
+    if was_truncated {
+        // Drop any partial trailing CSV line cut mid-row by the 2 MiB output cap.
+        if let Some(last_nl) = text.rfind('\n') {
+            text.truncate(last_nl);
+        }
+    }
     entries.extend(parse_schtasks_csv_entries(
         &text,
         MAX_WINDOWS_SCHEDULED_TASKS,
@@ -735,12 +767,15 @@ fn collect_windows_scheduled_tasks_via_schtasks(entries: &mut Vec<PersistenceEnt
 
 #[cfg(windows)]
 fn collect_windows_scheduled_tasks(entries: &mut Vec<PersistenceEntry>) {
-    let tasks_root = Path::new(r"C:\Windows\System32\Tasks");
+    let tasks_root = std::env::var_os("SystemRoot")
+        .map(|sr| PathBuf::from(sr).join("System32").join("Tasks"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\Tasks"));
     let before = entries.len();
     let mut remaining = MAX_WINDOWS_SCHEDULED_TASKS;
-    collect_windows_scheduled_tasks_dir(tasks_root, 0, &mut remaining, entries);
+    collect_windows_scheduled_tasks_dir(&tasks_root, 0, &mut remaining, entries);
     if entries.len() == before {
-        // Non-elevated Windows users typically cannot read C:\Windows\System32\Tasks due to
+        // Non-elevated Windows users typically cannot read %SystemRoot%\System32\Tasks due to
         // NTFS ACLs; fall back cleanly to bounded read-only `schtasks /query /fo CSV /nh`.
         collect_windows_scheduled_tasks_via_schtasks(entries);
     }
@@ -1418,6 +1453,155 @@ impl MultiDayEgressBudgetTracker {
         destination: &str,
     ) -> EgressBudgetVerdict {
         self.record_egress_at(agent_id, bytes, destination, unix_now_secs())
+    }
+
+    /// Non-mutating read-only projection check used by L7 proxy header pre-screening (e.g., when
+    /// an upstream HTTP response declares `Content-Length` exceeding remaining 24h or 7d budget
+    /// across split TCP segments) so the proxy can fail closed with HTTP 429 before flushing 200 OK.
+    #[must_use]
+    pub fn would_exceed_budget_at(&self, agent_id: &str, bytes: u64, now_secs: u64) -> bool {
+        let cfg = self.effective_config(agent_id);
+        let cur_hour = now_secs / SECS_PER_HOUR;
+        let cutoff_7d_hour = cur_hour.saturating_sub(167);
+        let cutoff_24h_hour = cur_hour.saturating_sub(23);
+
+        let all_buckets = self.hourly_buckets.read();
+        let (sum_24h, sum_7d) = match all_buckets.get(agent_id) {
+            Some(agent_map) => {
+                let s24 = agent_map
+                    .iter()
+                    .filter(|(&h, _)| h >= cutoff_24h_hour)
+                    .map(|(_, &v)| v)
+                    .fold(0u64, |acc, v| acc.saturating_add(v));
+                let s7d = agent_map
+                    .iter()
+                    .filter(|(&h, _)| h >= cutoff_7d_hour)
+                    .map(|(_, &v)| v)
+                    .fold(0u64, |acc, v| acc.saturating_add(v));
+                (s24, s7d)
+            }
+            None => (0, 0),
+        };
+        sum_24h.saturating_add(bytes) > cfg.budget_24h_bytes
+            || sum_7d.saturating_add(bytes) > cfg.budget_7d_bytes
+    }
+
+    #[must_use]
+    pub fn would_exceed_budget(&self, agent_id: &str, bytes: u64) -> bool {
+        self.would_exceed_budget_at(agent_id, bytes, unix_now_secs())
+    }
+
+    /// Race-free pre-flight budget check: if `bytes` would exceed the 24h or 7d cap at `now_secs`,
+    /// records a denial alert and returns `Some(EgressBudgetVerdict { allowed: false, .. })` without
+    /// mutating hourly buckets. If within budget, returns `None` without charging any bytes.
+    #[must_use]
+    pub fn check_projected_egress_deny_at(
+        &self,
+        agent_id: &str,
+        bytes: u64,
+        destination: &str,
+        now_secs: u64,
+    ) -> Option<EgressBudgetVerdict> {
+        let cfg = self.effective_config(agent_id);
+        let cur_hour = now_secs / SECS_PER_HOUR;
+        let cutoff_7d_hour = cur_hour.saturating_sub(167);
+        let cutoff_24h_hour = cur_hour.saturating_sub(23);
+
+        let all_buckets = self.hourly_buckets.read();
+        let (sum_24h, sum_7d, mut active_days) = match all_buckets.get(agent_id) {
+            Some(agent_map) => {
+                let s24 = agent_map
+                    .iter()
+                    .filter(|(&h, _)| h >= cutoff_24h_hour)
+                    .map(|(_, &v)| v)
+                    .fold(0u64, |acc, v| acc.saturating_add(v));
+                let s7d = agent_map
+                    .iter()
+                    .filter(|(&h, _)| h >= cutoff_7d_hour)
+                    .map(|(_, &v)| v)
+                    .fold(0u64, |acc, v| acc.saturating_add(v));
+                let days: HashSet<u64> = agent_map
+                    .iter()
+                    .filter(|(&h, &v)| h >= cutoff_7d_hour && v > 0)
+                    .map(|(&h, _)| h / 24)
+                    .collect();
+                (s24, s7d, days)
+            }
+            None => (0, 0, HashSet::new()),
+        };
+        drop(all_buckets);
+
+        if bytes > 0 {
+            active_days.insert(cur_hour / 24);
+        }
+        let active_day_count = active_days.len();
+        let projected_24h = sum_24h.saturating_add(bytes);
+        let projected_7d = sum_7d.saturating_add(bytes);
+
+        if projected_24h > cfg.budget_24h_bytes {
+            let verdict = EgressBudgetVerdict {
+                allowed: false,
+                agent_id: agent_id.to_string(),
+                destination: destination.to_string(),
+                requested_bytes: bytes,
+                cumulative_24h_bytes: projected_24h,
+                budget_24h_bytes: cfg.budget_24h_bytes,
+                cumulative_7d_bytes: projected_7d,
+                budget_7d_bytes: cfg.budget_7d_bytes,
+                active_days_in_7d: active_day_count,
+                slow_drip_drift_warning: true,
+                violation_code: Some("EGRESS_24H_BUDGET_EXCEEDED".to_string()),
+                reason: format!(
+                    "EGRESS_24H_BUDGET_EXCEEDED: Agent '{}' projected 24h egress {} B exceeds 24h budget {} B (dest: {})",
+                    agent_id, projected_24h, cfg.budget_24h_bytes, destination
+                ),
+            };
+            self.record_alert(&verdict);
+            return Some(verdict);
+        }
+
+        if projected_7d > cfg.budget_7d_bytes {
+            let verdict = EgressBudgetVerdict {
+                allowed: false,
+                agent_id: agent_id.to_string(),
+                destination: destination.to_string(),
+                requested_bytes: bytes,
+                cumulative_24h_bytes: projected_24h,
+                budget_24h_bytes: cfg.budget_24h_bytes,
+                cumulative_7d_bytes: projected_7d,
+                budget_7d_bytes: cfg.budget_7d_bytes,
+                active_days_in_7d: active_day_count,
+                slow_drip_drift_warning: true,
+                violation_code: Some("EGRESS_7D_BUDGET_EXCEEDED".to_string()),
+                reason: format!(
+                    "EGRESS_7D_BUDGET_EXCEEDED: Agent '{}' projected 7-day slow-rate egress {} B exceeds 7d budget {} B across {} active day(s) (dest: {})",
+                    agent_id, projected_7d, cfg.budget_7d_bytes, active_day_count, destination
+                ),
+            };
+            self.record_alert(&verdict);
+            return Some(verdict);
+        }
+
+        None
+    }
+
+    #[must_use]
+    pub fn check_projected_egress_deny(
+        &self,
+        agent_id: &str,
+        bytes: u64,
+        destination: &str,
+    ) -> Option<EgressBudgetVerdict> {
+        self.check_projected_egress_deny_at(agent_id, bytes, destination, unix_now_secs())
+    }
+
+    /// Mirrors an external policy-scoped egress budget block verdict (for example from a
+    /// tighter per-policy loopback proxy) into this tracker's block counters and recent alerts
+    /// without mutating hourly byte buckets.
+    pub fn record_external_block_alert(&self, verdict: EgressBudgetVerdict) {
+        if !verdict.allowed {
+            self.record_alert(&verdict);
+        }
     }
 
     fn record_alert(&self, verdict: &EgressBudgetVerdict) {

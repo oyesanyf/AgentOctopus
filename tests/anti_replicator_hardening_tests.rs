@@ -902,7 +902,8 @@ fn test_upgrade5_microvm_invariants_builders_ephemeral_zero_wipe_and_cli() {
 #[tokio::test]
 async fn test_anti_replicator_web_api_and_oss_fuzz_safe_badge_green() {
     let state = WebState::default()
-        .with_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
+        .with_workspace_root(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf())
+        .with_isolated_anti_replicator_guards();
 
     // 1. GET /api/anti-replicator/status
     let status_json: serde_json::Value =
@@ -1499,6 +1500,21 @@ fn test_regression_schtasks_csv_parser_and_windows_live_scheduled_tasks() {
     assert_eq!(drift_report.modified_count, 1);
     assert_eq!(drift_report.added_count, 1);
 
+    // Non-English Windows locales (German/French/Japanese) must also detect Disabled -> Enabled drift
+    let localized_base = "\"\\Corp\\DeTask\",\"N/A\",\"Deaktiviert\"\r\n\
+        \"\\Corp\\FrTask\",\"N/A\",\"Désactivé\"\r\n\
+        \"\\Corp\\JpTask\",\"N/A\",\"無効\"\r\n";
+    let localized_enabled = "\"\\Corp\\DeTask\",\"04.12.2026 09:00:00\",\"Bereit\"\r\n\
+        \"\\Corp\\FrTask\",\"04/12/2026 09:00:00\",\"Prêt\"\r\n\
+        \"\\Corp\\JpTask\",\"2026/12/04 09:00:00\",\"準備完了\"\r\n";
+    let pw_loc = PersistenceWatchdog::new();
+    pw_loc.capture_baseline_from_entries(&parse_schtasks_csv_entries(localized_base, 64));
+    let loc_diff = pw_loc.diff_entries(&parse_schtasks_csv_entries(localized_enabled, 64));
+    assert_eq!(
+        loc_diff.modified_count, 3,
+        "Localized Windows Disabled -> Enabled transitions (DE/FR/JP) must trigger Modified drift"
+    );
+
     // On Windows hosts (including non-elevated), live persistence sweep must observe scheduled tasks
     #[cfg(windows)]
     {
@@ -1738,5 +1754,158 @@ async fn test_regression_proxy_multiday_egress_budget_accounting_and_http_429() 
     proxy_tunnel.shutdown().await;
 
     upstream_task.abort();
+    let _ = std::fs::remove_dir_all(&policy_dir);
+}
+
+#[tokio::test]
+async fn test_regression_proxy_split_header_429_head_rfc_and_global_budget_enforcement() {
+    use agent_octopus::cli::policy::load_octopus_policy;
+    use agent_octopus::cli::proxy::start_loopback_proxy;
+    use agent_octopus::security::persistence_watchdog::global_egress_budget_tracker;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // Mock upstream that:
+    // - on HEAD: returns 200 OK with Content-Length: 1000000 and ZERO body bytes (RFC 9110)
+    // - on GET: flushes headers (`Content-Length: 400`) in TCP segment 1, pauses 25ms, then sends 400B body in segment 2
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let upstream_port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.starts_with("HEAD ") {
+                    let head_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head_resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 400\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    let body = vec![b'B'; 400];
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    async fn send_raw(port: u16, req: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect proxy");
+        s.write_all(req.as_bytes()).await.expect("write req");
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    let policy_dir = std::env::temp_dir().join(format!(
+        "octopus_proxy_split_hdr_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&policy_dir);
+    std::fs::create_dir_all(&policy_dir).expect("mkdir");
+
+    // 1. Tight policy (350B 24h cap): HEAD with Content-Length: 1000000 succeeds (RFC 9110: no body),
+    //    while split-packet GET declaring Content-Length: 400 fails closed with clean HTTP 429 (NOT truncated 200 OK!),
+    //    AND mirrors the block alert into global_egress_budget_tracker().
+    let tight_path = policy_dir.join("tight_split.json");
+    std::fs::write(
+        &tight_path,
+        serde_json::json!({
+            "allowed_domains": [format!("127.0.0.1:{upstream_port}")],
+            "limits": {
+                "egress_budget_24h_bytes": 350,
+                "egress_budget_7d_bytes": 1000
+            }
+        })
+        .to_string(),
+    )
+    .expect("write tight policy");
+    let tight_loaded = load_octopus_policy(&tight_path).expect("load tight policy");
+    let proxy = start_loopback_proxy(&tight_loaded, true, None)
+        .await
+        .expect("start tight proxy");
+    let tight_agent_id = proxy.session_agent_id().to_string();
+
+    let head_req = format!(
+        "HEAD http://127.0.0.1:{upstream_port}/big.bin HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
+    );
+    let r_head = send_raw(proxy.port, &head_req).await;
+    assert!(
+        r_head.starts_with("HTTP/1.1 200 OK"),
+        "HEAD response with large Content-Length and zero body must NOT falsely trigger 429, got: {r_head}"
+    );
+
+    let global_blocks_before = global_egress_budget_tracker()
+        .snapshot()
+        .total_budget_blocks;
+    let get_req = format!(
+        "GET http://127.0.0.1:{upstream_port}/split HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nConnection: close\r\n\r\n"
+    );
+    let r_split = send_raw(proxy.port, &get_req).await;
+    assert!(
+        r_split.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "Split-TCP-packet response whose Content-Length breaches remaining budget must return HTTP 429 before flushing 200 OK, got: {r_split}"
+    );
+    assert!(r_split.contains("EGRESS_24H_BUDGET_EXCEEDED"));
+
+    let global_snap_after = global_egress_budget_tracker().snapshot();
+    assert!(
+        global_snap_after.total_budget_blocks > global_blocks_before,
+        "Policy proxy 429 block must mirror into global_egress_budget_tracker() ({} -> {})",
+        global_blocks_before,
+        global_snap_after.total_budget_blocks
+    );
+    assert!(
+        global_snap_after
+            .recent_alerts
+            .iter()
+            .any(|a| a.agent_id == tight_agent_id && !a.allowed),
+        "Mirrored block alert for '{}' must appear in global_egress_budget_tracker().recent_alerts",
+        tight_agent_id
+    );
+    proxy.shutdown().await;
+
+    // 2. Default-mode proxy enforces global_egress_budget_tracker() exhaustion fail-closed
+    //    even when the local proxy instance still has full 50 MiB local budget remaining.
+    let default_path = policy_dir.join("default_global.json");
+    std::fs::write(
+        &default_path,
+        serde_json::json!({
+            "allowed_domains": [format!("127.0.0.1:{upstream_port}")]
+        })
+        .to_string(),
+    )
+    .expect("write default policy");
+    let default_loaded = load_octopus_policy(&default_path).expect("load default policy");
+    let proxy_global = start_loopback_proxy(&default_loaded, true, None)
+        .await
+        .expect("start default proxy");
+    let global_agent_id = proxy_global.session_agent_id().to_string();
+    global_egress_budget_tracker().set_agent_budget(
+        global_agent_id.clone(),
+        MultiDayEgressBudgetConfig {
+            budget_24h_bytes: 40,
+            budget_7d_bytes: 80,
+            slow_drip_warning_ratio: 0.70,
+            slow_drip_min_active_days: 3,
+        },
+    );
+    let r_global_deny = send_raw(proxy_global.port, &get_req).await;
+    assert!(
+        r_global_deny.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "Default-mode proxy must enforce global_egress_budget_tracker() exhaustion fail-closed with HTTP 429, got: {r_global_deny}"
+    );
+    proxy_global.shutdown().await;
+
+    server_task.abort();
     let _ = std::fs::remove_dir_all(&policy_dir);
 }

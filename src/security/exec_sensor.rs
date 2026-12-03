@@ -163,6 +163,7 @@ pub static EXEC_SENSOR_BUFFER: LazyLock<ExecSensorBuffer> =
     LazyLock::new(|| ExecSensorBuffer::new(EXEC_SENSOR_DEFAULT_CAPACITY));
 
 pub fn record_exec_event(event: ExecEvent) {
+    ensure_exec_guard_subscribed();
     EXEC_SENSOR_BUFFER.push(event);
 }
 
@@ -1288,16 +1289,16 @@ pub fn global_exec_guard() -> &'static AntiReplicatorExecGuard {
     &GLOBAL_EXEC_GUARD
 }
 
-/// Installs the global `AntiReplicatorExecGuard` as a live subscriber on `EXEC_SENSOR_BUFFER` (idempotent).
+/// Installs the global `AntiReplicatorExecGuard` as a live subscriber on `EXEC_SENSOR_BUFFER` (idempotent, race-free).
 pub fn ensure_exec_guard_subscribed() {
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if !INSTALLED.swap(true, Ordering::SeqCst) {
+    static SUB_ONCE: std::sync::Once = std::sync::Once::new();
+    SUB_ONCE.call_once(|| {
         EXEC_SENSOR_BUFFER.subscribe(Arc::new(|evt| {
             if evt.is_start() {
                 let _ = GLOBAL_EXEC_GUARD.evaluate_exec_event(evt);
             }
         }));
-    }
+    });
 }
 
 #[cfg(test)]
