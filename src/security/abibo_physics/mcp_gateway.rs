@@ -667,12 +667,16 @@ impl AbiboMediationCoordinator {
 
         // 0c. Upgrade 4: Outbound Prompt-Worm & Imperative Injection Inspection (AgentjackingGuard + ABIBO Perplexity)
         // Inspects outbound tool payloads (emails, PRs, tickets, shared docs, agent memory, chat/webhooks)
-        // so self-replicating prompt worms cannot propagate through outgoing content.
-        if req.is_write_or_mutating {
-            let outbound_channel =
-                crate::security::agentjacking_guard::OutboundChannelKind::from_tool_name(
-                    &req.tool_name,
-                );
+        // unconditionally on mutating calls OR any recognized outbound channel tool (preventing
+        // bypass via misdeclared `is_write_or_mutating = false` tool metadata).
+        let outbound_channel =
+            crate::security::agentjacking_guard::OutboundChannelKind::from_tool_name(
+                &req.tool_name,
+            );
+        if req.is_write_or_mutating
+            || outbound_channel
+                != crate::security::agentjacking_guard::OutboundChannelKind::GenericToolPayload
+        {
             let worm_verdict = self.agentjacking.inspect_outbound_payload(
                 &req.nhi_id,
                 outbound_channel,

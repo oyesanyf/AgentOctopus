@@ -401,21 +401,6 @@ pub use exec_sensor::{
     ExecEventSubscriber, ExecGuardSnapshot, ExecPolicyAction, ExecRuleVerdict, ExecSensorBuffer,
     ExecThreatCategory, EXEC_SENSOR_BUFFER, EXEC_SENSOR_DEFAULT_CAPACITY, GLOBAL_EXEC_GUARD,
 };
-pub use microvm_runner::{
-    build_firecracker_config_json, build_gvisor_oci_spec, build_hyperv_isolation_spec,
-    build_windows_sandbox_wsb, probe_microvm_capabilities, validate_microvm_l7_proxy_endpoint,
-    EphemeralScratchDisk, MicroVmBackend, MicroVmExecutionReport, MicroVmHostCapabilities,
-    MicroVmRunner, MicroVmSpec, DEFAULT_MICROVM_MEMORY_MIB, DEFAULT_MICROVM_SCRATCH_MIB,
-    DEFAULT_MICROVM_TIMEOUT_SECS,
-};
-pub use persistence_watchdog::{
-    collect_all_host_persistence_entries, parse_ssh_authorized_keys_entries,
-    AgentEgressBudgetSummary, EgressBudgetVerdict, MultiDayEgressBudgetConfig,
-    MultiDayEgressBudgetSnapshot, MultiDayEgressBudgetTracker, PersistenceDriftAlert,
-    PersistenceDriftKind, PersistenceDriftReport, PersistenceEntry, PersistenceSurfaceKind,
-    PersistenceWatchdog, PersistenceWatchdogSnapshot, DEFAULT_24H_EGRESS_BUDGET_BYTES,
-    DEFAULT_7D_EGRESS_BUDGET_BYTES, SECS_24H, SECS_7D,
-};
 pub use latent_shield::{
     extract_sbom_features, load_cyclonedx_sbom_file, parse_cyclonedx_sbom_bounded,
     validate_sbom_bounds, AgentRuntimeGuard, ComponentProperty, CycloneDxSbom, GuardVerdict,
@@ -426,6 +411,21 @@ pub use latent_shield::{
     MAX_SBOM_JSON_BYTES, MAX_SBOM_LICENSES_PER_COMPONENT, MAX_SBOM_PROPERTIES_PER_COMPONENT,
     MAX_SBOM_STRING_LEN, MAX_WEIGHTS_JSON_BYTES, RUNTIME_ACTION_DIM, RUNTIME_OBS_DIM,
     SBOM_ACTION_DIM, SBOM_OBS_DIM,
+};
+pub use microvm_runner::{
+    build_firecracker_config_json, build_gvisor_oci_spec, build_hyperv_isolation_spec,
+    build_windows_sandbox_wsb, probe_microvm_capabilities, validate_microvm_l7_proxy_endpoint,
+    EphemeralScratchDisk, MicroVmBackend, MicroVmExecutionReport, MicroVmHostCapabilities,
+    MicroVmRunner, MicroVmSpec, DEFAULT_MICROVM_MEMORY_MIB, DEFAULT_MICROVM_SCRATCH_MIB,
+    DEFAULT_MICROVM_TIMEOUT_SECS,
+};
+pub use persistence_watchdog::{
+    collect_all_host_persistence_entries, decode_utf8_or_utf16_bytes,
+    parse_ssh_authorized_keys_entries, AgentEgressBudgetSummary, EgressBudgetVerdict,
+    MultiDayEgressBudgetConfig, MultiDayEgressBudgetSnapshot, MultiDayEgressBudgetTracker,
+    PersistenceDriftAlert, PersistenceDriftKind, PersistenceDriftReport, PersistenceEntry,
+    PersistenceSurfaceKind, PersistenceWatchdog, PersistenceWatchdogSnapshot,
+    DEFAULT_24H_EGRESS_BUDGET_BYTES, DEFAULT_7D_EGRESS_BUDGET_BYTES, SECS_24H, SECS_7D,
 };
 pub use process_immunity::{
     inspect_process_lineage, is_immutable_os_kernel_anchor, is_process_immune,

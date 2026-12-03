@@ -169,15 +169,27 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
             let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
 
             if row.dw_state == 2 {
-                if local_ip.is_loopback() {
-                    continue;
-                }
                 map.entry(row.dw_owning_pid).or_default().push((
                     local_port,
                     local_ip.to_string(),
                     0,
                     "INCOMING".to_string(),
                     "LISTEN".to_string(),
+                ));
+            } else if row.dw_state == 3 {
+                // MIB_TCP_STATE_SYN_SENT: active outbound connection probe (crucial for catching
+                // LAN/IoT port scanning against closed/firewalled hosts before ESTABLISHED).
+                let remote_ip = Ipv4Addr::from(u32::from_be(row.dw_remote_addr));
+                if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                    continue;
+                }
+                let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
+                map.entry(row.dw_owning_pid).or_default().push((
+                    local_port,
+                    remote_ip.to_string(),
+                    remote_port,
+                    "OUTGOING".to_string(),
+                    "SYN_SENT".to_string(),
                 ));
             } else if row.dw_state == 5 {
                 let remote_ip = Ipv4Addr::from(u32::from_be(row.dw_remote_addr));
@@ -300,18 +312,22 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
 
         let l_ip_str = decode_proc_net_ipv4_hex(_l_ip_hex);
         let r_ip_str = decode_proc_net_ipv4_hex(r_ip_hex);
-        let is_listen = cols[3] == "0A" || (r_port == 0 && cols[3] != "01");
+        let is_listen = cols[3] == "0A";
+        let is_syn_sent = cols[3] == "02";
+        let is_established = cols[3] == "01";
         let direction = if is_listen {
             "INCOMING"
-        } else if r_port > 0 {
+        } else if (is_established || is_syn_sent) && r_port > 0 {
             "OUTGOING"
         } else {
-            "LISTEN"
+            "OTHER"
         };
         let state = if is_listen {
             "LISTEN"
-        } else if cols[3] == "01" {
+        } else if is_established {
             "ESTABLISHED"
+        } else if is_syn_sent {
+            "SYN_SENT"
         } else {
             "OTHER"
         };
@@ -386,9 +402,15 @@ pub fn scan_sockets_for_lateral_movement(
 ) -> Vec<crate::security::host_network_isolation::LateralMovementVerdict> {
     let mut blocked = Vec::new();
     for row in rows {
+        // Windows `GetExtendedUdpTable` (`UDP_ACTIVE`) only reports the process's local bind IP
+        // (never a remote peer IP/port), so feeding it as a remote target would misclassify the
+        // host's own LAN NIC address as an outbound lateral-movement probe.
+        if row.state.eq_ignore_ascii_case("UDP_ACTIVE") {
+            continue;
+        }
         let is_outbound = row.direction.eq_ignore_ascii_case("OUTGOING")
             || row.direction.eq_ignore_ascii_case("OUTGOING/UDP");
-        if !is_outbound || row.remote_address.trim().is_empty() {
+        if !is_outbound || row.remote_address.trim().is_empty() || row.remote_port == 0 {
             continue;
         }
         let verdict = blocker.evaluate_outbound_connection(
@@ -406,10 +428,11 @@ pub fn scan_sockets_for_lateral_movement(
 }
 
 /// Default allowlisted binary stems permitted to open new TCP/UDP `LISTEN` sockets without alert.
+/// OS system binaries additionally require residing in a trusted OS system directory when a full
+/// `image_path` is available, preventing `/tmp/svchost` or `C:\Temp\svchost.exe` spoofing.
 pub const DEFAULT_LISTEN_ALLOWLIST_BINARIES: &[&str] = &[
     "agent_octopus",
     "octopus",
-    "start",
     "octopus-sentinel",
     "octopus-supervisor",
     "system",
@@ -423,6 +446,36 @@ pub const DEFAULT_LISTEN_ALLOWLIST_BINARIES: &[&str] = &[
     "mdnsresponder",
     "launchd",
 ];
+
+const OS_SYSTEM_LISTEN_BINARIES: &[&str] = &[
+    "system",
+    "svchost",
+    "lsass",
+    "services",
+    "wininit",
+    "spoolsv",
+    "systemd",
+    "systemd-resolved",
+    "mdnsresponder",
+    "launchd",
+];
+
+fn is_trusted_os_system_binary_path(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() || (!trimmed.contains('/') && !trimmed.contains('\\')) {
+        // Bare process name (no path reported by OS, e.g. kernel System PID 4)
+        return true;
+    }
+    let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/windows/system32/")
+        || norm.contains("/windows/syswow64/")
+        || norm.starts_with("/sbin/")
+        || norm.starts_with("/usr/sbin/")
+        || norm.starts_with("/lib/systemd/")
+        || norm.starts_with("/usr/lib/systemd/")
+        || norm.starts_with("/system/library/")
+        || norm.starts_with("/usr/libexec/")
+}
 
 /// High-risk inference, container, or backdoor ports that escalate a newly opened `LISTEN` alert to Critical.
 pub const HIGH_RISK_LISTEN_PORTS: [u16; 11] = [
@@ -525,7 +578,29 @@ impl ListenSocketWatchdog {
         let allow = self.allowlisted_binaries.read();
         let stem_name = normalize_binary_stem(process_name);
         let stem_img = normalize_binary_stem(image_path);
-        allow.contains(&stem_name) || allow.contains(&stem_img)
+
+        // Require the actual on-disk image stem (when present) to be allowlisted rather than
+        // allowing a spoofed process_name to bypass an untrusted image_path.
+        let effective_stem = if !stem_img.is_empty() {
+            if !stem_name.is_empty() && stem_name != stem_img && !allow.contains(&stem_name) {
+                return false;
+            }
+            stem_img.as_str()
+        } else {
+            stem_name.as_str()
+        };
+
+        if !allow.contains(effective_stem) {
+            return false;
+        }
+
+        if OS_SYSTEM_LISTEN_BINARIES.contains(&effective_stem)
+            && !is_trusted_os_system_binary_path(image_path)
+        {
+            return false;
+        }
+
+        true
     }
 
     /// Captures the initial baseline of currently open `LISTEN` sockets.

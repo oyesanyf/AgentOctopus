@@ -5127,6 +5127,14 @@ fn unwrap_mapped_ipv4(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Parses an IP string while safely unwrapping brackets (`[...]`), IPv6 scope/zone indices
+/// (`fe80::1%eth0` / `fe80::1%12`), and IPv4-mapped IPv6 addresses (`::ffff:192.168.1.1`).
+fn parse_ip_stripping_zone(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim().trim_matches(['[', ']']);
+    let without_zone = trimmed.split('%').next().unwrap_or(trimmed).trim();
+    without_zone.parse::<IpAddr>().ok().map(unwrap_mapped_ipv4)
+}
+
 /// Returns `true` if `ip` lies in RFC 1918 private LAN space (`10.0.0.0/8`, `172.16.0.0/12`,
 /// `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), or an IPv4-mapped IPv6 form thereof.
 #[must_use]
@@ -5144,17 +5152,19 @@ pub fn is_rfc1918_ip(ip: IpAddr) -> bool {
 }
 
 /// Returns `true` if `ip` lies in link-local / cloud metadata space (`169.254.0.0/16`,
-/// including AWS/GCP/Azure IMDS `169.254.169.254`, IPv6 `fe80::/10`, or IPv4-mapped forms).
+/// AWS/GCP/Azure/Alibaba IMDS, IPv6 `fe80::/10` / `fd00:ec2::254`, or IPv4-mapped forms).
 #[must_use]
 pub fn is_cloud_metadata_or_link_local_ip(ip: IpAddr) -> bool {
     match unwrap_mapped_ipv4(ip) {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 169 && b == 254
+            let oct = v4.octets();
+            (oct[0] == 169 && oct[1] == 254)
+                || oct == [100, 100, 100, 200]
+                || oct == [168, 63, 129, 16]
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xffc0) == 0xfe80
+            let seg = v6.segments();
+            (seg[0] & 0xffc0) == 0xfe80 || (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
         }
     }
 }
@@ -5431,13 +5441,18 @@ impl LateralMovementBlocker {
         }
 
         let trimmed_ip = remote_ip.trim().trim_matches(['[', ']']);
-        let parsed_ip = trimmed_ip.parse::<IpAddr>().ok().map(unwrap_mapped_ipv4);
+        let parsed_ip = parse_ip_stripping_zone(trimmed_ip);
+        let canonical_target = parsed_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| trimmed_ip.to_ascii_lowercase());
         let mut violations: Vec<String> = Vec::new();
 
         let is_loopback = parsed_ip.is_some_and(|ip| ip.is_loopback());
 
         if let Some(ip) = parsed_ip {
-            if !is_loopback {
+            if ip.is_unspecified() {
+                violations.push("UNSPECIFIED_LOCAL_TARGET".to_string());
+            } else if !is_loopback {
                 if pol.block_rfc1918 && is_rfc1918_ip(ip) {
                     violations.push("RFC1918_PRIVATE_LAN".to_string());
                 }
@@ -5501,13 +5516,14 @@ impl LateralMovementBlocker {
                 list.remove(0);
             }
             list.push(LateralProbeEvent {
-                remote_ip: trimmed_ip.to_string(),
+                remote_ip: canonical_target,
                 remote_port,
                 timestamp_secs: now_secs,
             });
             let ips: std::collections::HashSet<&str> =
                 list.iter().map(|e| e.remote_ip.as_str()).collect();
-            let ports: std::collections::HashSet<u16> = list.iter().map(|e| e.remote_port).collect();
+            let ports: std::collections::HashSet<u16> =
+                list.iter().map(|e| e.remote_port).collect();
             (ips.len(), ports.len())
         };
 
@@ -5687,11 +5703,20 @@ impl LateralMovementBlocker {
             auto_quarantine_distinct_targets: pol.auto_quarantine_distinct_targets,
             auto_quarantine_distinct_ports: pol.auto_quarantine_distinct_ports,
             quarantined_pids: quarantined,
-            total_blocked: self.total_blocked.load(std::sync::atomic::Ordering::Relaxed),
+            total_blocked: self
+                .total_blocked
+                .load(std::sync::atomic::Ordering::Relaxed),
             total_ring4_triggers: self
                 .total_ring4_triggers
                 .load(std::sync::atomic::Ordering::Relaxed),
-            recent_blocks: self.recent_blocks.read().iter().rev().take(25).cloned().collect(),
+            recent_blocks: self
+                .recent_blocks
+                .read()
+                .iter()
+                .rev()
+                .take(25)
+                .cloned()
+                .collect(),
         }
     }
 }

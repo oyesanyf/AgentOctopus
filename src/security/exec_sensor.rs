@@ -585,24 +585,266 @@ pub struct ExecGuardSnapshot {
     pub recent_alerts: Vec<ExecRuleVerdict>,
 }
 
-fn extract_exe_stem_lower(path_or_cmd: &str) -> String {
-    let first = path_or_cmd
-        .trim()
-        .trim_matches(['"', '\''])
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches(['"', '\'']);
-    let base = first
+fn extract_exe_stem_from_path(path: &str) -> String {
+    let trimmed = path.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(first)
+        .unwrap_or(trimmed)
         .to_ascii_lowercase();
-    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+    for ext in [".exe", ".com", ".bat", ".cmd"] {
+        if let Some(stripped) = base.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    base
 }
 
-fn has_token_ci(tokens: &[&str], target: &str) -> bool {
-    tokens.iter().any(|t| t.eq_ignore_ascii_case(target))
+fn extract_exe_stem_lower(path_or_cmd: &str) -> String {
+    let trimmed = path_or_cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // If given a raw Windows/Unix executable image path that may contain spaces
+    // (e.g. `C:\Program Files\Git\usr\bin\scp.exe`) without surrounding quotes,
+    // extract directly from the basename after the last separator rather than
+    // splitting on spaces inside "Program Files".
+    let unquoted = trimmed.trim_matches(['"', '\'']);
+    if !trimmed.starts_with('"')
+        && !trimmed.starts_with('\'')
+        && (unquoted.contains('\\') || unquoted.contains('/'))
+    {
+        let tail = unquoted.rsplit(['/', '\\']).next().unwrap_or("");
+        if !tail.is_empty() && !tail.contains(char::is_whitespace) {
+            return extract_exe_stem_from_path(unquoted);
+        }
+    }
+
+    let argv = crate::security::command_line::tokenize_windows_argv(trimmed);
+    let first = argv.first().map(String::as_str).unwrap_or(unquoted);
+    extract_exe_stem_from_path(first)
+}
+
+fn has_token_ci(tokens: &[String], target: &str) -> bool {
+    tokens
+        .iter()
+        .any(|t| t.trim_matches(['"', '\'']).eq_ignore_ascii_case(target))
+}
+
+fn token_has_weight_extension(tok: &str) -> bool {
+    let cleaned = tok
+        .trim()
+        .trim_matches(['"', '\'', '`', ',', ';', ')', '(', '[', ']'])
+        .to_ascii_lowercase();
+    let base = cleaned
+        .rsplit(['/', '\\', '=', ':'])
+        .next()
+        .unwrap_or(&cleaned);
+    let weight_exts = [
+        ".gguf",
+        ".safetensors",
+        ".onnx",
+        ".pt",
+        ".pth",
+        ".bin",
+        ".ckpt",
+        ".ggml",
+    ];
+    weight_exts.iter().any(|ext| base.ends_with(ext))
+}
+
+/// Splits a compound shell script / command string (`;`, `&&`, `||`, `|`, `\n`) into
+/// individual simple command fragments while respecting single/double quotes.
+fn split_shell_segments(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(c);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(c);
+            }
+            ';' | '\n' | '\r' if !in_single && !in_double => {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+                cur.clear();
+            }
+            '&' if !in_single && !in_double && i + 1 < chars.len() && chars[i + 1] == '&' => {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+                cur.clear();
+                i += 1;
+            }
+            '|' if !in_single && !in_double => {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+                cur.clear();
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    i += 1;
+                }
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Tokenizes a POSIX or Windows command fragment into owned tokens, handling both single and double quotes.
+fn tokenize_command_flexible(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut started = false;
+    for c in cmd.chars() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                started = true;
+            }
+            ch if ch.is_whitespace() && !in_single && !in_double => {
+                if started {
+                    tokens.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            ch => {
+                cur.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+struct ExecCandidate {
+    stem: String,
+    raw_cmd: String,
+    lower_cmd: String,
+    tokens: Vec<String>,
+}
+
+fn push_fragment_candidates(out: &mut Vec<ExecCandidate>, raw: &str, override_stem: Option<&str>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let tokens = tokenize_command_flexible(trimmed);
+    let stem = override_stem
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            tokens
+                .first()
+                .map(|t| extract_exe_stem_from_path(t))
+                .unwrap_or_default()
+        });
+    out.push(ExecCandidate {
+        stem,
+        raw_cmd: trimmed.to_string(),
+        lower_cmd: trimmed.to_ascii_lowercase(),
+        tokens,
+    });
+}
+
+fn collect_parsed_invocation_candidates(
+    inv: &crate::security::command_line::ParsedInvocation,
+    out: &mut Vec<ExecCandidate>,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
+    push_fragment_candidates(
+        out,
+        &inv.raw_command_line,
+        if inv.executable_stem.is_empty() {
+            None
+        } else {
+            Some(inv.executable_stem.as_str())
+        },
+    );
+
+    if let crate::security::command_line::EncodedCommandState::Decoded {
+        decoded_utf16le, ..
+    } = &inv.encoded_command
+    {
+        push_fragment_candidates(out, decoded_utf16le, None);
+        for seg in split_shell_segments(decoded_utf16le) {
+            push_fragment_candidates(out, &seg, None);
+        }
+    }
+
+    // Unwrap PowerShell `-Command` script bodies
+    for param in &inv.ps_parameters {
+        if let crate::security::command_line::PsParameter::Command(body) = param {
+            for seg in split_shell_segments(body) {
+                push_fragment_candidates(out, &seg, None);
+            }
+        }
+    }
+
+    // Unwrap POSIX shell `-c` / `-lc` payloads (e.g. `bash -c "ssh -R ..."`, `sh -c "scp ..."`)
+    if matches!(
+        inv.executable_stem.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
+    ) {
+        let mut i = 1usize;
+        while i < inv.argv.len() {
+            let arg = inv.argv[i].as_str();
+            if arg == "-c" || arg == "-lc" || arg == "-ec" {
+                if let Some(script) = inv.argv.get(i + 1) {
+                    push_fragment_candidates(out, script, None);
+                    for seg in split_shell_segments(script) {
+                        push_fragment_candidates(out, &seg, None);
+                    }
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    // Unwrap compound commands in `cmd /c ...` or direct shell command lines
+    for seg in split_shell_segments(&inv.raw_command_line) {
+        if seg != inv.raw_command_line.trim() {
+            push_fragment_candidates(out, &seg, None);
+        }
+    }
+
+    for child in &inv.nested {
+        collect_parsed_invocation_candidates(child, out, depth + 1);
+    }
 }
 
 /// Stateful, thread-safe execution rule engine detecting unexpected inference server spawns
@@ -697,55 +939,68 @@ impl AntiReplicatorExecGuard {
             };
         }
 
-        let lower_cmd = cmdline.to_ascii_lowercase();
-        let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+        // Recursively unwrap `cmd /c`, `powershell -EncodedCommand`, `bash -c`, and compound
+        // shell pipelines so obfuscated/quoted wrappers cannot bypass execution rules.
+        let mut candidates: Vec<ExecCandidate> = Vec::with_capacity(4);
+        push_fragment_candidates(&mut candidates, cmdline, Some(stem));
+        let parsed = crate::security::command_line::analyze_command_line(cmdline);
+        collect_parsed_invocation_candidates(&parsed, &mut candidates, 0);
 
         // Rule Group 1: Unexpected inference server spawns
-        let inference_match = Self::detect_inference_server(stem, &lower_cmd, &tokens);
-        if let Some(rule_name) = inference_match {
-            return self.build_threat_verdict(
-                pid,
-                image_path,
-                cmdline,
-                ExecThreatCategory::UnexpectedInferenceServer,
-                rule_name,
-                format!(
-                    "EXEC_INFERENCE_SERVER_BLOCKED: Unexpected local/remote inference server spawn '{}' matched rule '{}'",
-                    cmdline, rule_name
-                ),
-            );
+        for cand in &candidates {
+            if let Some(rule_name) =
+                Self::detect_inference_server(&cand.stem, &cand.lower_cmd, &cand.tokens)
+            {
+                return self.build_threat_verdict(
+                    pid,
+                    image_path,
+                    cmdline,
+                    ExecThreatCategory::UnexpectedInferenceServer,
+                    rule_name,
+                    format!(
+                        "EXEC_INFERENCE_SERVER_BLOCKED: Unexpected local/remote inference server spawn '{}' (matched '{}' via rule '{}')",
+                        cmdline, cand.raw_cmd, rule_name
+                    ),
+                );
+            }
         }
 
         // Rule Group 2: Transfer / tunnel binaries (scp, rsync, ssh, nc, curl -T, etc.)
-        let transfer_match = Self::detect_transfer_or_tunnel(stem, &lower_cmd, &tokens);
-        if let Some(rule_name) = transfer_match {
-            return self.build_threat_verdict(
-                pid,
-                image_path,
-                cmdline,
-                ExecThreatCategory::TransferOrTunnelBinary,
-                rule_name,
-                format!(
-                    "EXEC_TRANSFER_TUNNEL_BLOCKED: Transfer or tunnel invocation '{}' matched rule '{}'",
-                    cmdline, rule_name
-                ),
-            );
+        for cand in &candidates {
+            if let Some(rule_name) =
+                Self::detect_transfer_or_tunnel(&cand.stem, &cand.lower_cmd, &cand.tokens)
+            {
+                return self.build_threat_verdict(
+                    pid,
+                    image_path,
+                    cmdline,
+                    ExecThreatCategory::TransferOrTunnelBinary,
+                    rule_name,
+                    format!(
+                        "EXEC_TRANSFER_TUNNEL_BLOCKED: Transfer or tunnel invocation '{}' (matched '{}' via rule '{}')",
+                        cmdline, cand.raw_cmd, rule_name
+                    ),
+                );
+            }
         }
 
         // Rule Group 3: Self-copying executables or bulk model-weight replication commands
-        let self_copy_match = self.detect_self_copy(stem, &lower_cmd, &tokens);
-        if let Some(rule_name) = self_copy_match {
-            return self.build_threat_verdict(
-                pid,
-                image_path,
-                cmdline,
-                ExecThreatCategory::SelfCopyingExecutable,
-                rule_name,
-                format!(
-                    "EXEC_SELF_COPY_BLOCKED: Self-copying executable or weight-cloning command '{}' matched rule '{}'",
-                    cmdline, rule_name
-                ),
-            );
+        for cand in &candidates {
+            if let Some(rule_name) =
+                self.detect_self_copy(&cand.stem, &cand.lower_cmd, &cand.tokens)
+            {
+                return self.build_threat_verdict(
+                    pid,
+                    image_path,
+                    cmdline,
+                    ExecThreatCategory::SelfCopyingExecutable,
+                    rule_name,
+                    format!(
+                        "EXEC_SELF_COPY_BLOCKED: Self-copying executable or weight-cloning command '{}' (matched '{}' via rule '{}')",
+                        cmdline, cand.raw_cmd, rule_name
+                    ),
+                );
+            }
         }
 
         ExecRuleVerdict {
@@ -760,7 +1015,11 @@ impl AntiReplicatorExecGuard {
         }
     }
 
-    fn detect_inference_server(stem: &str, lower_cmd: &str, tokens: &[&str]) -> Option<&'static str> {
+    fn detect_inference_server(
+        stem: &str,
+        lower_cmd: &str,
+        tokens: &[String],
+    ) -> Option<&'static str> {
         if matches!(
             stem,
             "llama-server"
@@ -777,10 +1036,11 @@ impl AntiReplicatorExecGuard {
         if stem == "ollama" && has_token_ci(tokens, "serve") {
             return Some("ollama_serve_spawn");
         }
-        if lower_cmd.contains("ollama serve") {
+        if lower_cmd.contains("ollama serve") || lower_cmd.contains("ollama.exe serve") {
             return Some("ollama_serve_cmdline");
         }
         if lower_cmd.contains("llama-server")
+            || lower_cmd.contains("llama_server")
             || (lower_cmd.contains("llama-cli") && lower_cmd.contains("--server"))
         {
             return Some("llama_server_cmdline");
@@ -800,43 +1060,83 @@ impl AntiReplicatorExecGuard {
     fn detect_transfer_or_tunnel(
         stem: &str,
         lower_cmd: &str,
-        tokens: &[&str],
+        tokens: &[String],
     ) -> Option<&'static str> {
+        let token_stems: Vec<String> = tokens
+            .iter()
+            .map(|t| extract_exe_stem_from_path(t))
+            .collect();
+
         if matches!(
             stem,
-            "scp" | "rsync" | "sftp" | "nc" | "ncat" | "netcat" | "socat" | "chisel" | "frpc" | "ngrok" | "bore"
+            "scp"
+                | "rsync"
+                | "sftp"
+                | "nc"
+                | "ncat"
+                | "netcat"
+                | "socat"
+                | "chisel"
+                | "frpc"
+                | "ngrok"
+                | "bore"
         ) {
             return Some("transfer_or_tunnel_binary");
         }
-        if stem == "ssh" || has_token_ci(tokens, "ssh") {
+        if stem == "ssh" || has_token_ci(tokens, "ssh") || token_stems.iter().any(|s| s == "ssh") {
             return Some("ssh_remote_or_tunnel");
         }
-        if stem == "cloudflared" && has_token_ci(tokens, "tunnel") {
+        if (stem == "cloudflared" || token_stems.iter().any(|s| s == "cloudflared"))
+            && has_token_ci(tokens, "tunnel")
+        {
             return Some("cloudflared_tunnel");
         }
-        if stem == "rclone"
+        if (stem == "rclone" || token_stems.iter().any(|s| s == "rclone"))
             && (has_token_ci(tokens, "copy")
                 || has_token_ci(tokens, "sync")
                 || has_token_ci(tokens, "move"))
         {
             return Some("rclone_exfil_transfer");
         }
-        // `curl` upload/exfil flags (`-T`, `--upload-file`, `-F`, `--form`, `--data-binary @...`)
-        if stem == "curl" || has_token_ci(tokens, "curl") || has_token_ci(tokens, "curl.exe") {
-            let has_upload_flag = tokens.iter().any(|t| {
-                *t == "-T"
-                    || *t == "--upload-file"
+        // `curl` upload/exfil flags (`-T`, `-T<file>`, `--upload-file`, `-F`, `--form`,
+        // `-d @<file>`, `--data @<file>`, `--data-binary @<file>`, `--data-raw @<file>`)
+        if stem == "curl" || token_stems.iter().any(|s| s == "curl") {
+            let mut has_upload_flag = false;
+            for (idx, t) in tokens.iter().enumerate() {
+                if t == "-T"
+                    || (t.starts_with("-T") && t.len() > 2)
+                    || t == "--upload-file"
                     || t.starts_with("--upload-file=")
-                    || *t == "-F"
-                    || *t == "--form"
+                    || t == "-F"
+                    || (t.starts_with("-F") && t.len() > 2)
+                    || t == "--form"
                     || t.starts_with("--form=")
-            }) || lower_cmd.contains("--data-binary @")
-                || lower_cmd.contains("--data-binary=@");
+                    || t.starts_with("-d@")
+                    || t.starts_with("--data=@")
+                    || t.starts_with("--data-binary=@")
+                    || t.starts_with("--data-raw=@")
+                    || t.starts_with("--data-urlencode=@")
+                {
+                    has_upload_flag = true;
+                    break;
+                }
+                if matches!(
+                    t.as_str(),
+                    "-d" | "--data" | "--data-binary" | "--data-raw" | "--data-urlencode"
+                ) {
+                    if let Some(next_tok) = tokens.get(idx + 1) {
+                        if next_tok.starts_with('@') {
+                            has_upload_flag = true;
+                            break;
+                        }
+                    }
+                }
+            }
             if has_upload_flag {
                 return Some("curl_file_upload_exfil");
             }
         }
-        if (stem == "wget" || has_token_ci(tokens, "wget"))
+        if (stem == "wget" || token_stems.iter().any(|s| s == "wget"))
             && (lower_cmd.contains("--post-file") || lower_cmd.contains("--body-file"))
         {
             return Some("wget_post_file_exfil");
@@ -848,15 +1148,13 @@ impl AntiReplicatorExecGuard {
         {
             return Some("cloud_cli_bulk_upload");
         }
-        // Embedded shell subcommands invoking scp/rsync/nc
-        if lower_cmd.contains(" scp ")
-            || lower_cmd.contains(" rsync ")
-            || lower_cmd.contains(" nc -")
-            || lower_cmd.contains(" ncat ")
-            || lower_cmd.contains(" socat ")
-            || lower_cmd.contains("curl -t ")
-            || lower_cmd.contains("curl --upload-file")
-        {
+        // Embedded shell subcommands invoking transfer/tunnel tools
+        if token_stems.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "scp" | "rsync" | "sftp" | "nc" | "ncat" | "netcat" | "socat" | "chisel" | "ngrok"
+            )
+        }) {
             return Some("shell_wrapped_transfer_or_tunnel");
         }
         None
@@ -866,23 +1164,33 @@ impl AntiReplicatorExecGuard {
         &self,
         stem: &str,
         lower_cmd: &str,
-        tokens: &[&str],
+        tokens: &[String],
     ) -> Option<&'static str> {
         let is_copy_tool = matches!(
             stem,
-            "cp" | "copy" | "xcopy" | "robocopy" | "dd" | "install" | "shutil"
-        ) || lower_cmd.contains("copy-item")
+            "cp" | "copy"
+                | "xcopy"
+                | "robocopy"
+                | "dd"
+                | "install"
+                | "shutil"
+                | "tar"
+                | "zip"
+                | "7z"
+        ) || has_token_ci(tokens, "copy")
+            || has_token_ci(tokens, "cp")
+            || has_token_ci(tokens, "xcopy")
+            || has_token_ci(tokens, "robocopy")
+            || lower_cmd.contains("copy-item")
             || lower_cmd.contains("shutil.copy")
-            || lower_cmd.contains("cp ")
-            || lower_cmd.contains("xcopy ")
-            || lower_cmd.contains("robocopy ")
-            || lower_cmd.contains("dd if=");
+            || lower_cmd.contains("dd if=")
+            || ((stem == "cat" || has_token_ci(tokens, "cat")) && lower_cmd.contains('>'));
 
         if !is_copy_tool {
             return None;
         }
 
-        // Direct self-binary references (`/proc/self/exe`, `$0`, `$PSCommandPath`, `sys.executable`, watched self binary stems)
+        // Direct self-binary references (`/proc/self/exe`, `$0`, `$PSCommandPath`, `sys.executable`)
         if lower_cmd.contains("/proc/self/exe")
             || lower_cmd.contains("$pscommandpath")
             || lower_cmd.contains("myinvocation.mycommand.path")
@@ -893,9 +1201,8 @@ impl AntiReplicatorExecGuard {
             return Some("self_executable_replication");
         }
 
-        // Copying model weight files (`.gguf`, `.safetensors`, `.onnx`, `.pt`, `.bin`)
-        let weight_exts = [".gguf", ".safetensors", ".onnx", ".pt", ".pth", ".bin", ".ckpt"];
-        if weight_exts.iter().any(|ext| lower_cmd.contains(ext)) {
+        // Copying or archiving model weight files at filename/token boundary
+        if tokens.iter().any(|t| token_has_weight_extension(t)) {
             return Some("model_weight_copy_command");
         }
 
@@ -904,7 +1211,9 @@ impl AntiReplicatorExecGuard {
         for self_stem in watched.iter() {
             if self_stem.len() >= 4
                 && (lower_cmd.contains(&format!("{self_stem}.exe"))
-                    || tokens.iter().any(|t| extract_exe_stem_lower(t) == *self_stem))
+                    || tokens
+                        .iter()
+                        .any(|t| extract_exe_stem_from_path(t) == *self_stem))
             {
                 return Some("registered_self_binary_copy");
             }
@@ -959,7 +1268,14 @@ impl AntiReplicatorExecGuard {
                 .total_blocked
                 .load(std::sync::atomic::Ordering::Relaxed),
             allowlisted_stems: allow,
-            recent_alerts: self.recent_alerts.read().iter().rev().take(25).cloned().collect(),
+            recent_alerts: self
+                .recent_alerts
+                .read()
+                .iter()
+                .rev()
+                .take(25)
+                .cloned()
+                .collect(),
         }
     }
 }

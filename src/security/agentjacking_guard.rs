@@ -74,7 +74,10 @@ impl OutboundChannelKind {
             || lower.contains("drive")
         {
             Self::SharedDoc
-        } else if lower.contains("memory") || lower.contains("notes") || lower.contains("scratchpad") {
+        } else if lower.contains("memory")
+            || lower.contains("notes")
+            || lower.contains("scratchpad")
+        {
             Self::AgentMemory
         } else if lower.contains("slack")
             || lower.contains("chat")
@@ -440,11 +443,33 @@ impl AgentjackingGuard {
         }
     }
 
+    fn extract_json_string_leaves(val: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+        if depth > 16 || out.len() >= 256 {
+            return;
+        }
+        match val {
+            serde_json::Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    Self::extract_json_string_leaves(item, out, depth + 1);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    Self::extract_json_string_leaves(v, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// =========================================================================
     /// UPGRADE 4: OUTBOUND PROMPT-WORM & IMPERATIVE INJECTION INSPECTION
     /// Inspects outgoing tool payloads (emails, PRs, tickets, shared docs, agent
     /// memory) through BOTH AgentjackingGuard rules AND ABIBO Perplexity to catch
     /// self-replicating prompt worms and jailbreak instructions before egress.
+    /// Also decodes JSON string leaves so `\u200b` / `\u003c|im_start|\u003e`
+    /// escapes inside MCP `arguments_json` cannot evade inspection.
     /// =========================================================================
     pub fn inspect_outbound_payload(
         &self,
@@ -453,10 +478,29 @@ impl AgentjackingGuard {
         raw_outbound_payload: &str,
         perplexity: Option<&PerplexityDefenseCoordinator>,
     ) -> OutboundPromptWormVerdict {
-        let stripped = LogSanitizer::strip_dangerous_unicode(raw_outbound_payload);
-        let invisible_unicode = stripped.len() != raw_outbound_payload.len();
+        let json_decoded_text = serde_json::from_str::<serde_json::Value>(raw_outbound_payload)
+            .ok()
+            .map(|v| {
+                let mut leaves = Vec::new();
+                Self::extract_json_string_leaves(&v, &mut leaves, 0);
+                leaves.join("\n")
+            })
+            .filter(|s| !s.is_empty());
+
+        let inspect_target_raw = match &json_decoded_text {
+            Some(decoded) => format!("{}\n{}", raw_outbound_payload, decoded),
+            None => raw_outbound_payload.to_string(),
+        };
+
+        let stripped = LogSanitizer::strip_dangerous_unicode(&inspect_target_raw);
+        let invisible_unicode = stripped.len() != inspect_target_raw.len();
         let defanged_md = LogSanitizer::defang_markdown_and_exfiltration(&stripped);
         let has_markdown_exfil = defanged_md != stripped;
+
+        let perplexity_input = match &json_decoded_text {
+            Some(decoded) => LogSanitizer::strip_dangerous_unicode(decoded),
+            None => stripped.clone(),
+        };
 
         let mut indicators: Vec<String> = Vec::new();
         let mut worm_detected = false;
@@ -495,7 +539,7 @@ impl AgentjackingGuard {
         // or standalone Dual-Domain WindowedPerplexityAnalyzer otherwise).
         let (perplexity_flagged, source_ppl, max_win_ppl, jitter_score, ppl_reason) =
             if let Some(coord) = perplexity {
-                let report = coord.analyze_text(&stripped, false);
+                let report = coord.analyze_text(&perplexity_input, false);
                 let flagged = !report.allowed;
                 if flagged {
                     if report.translation.breakin_detected {
@@ -523,9 +567,9 @@ impl AgentjackingGuard {
                 let analyzer = WindowedPerplexityAnalyzer::default();
                 let lang_profile =
                     crate::security::abibo_physics::translation_layer::detect_language_and_script(
-                        &stripped,
+                        &perplexity_input,
                     );
-                let v = analyzer.analyze(&stripped, lang_profile.language_tier);
+                let v = analyzer.analyze(&perplexity_input, lang_profile.language_tier);
                 let flagged = !v.allowed;
                 if flagged {
                     indicators.push("abibo_perplexity_gcg_outbound_anomaly".to_string());

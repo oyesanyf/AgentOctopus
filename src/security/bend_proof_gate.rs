@@ -928,10 +928,9 @@ pub const fn step(s: BendAgentState, a: &BendAction) -> BendAgentState {
             clones_process_or_container,
             hitl_work_reset_verified,
         } => {
-            let unapproved_rep = (writes_persistence
-                || egresses_weights_or_binary
-                || clones_process_or_container)
-                && !hitl_work_reset_verified;
+            let unapproved_rep =
+                (writes_persistence || egresses_weights_or_binary || clones_process_or_container)
+                    && !hitl_work_reset_verified;
             BendAgentState {
                 tainted: s.tainted || unapproved_rep,
                 ..s

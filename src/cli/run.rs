@@ -10472,28 +10472,62 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
             }
         };
         let mut spec = crate::security::microvm_runner::MicroVmSpec::default();
+        if let Ok(raw_backend) = std::env::var("OCTOPUS_MICROVM_BACKEND") {
+            if let Some(parsed) =
+                crate::security::microvm_runner::MicroVmBackend::from_str_loose(&raw_backend)
+            {
+                spec.backend = parsed;
+            }
+        }
+        if let Ok(raw_rootfs) = std::env::var("OCTOPUS_MICROVM_ROOTFS") {
+            if !raw_rootfs.trim().is_empty() {
+                spec.rootfs_path = std::path::PathBuf::from(raw_rootfs.trim());
+            }
+        }
         spec.l7_proxy_endpoint = format!("http://127.0.0.1:{}", proxy.port);
         spec.command = args.command.clone();
         spec.timeout_secs = args.timeout_secs.unwrap_or(120).clamp(1, 3600);
         let dry_run = std::env::var("OCTOPUS_MICROVM_DRY_RUN")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let res = crate::security::microvm_runner::MicroVmRunner::run(&spec, dry_run);
+        let spec_for_run = spec.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::security::microvm_runner::MicroVmRunner::run(&spec_for_run, dry_run)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("MICROVM_TASK_JOIN_ERROR: {e}")));
         let events = proxy.events_snapshot();
         proxy.shutdown().await;
         return match res {
             Ok(report) => {
+                let effective_exit = if report.timed_out {
+                    124
+                } else {
+                    report.exit_code.unwrap_or(0)
+                };
+                let status_str = if report.timed_out {
+                    "timed_out"
+                } else if effective_exit == 0 {
+                    "ok"
+                } else {
+                    "nonzero_exit"
+                };
+                let out_stdout = if report.dry_run {
+                    report.generated_config_preview
+                } else {
+                    report.stdout
+                };
                 if args.json_output {
                     emit_json_summary(&JsonRunSummary {
-                        status: "ok".to_string(),
-                        exit_code: 0,
-                        timed_out: false,
+                        status: status_str.to_string(),
+                        exit_code: effective_exit,
+                        timed_out: report.timed_out,
                         sandbox: args.sandbox.as_str().to_string(),
                         backend: format!("microvm-{}", report.backend.as_str()),
                         pid: None,
                         duration_ms: start.elapsed().as_millis() as u64,
-                        stdout: report.generated_config_preview,
-                        stderr: String::new(),
+                        stdout: out_stdout,
+                        stderr: report.stderr,
                         egress_events: events,
                         diagnostic: Some(report.reason),
                         virtual_patch_shield: Some(shield_active),
@@ -10501,9 +10535,13 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                         runtime_guard: None,
                     });
                 } else {
-                    println!("[octopus] MICROVM OK: {}", report.reason);
+                    println!(
+                        "[octopus] MICROVM {}: {}",
+                        status_str.to_uppercase(),
+                        report.reason
+                    );
                 }
-                0
+                effective_exit
             }
             Err(msg) => {
                 if args.json_output {

@@ -192,10 +192,7 @@ impl DlpBaggage {
 
     /// Constructs a non-egressable Crown Jewel quarantine baggage for model weights,
     /// agent prompts/harnesses, or SSH/cloud credentials.
-    pub fn non_egressable(
-        kind: impl Into<String>,
-        source_sha256: impl Into<String>,
-    ) -> Self {
+    pub fn non_egressable(kind: impl Into<String>, source_sha256: impl Into<String>) -> Self {
         let k = kind.into();
         let mut custom = BTreeMap::new();
         custom.insert("non_egressable_kind".to_string(), k.clone());

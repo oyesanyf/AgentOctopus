@@ -125,10 +125,24 @@ impl PersistenceEntry {
         location: impl Into<String>,
         command_or_target: impl Into<String>,
     ) -> Self {
+        let cmd_raw = command_or_target.into();
+        Self::with_full_content(surface, name, location, cmd_raw.clone(), &cmd_raw)
+    }
+
+    /// Constructs a canonical `PersistenceEntry` whose SHA-256 digest and suspicious-marker scan
+    /// cover the **entire** underlying `full_content` (preventing evasion by appending backdoors
+    /// after display-preview truncation limits), while storing a scrubbed concise display preview.
+    #[must_use]
+    pub fn with_full_content(
+        surface: PersistenceSurfaceKind,
+        name: impl Into<String>,
+        location: impl Into<String>,
+        command_or_target_preview: impl Into<String>,
+        full_content: &str,
+    ) -> Self {
         let name_s = name.into();
         let loc_s = location.into();
-        let cmd_raw = command_or_target.into();
-        let cmd_safe = LogSanitizer::scrub_credentials(&cmd_raw);
+        let cmd_safe = LogSanitizer::scrub_credentials(&command_or_target_preview.into());
         let id = format!(
             "{}::{}::{}",
             surface.as_str(),
@@ -136,13 +150,14 @@ impl PersistenceEntry {
             name_s.to_ascii_lowercase()
         );
         let sha256 = hex::encode(Sha256::digest(
-            format!("{}|{}|{}", loc_s, name_s, cmd_safe).as_bytes(),
+            format!("{}|{}|{}", loc_s, name_s, full_content).as_bytes(),
         ));
-        let lower = cmd_safe.to_ascii_lowercase();
+        let lower_full = full_content.to_ascii_lowercase();
+        let lower_preview = cmd_safe.to_ascii_lowercase();
         let susp_tok = SUSPICIOUS_PERSISTENCE_TOKENS
             .iter()
             .copied()
-            .find(|t| lower.contains(t));
+            .find(|t| lower_full.contains(t) || lower_preview.contains(t));
         Self {
             surface,
             id,
@@ -209,15 +224,60 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Decodes UTF-8, UTF-16 LE (used by Windows Task Scheduler XML files), or UTF-16 BE bytes
+/// into a Rust `String`.
+#[must_use]
+pub fn decode_utf8_or_utf16_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        // Heuristic: BOM-less UTF-16LE XML starts with `<\0?\0x\0m\0l\0`
+        if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&u16s));
+        }
+        return Some(s.to_string());
+    }
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    None
+}
+
 fn read_file_bounded_text(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_PERSISTENCE_READ_BYTES {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let bytes = std::fs::read(path).ok()?;
+    decode_utf8_or_utf16_bytes(&bytes)
 }
 
 /// Parses an SSH `authorized_keys` file content into canonical `PersistenceEntry` records.
+/// Keys each entry by its stable SHA-256 fingerprint prefix (not shifting line numbers) so
+/// prepending a rogue key produces a single accurate `Added` drift alert without false noise.
 #[must_use]
 pub fn parse_ssh_authorized_keys_entries(path: &Path, content: &str) -> Vec<PersistenceEntry> {
     let mut out = Vec::new();
@@ -228,24 +288,27 @@ pub fn parse_ssh_authorized_keys_entries(path: &Path, content: &str) -> Vec<Pers
             continue;
         }
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        let key_comment = if parts.len() >= 3 {
-            parts[2..].join(" ")
+        let key_type_pos = parts
+            .iter()
+            .position(|p| p.starts_with("ssh-") || p.starts_with("ecdsa-") || p.starts_with("sk-"))
+            .unwrap_or(0);
+        let key_type = parts.get(key_type_pos).copied().unwrap_or("ssh-key");
+        let key_comment = if parts.len() > key_type_pos + 2 {
+            parts[key_type_pos + 2..].join(" ")
         } else {
             format!("ssh_key_line_{}", idx + 1)
         };
         let key_fp = hex::encode(Sha256::digest(trimmed.as_bytes()));
-        let mut entry = PersistenceEntry::new(
+        let stable_name = format!("fp:{}:{}", &key_fp[..16], key_comment);
+        let mut entry = PersistenceEntry::with_full_content(
             PersistenceSurfaceKind::SshAuthorizedKeys,
-            format!("key#{}:{}", idx + 1, key_comment),
+            stable_name,
             loc.clone(),
-            format!(
-                "{} sha256:{}",
-                parts.first().copied().unwrap_or("ssh-key"),
-                &key_fp[..16]
-            ),
+            format!("{} sha256:{}", key_type, &key_fp[..16]),
+            trimmed,
         );
         entry.sha256 = key_fp;
-        if trimmed.contains("command=") {
+        if trimmed.to_ascii_lowercase().contains("command=") {
             entry.suspicious = true;
             entry.suspicious_reason =
                 Some("SSH authorized_keys forced command= option present".to_string());
@@ -320,7 +383,7 @@ fn collect_windows_run_keys(entries: &mut Vec<PersistenceEntry>) {
         KEY_READ, REG_EXPAND_SZ, REG_SZ,
     };
 
-    let targets: [(&str, HKEY, &str); 4] = [
+    let targets: [(&str, HKEY, &str); 6] = [
         (
             "HKCU\\Run",
             HKEY_CURRENT_USER,
@@ -341,6 +404,16 @@ fn collect_windows_run_keys(entries: &mut Vec<PersistenceEntry>) {
             HKEY_LOCAL_MACHINE,
             r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
         ),
+        (
+            "HKLM\\WOW6432Node\\Run",
+            HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        ),
+        (
+            "HKLM\\WOW6432Node\\RunOnce",
+            HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+        ),
     ];
 
     for (label, hive, subkey) in targets {
@@ -350,7 +423,7 @@ fn collect_windows_run_keys(entries: &mut Vec<PersistenceEntry>) {
         if rc != 0 || hkey.is_null() {
             continue;
         }
-        for idx in 0..64u32 {
+        for idx in 0..256u32 {
             let mut name_buf = [0u16; 256];
             let mut name_len = name_buf.len() as u32;
             let mut val_type: u32 = 0;
@@ -450,16 +523,37 @@ fn collect_windows_startup_folders(entries: &mut Vec<PersistenceEntry>) {
 }
 
 #[cfg(windows)]
-fn collect_windows_scheduled_tasks(entries: &mut Vec<PersistenceEntry>) {
-    let tasks_root = Path::new(r"C:\Windows\System32\Tasks");
-    let Ok(read) = std::fs::read_dir(tasks_root) else {
+fn collect_windows_scheduled_tasks_dir(
+    dir: &Path,
+    depth: usize,
+    remaining: &mut usize,
+    entries: &mut Vec<PersistenceEntry>,
+) {
+    if depth > 4 || *remaining == 0 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
-    for ent in read.flatten().take(64) {
+    for ent in read.flatten() {
+        if *remaining == 0 {
+            break;
+        }
         let p = ent.path();
-        if !p.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
             continue;
         }
+        if meta.is_dir() {
+            collect_windows_scheduled_tasks_dir(&p, depth + 1, remaining, entries);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        *remaining = remaining.saturating_sub(1);
         let name = ent.file_name().to_string_lossy().to_string();
         let xml = read_file_bounded_text(&p).unwrap_or_default();
         let command = extract_xml_tag_value(&xml, "Command").unwrap_or_else(|| "(task-xml)".into());
@@ -469,13 +563,26 @@ fn collect_windows_scheduled_tasks(entries: &mut Vec<PersistenceEntry>) {
         } else {
             format!("{command} {args}")
         };
-        entries.push(PersistenceEntry::new(
+        let hash_body = if xml.is_empty() {
+            combined.as_str()
+        } else {
+            xml.as_str()
+        };
+        entries.push(PersistenceEntry::with_full_content(
             PersistenceSurfaceKind::WindowsScheduledTask,
             name,
             p.to_string_lossy().to_string(),
-            combined,
+            combined.as_str(),
+            hash_body,
         ));
     }
+}
+
+#[cfg(windows)]
+fn collect_windows_scheduled_tasks(entries: &mut Vec<PersistenceEntry>) {
+    let tasks_root = Path::new(r"C:\Windows\System32\Tasks");
+    let mut remaining = 512usize;
+    collect_windows_scheduled_tasks_dir(tasks_root, 0, &mut remaining, entries);
 }
 
 #[cfg(windows)]
@@ -497,16 +604,26 @@ fn collect_windows_services(entries: &mut Vec<PersistenceEntry>) {
     let subkey = r"SYSTEM\CurrentControlSet\Services";
     let sub_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
     let mut root_hkey: HKEY = std::ptr::null_mut();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut root_hkey) }
-        != 0
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            sub_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut root_hkey,
+        )
+    } != 0
         || root_hkey.is_null()
     {
         return;
     }
-    let val_name_w: Vec<u16> = "ImagePath".encode_utf16().chain(std::iter::once(0)).collect();
+    let val_name_w: Vec<u16> = "ImagePath"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
-    // Bounded sample of up to 160 service keys to keep live scans sub-10ms on 8 GB hosts.
-    for idx in 0..160u32 {
+    // Enumerate up to 2,048 service keys so all ~750+ Windows services are covered without blind spots.
+    for idx in 0..2048u32 {
         let mut name_buf = [0u16; 256];
         let mut name_len = name_buf.len() as u32;
         let er = unsafe {
@@ -570,38 +687,53 @@ fn collect_windows_services(entries: &mut Vec<PersistenceEntry>) {
 
 #[cfg(windows)]
 fn collect_windows_wmi_repository_fingerprint(entries: &mut Vec<PersistenceEntry>) {
-    let repo_file = Path::new(r"C:\Windows\System32\wbem\Repository\OBJECTS.DATA");
-    if let Ok(meta) = std::fs::metadata(repo_file) {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let desc = format!("wmi_objects_data size={} mtime={}", meta.len(), modified);
-        entries.push(PersistenceEntry::new(
-            PersistenceSurfaceKind::WindowsWmiSubscription,
+    for (name, path_str) in [
+        (
             "WMI_Repository_OBJECTS.DATA",
-            repo_file.to_string_lossy().to_string(),
-            desc,
-        ));
+            r"C:\Windows\System32\wbem\Repository\OBJECTS.DATA",
+        ),
+        (
+            "WMI_Repository_INDEX.BTR",
+            r"C:\Windows\System32\wbem\Repository\INDEX.BTR",
+        ),
+    ] {
+        let repo_file = Path::new(path_str);
+        if let Ok(meta) = std::fs::metadata(repo_file) {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let desc = format!("{name} size={} mtime={}", meta.len(), modified);
+            entries.push(PersistenceEntry::new(
+                PersistenceSurfaceKind::WindowsWmiSubscription,
+                name,
+                repo_file.to_string_lossy().to_string(),
+                desc,
+            ));
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn collect_linux_cron_and_systemd(entries: &mut Vec<PersistenceEntry>) {
     if let Some(crontab) = read_file_bounded_text(Path::new("/etc/crontab")) {
-        entries.push(PersistenceEntry::new(
+        entries.push(PersistenceEntry::with_full_content(
             PersistenceSurfaceKind::LinuxCronOrSystemd,
             "etc_crontab",
             "/etc/crontab",
             crontab.lines().take(24).collect::<Vec<_>>().join(" | "),
+            &crontab,
         ));
     }
     let mut dirs = vec![
         PathBuf::from("/etc/cron.d"),
         PathBuf::from("/etc/cron.daily"),
         PathBuf::from("/etc/cron.hourly"),
+        PathBuf::from("/etc/cron.weekly"),
+        PathBuf::from("/etc/cron.monthly"),
+        PathBuf::from("/var/spool/cron/crontabs"),
         PathBuf::from("/etc/systemd/system"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
@@ -614,7 +746,7 @@ fn collect_linux_cron_and_systemd(entries: &mut Vec<PersistenceEntry>) {
     }
     for dir in dirs {
         if let Ok(read) = std::fs::read_dir(&dir) {
-            for ent in read.flatten().take(48) {
+            for ent in read.flatten().take(128) {
                 let p = ent.path();
                 if p.is_file() {
                     let name = ent.file_name().to_string_lossy().to_string();
@@ -625,11 +757,12 @@ fn collect_linux_cron_and_systemd(entries: &mut Vec<PersistenceEntry>) {
                         .take(8)
                         .collect::<Vec<_>>()
                         .join(" ; ");
-                    entries.push(PersistenceEntry::new(
+                    entries.push(PersistenceEntry::with_full_content(
                         PersistenceSurfaceKind::LinuxCronOrSystemd,
                         name,
                         p.to_string_lossy().to_string(),
                         preview,
+                        &body,
                     ));
                 }
             }
@@ -648,16 +781,17 @@ fn collect_macos_launchd(entries: &mut Vec<PersistenceEntry>) {
     }
     for dir in dirs {
         if let Ok(read) = std::fs::read_dir(&dir) {
-            for ent in read.flatten().take(48) {
+            for ent in read.flatten().take(128) {
                 let p = ent.path();
                 if p.is_file() {
                     let name = ent.file_name().to_string_lossy().to_string();
                     let body = read_file_bounded_text(&p).unwrap_or_default();
-                    entries.push(PersistenceEntry::new(
+                    entries.push(PersistenceEntry::with_full_content(
                         PersistenceSurfaceKind::MacOsLaunchd,
                         name,
                         p.to_string_lossy().to_string(),
                         body.chars().take(256).collect::<String>(),
+                        &body,
                     ));
                 }
             }
@@ -735,10 +869,9 @@ impl PersistenceWatchdog {
                         command_or_target: e.command_or_target.clone(),
                         previous_sha256: None,
                         current_sha256: e.sha256.clone(),
-                        reason: e
-                            .suspicious_reason
-                            .clone()
-                            .unwrap_or_else(|| "Suspicious persistence entry in baseline".to_string()),
+                        reason: e.suspicious_reason.clone().unwrap_or_else(|| {
+                            "Suspicious persistence entry in baseline".to_string()
+                        }),
                         detected_at_unix: now,
                     });
                 }
@@ -843,13 +976,23 @@ impl PersistenceWatchdog {
                 .load(std::sync::atomic::Ordering::SeqCst),
             baseline_entry_count: self.baseline.read().len(),
             monitored_surfaces: vec![
-                PersistenceSurfaceKind::WindowsScheduledTask.as_str().to_string(),
+                PersistenceSurfaceKind::WindowsScheduledTask
+                    .as_str()
+                    .to_string(),
                 PersistenceSurfaceKind::WindowsRunKey.as_str().to_string(),
-                PersistenceSurfaceKind::WindowsStartupFolder.as_str().to_string(),
+                PersistenceSurfaceKind::WindowsStartupFolder
+                    .as_str()
+                    .to_string(),
                 PersistenceSurfaceKind::WindowsService.as_str().to_string(),
-                PersistenceSurfaceKind::WindowsWmiSubscription.as_str().to_string(),
-                PersistenceSurfaceKind::SshAuthorizedKeys.as_str().to_string(),
-                PersistenceSurfaceKind::LinuxCronOrSystemd.as_str().to_string(),
+                PersistenceSurfaceKind::WindowsWmiSubscription
+                    .as_str()
+                    .to_string(),
+                PersistenceSurfaceKind::SshAuthorizedKeys
+                    .as_str()
+                    .to_string(),
+                PersistenceSurfaceKind::LinuxCronOrSystemd
+                    .as_str()
+                    .to_string(),
                 PersistenceSurfaceKind::MacOsLaunchd.as_str().to_string(),
             ],
             total_alerts: alerts.len(),
@@ -930,6 +1073,7 @@ pub struct MultiDayEgressBudgetTracker {
     // agent_id -> (hour_epoch -> bytes_transferred)
     hourly_buckets: RwLock<HashMap<String, BTreeMap<u64, u64>>>,
     recent_alerts: RwLock<VecDeque<EgressBudgetVerdict>>,
+    total_budget_blocks: std::sync::atomic::AtomicU64,
 }
 
 impl Default for MultiDayEgressBudgetTracker {
@@ -946,10 +1090,15 @@ impl MultiDayEgressBudgetTracker {
             agent_overrides: RwLock::new(HashMap::new()),
             hourly_buckets: RwLock::new(HashMap::new()),
             recent_alerts: RwLock::new(VecDeque::with_capacity(256)),
+            total_budget_blocks: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    pub fn set_agent_budget(&self, agent_id: impl Into<String>, config: MultiDayEgressBudgetConfig) {
+    pub fn set_agent_budget(
+        &self,
+        agent_id: impl Into<String>,
+        config: MultiDayEgressBudgetConfig,
+    ) {
         self.agent_overrides.write().insert(agent_id.into(), config);
     }
 
@@ -1087,7 +1236,11 @@ impl MultiDayEgressBudgetTracker {
             } else {
                 format!(
                     "EGRESS_BUDGET_ALLOW: Agent '{}' within 24h ({}/{}) and 7d ({}/{}) budgets",
-                    agent_id, projected_24h, cfg.budget_24h_bytes, projected_7d, cfg.budget_7d_bytes
+                    agent_id,
+                    projected_24h,
+                    cfg.budget_24h_bytes,
+                    projected_7d,
+                    cfg.budget_7d_bytes
                 )
             },
         };
@@ -1097,11 +1250,20 @@ impl MultiDayEgressBudgetTracker {
         verdict
     }
 
-    pub fn record_egress(&self, agent_id: &str, bytes: u64, destination: &str) -> EgressBudgetVerdict {
+    pub fn record_egress(
+        &self,
+        agent_id: &str,
+        bytes: u64,
+        destination: &str,
+    ) -> EgressBudgetVerdict {
         self.record_egress_at(agent_id, bytes, destination, unix_now_secs())
     }
 
     fn record_alert(&self, verdict: &EgressBudgetVerdict) {
+        if !verdict.allowed {
+            self.total_budget_blocks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut log = self.recent_alerts.write();
         if log.len() >= 256 {
             log.pop_front();
@@ -1158,7 +1320,9 @@ impl MultiDayEgressBudgetTracker {
         }
         agents.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
         let alerts = self.recent_alerts.read();
-        let blocks = alerts.iter().filter(|a| !a.allowed).count();
+        let blocks = self
+            .total_budget_blocks
+            .load(std::sync::atomic::Ordering::Relaxed) as usize;
         MultiDayEgressBudgetSnapshot {
             default_budget_24h_bytes: def.budget_24h_bytes,
             default_budget_7d_bytes: def.budget_7d_bytes,

@@ -100,7 +100,7 @@ pub struct MicroVmSpec {
 impl Default for MicroVmSpec {
     fn default() -> Self {
         #[cfg(windows)]
-        let default_rootfs = PathBuf::from(r"C:\ProgramData\AgentOctopus\microvm\rootfs.vhdx");
+        let default_rootfs = PathBuf::from(r"C:\ProgramData\AgentOctopus\microvm\rootfs");
         #[cfg(not(windows))]
         let default_rootfs = PathBuf::from("/var/lib/agent-octopus/microvm/rootfs.ext4");
 
@@ -175,6 +175,16 @@ impl MicroVmSpec {
         if self.command.is_empty() || self.command[0].trim().is_empty() {
             return Err("MICROVM_INVALID_COMMAND: guest command must not be empty".to_string());
         }
+        if self
+            .command
+            .iter()
+            .any(|arg| arg.contains('\0') || arg.contains('\r') || arg.contains('\n'))
+        {
+            return Err(
+                "MICROVM_INVALID_COMMAND: guest command arguments must not contain NUL/CR/LF control characters"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 }
@@ -244,9 +254,9 @@ pub fn validate_microvm_l7_proxy_endpoint(endpoint: &str) -> Result<(), String> 
             host
         ));
     }
-    let port = parsed
-        .port()
-        .ok_or_else(|| "MICROVM_PROXY_MISSING_PORT: explicit loopback proxy port required".to_string())?;
+    let port = parsed.port().ok_or_else(|| {
+        "MICROVM_PROXY_MISSING_PORT: explicit loopback proxy port required".to_string()
+    })?;
     if is_blocked_quarantine_port(port) {
         return Err(format!(
             "MICROVM_PROXY_FORBIDDEN_PORT: loopback proxy port {} is forbidden/quarantined",
@@ -293,7 +303,9 @@ pub fn probe_microvm_capabilities() -> MicroVmHostCapabilities {
     #[cfg(windows)]
     let (wsb, hyperv, kvm, fc, gvisor) = {
         let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        let wsb_exe = Path::new(&sys_root).join("System32").join("WindowsSandbox.exe");
+        let wsb_exe = Path::new(&sys_root)
+            .join("System32")
+            .join("WindowsSandbox.exe");
         let hcs_dll = Path::new(&sys_root).join("System32").join("vmcompute.dll");
         let wsb_ok = wsb_exe.is_file();
         let hcs_ok = hcs_dll.is_file();
@@ -312,7 +324,10 @@ pub fn probe_microvm_capabilities() -> MicroVmHostCapabilities {
         let fc_ok = binary_on_path(&["firecracker"]);
         let runsc_ok = binary_on_path(&["runsc"]);
         if !kvm_ok {
-            notes.push("/dev/kvm not accessible; Firecracker requires KVM hardware virtualization.".to_string());
+            notes.push(
+                "/dev/kvm not accessible; Firecracker requires KVM hardware virtualization."
+                    .to_string(),
+            );
         }
         if !fc_ok {
             notes.push("firecracker binary not found on PATH.".to_string());
@@ -427,7 +442,11 @@ impl Drop for EphemeralScratchDisk {
     }
 }
 
-fn wipe_dir_recursive(dir: &Path, files_wiped: &mut usize, bytes_zeroed: &mut u64) -> Result<(), String> {
+fn wipe_dir_recursive(
+    dir: &Path,
+    files_wiped: &mut usize,
+    bytes_zeroed: &mut u64,
+) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("Failed reading scratch dir: {e}"))?;
     let zero_buf = [0u8; 4096];
     for entry in entries.flatten() {
@@ -471,17 +490,35 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn quote_windows_cmd_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quotes = arg.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '!')
+    });
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let escaped = arg.replace('"', "\\\"");
+    format!("\"{}\"", escaped)
+}
+
 /// Builds a hardened Windows Sandbox (`.wsb`) XML configuration with `<Networking>Disable</Networking>`,
 /// read-only mapped rootfs, ephemeral scratch folder, disabled vGPU/audio/video/clipboard/printer,
 /// and `ProtectedClient` enabled.
-pub fn build_windows_sandbox_wsb(
-    spec: &MicroVmSpec,
-    scratch_dir: &Path,
-) -> Result<String, String> {
+pub fn build_windows_sandbox_wsb(spec: &MicroVmSpec, scratch_dir: &Path) -> Result<String, String> {
     spec.validate()?;
     let rootfs_xml = xml_escape(&spec.rootfs_path.to_string_lossy());
     let scratch_xml = xml_escape(&scratch_dir.to_string_lossy());
-    let cmd_joined = xml_escape(&spec.command.join(" "));
+    let cmd_joined = xml_escape(
+        &spec
+            .command
+            .iter()
+            .map(|a| quote_windows_cmd_arg(a))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let proxy_xml = xml_escape(&spec.l7_proxy_endpoint);
 
     Ok(format!(
@@ -684,6 +721,14 @@ pub struct MicroVmExecutionReport {
     pub backend: MicroVmBackend,
     pub dry_run: bool,
     pub launched_live: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
     pub read_only_rootfs_enforced: bool,
     pub zero_direct_nic_enforced: bool,
     pub ephemeral_scratch_wiped: bool,
@@ -696,6 +741,65 @@ pub struct MicroVmExecutionReport {
     pub reason: String,
 }
 
+fn read_bounded_stream<R: std::io::Read>(reader: Option<R>, max_bytes: usize) -> String {
+    let Some(mut r) = reader else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < max_bytes {
+        let want = (max_bytes - buf.len()).min(chunk.len());
+        match r.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn spawn_hypervisor_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout_secs: u64,
+) -> Result<(Option<i32>, bool, String, String), String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("MICROVM_SPAWN_FAILED: failed spawning hypervisor process: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("MICROVM_WAIT_ERROR: {e}"));
+            }
+        }
+    };
+
+    let stdout = read_bounded_stream(child.stdout.take(), 64 * 1024);
+    let stderr = read_bounded_stream(child.stderr.take(), 64 * 1024);
+    let exit_code = status.and_then(|s| s.code());
+    Ok((exit_code, timed_out, stdout, stderr))
+}
+
 /// Optional Micro-VM Isolation Runner managing hardened config generation, ephemeral scratch
 /// zero-wipe lifecycle, and fail-closed hypervisor invocation.
 pub struct MicroVmRunner;
@@ -704,6 +808,10 @@ impl MicroVmRunner {
     /// Validates `spec`, provisions an `EphemeralScratchDisk`, builds the backend-specific
     /// hardened Micro-VM configuration, optionally launches the live hypervisor (when `!dry_run`),
     /// and unconditionally zero-wipes and deletes the ephemeral scratch disk on exit.
+    ///
+    /// Fail-closed guarantee: `launched_live` is `true` ONLY when a real OS hypervisor process
+    /// was actually spawned and awaited; missing backends, missing rootfs images, or unsupported
+    /// live drivers return `Err(...)` while `EphemeralScratchDisk::drop` still zero-wipes scratch.
     pub fn run(spec: &MicroVmSpec, dry_run: bool) -> Result<MicroVmExecutionReport, String> {
         spec.validate()?;
         let caps = probe_microvm_capabilities();
@@ -719,10 +827,10 @@ impl MicroVmRunner {
                 serde_json::to_string_pretty(&build_hyperv_isolation_spec(spec, scratch.path())?)
                     .map_err(|e| format!("Failed serializing Hyper-V spec: {e}"))?
             }
-            MicroVmBackend::Firecracker => serde_json::to_string_pretty(
-                &build_firecracker_config_json(spec, scratch.path())?,
-            )
-            .map_err(|e| format!("Failed serializing Firecracker config: {e}"))?,
+            MicroVmBackend::Firecracker => {
+                serde_json::to_string_pretty(&build_firecracker_config_json(spec, scratch.path())?)
+                    .map_err(|e| format!("Failed serializing Firecracker config: {e}"))?
+            }
             MicroVmBackend::GVisor => {
                 serde_json::to_string_pretty(&build_gvisor_oci_spec(spec, scratch.path())?)
                     .map_err(|e| format!("Failed serializing gVisor OCI spec: {e}"))?
@@ -731,11 +839,19 @@ impl MicroVmRunner {
 
         let config_sha256 = hex::encode(Sha256::digest(config_text.as_bytes()));
 
+        let mut launched_live = false;
+        let mut exit_code: Option<i32> = None;
+        let mut timed_out = false;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+
         if !dry_run {
             let backend_ready = match spec.backend {
                 MicroVmBackend::WindowsSandbox => caps.windows_sandbox_available,
                 MicroVmBackend::HyperV => caps.hyper_v_hcs_available,
-                MicroVmBackend::Firecracker => caps.linux_kvm_available && caps.firecracker_available,
+                MicroVmBackend::Firecracker => {
+                    caps.linux_kvm_available && caps.firecracker_available
+                }
                 MicroVmBackend::GVisor => caps.gvisor_runsc_available,
             };
             if !backend_ready {
@@ -745,6 +861,115 @@ impl MicroVmRunner {
                     spec.backend.as_str()
                 ));
             }
+
+            match spec.backend {
+                MicroVmBackend::WindowsSandbox => {
+                    if !spec.rootfs_path.is_dir() {
+                        return Err(format!(
+                            "MICROVM_ROOTFS_MISSING: Windows Sandbox requires an existing read-only rootfs directory (got '{}'; ephemeral scratch wiped)",
+                            spec.rootfs_path.display()
+                        ));
+                    }
+                    let wsb_path = scratch.path().join("octopus_session.wsb");
+                    fs::write(&wsb_path, &config_text)
+                        .map_err(|e| format!("Failed writing Windows Sandbox .wsb config: {e}"))?;
+                    let sys_root =
+                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                    let wsb_exe = Path::new(&sys_root)
+                        .join("System32")
+                        .join("WindowsSandbox.exe");
+                    let mut cmd = std::process::Command::new(wsb_exe);
+                    cmd.arg(&wsb_path);
+                    let (ec, to, out, err) =
+                        spawn_hypervisor_with_timeout(&mut cmd, spec.timeout_secs)?;
+                    launched_live = true;
+                    exit_code = ec;
+                    timed_out = to;
+                    stdout = out;
+                    stderr = err;
+                }
+                MicroVmBackend::Firecracker => {
+                    if !spec.rootfs_path.is_file() {
+                        return Err(format!(
+                            "MICROVM_ROOTFS_MISSING: Firecracker requires an existing read-only ext4 rootfs image file (got '{}'; ephemeral scratch wiped)",
+                            spec.rootfs_path.display()
+                        ));
+                    }
+                    let kernel_img = Path::new("/var/lib/agent-octopus/microvm/vmlinux");
+                    if !kernel_img.is_file() {
+                        return Err(format!(
+                            "MICROVM_KERNEL_MISSING: Firecracker kernel image '{}' not found (fail-closed; ephemeral scratch wiped)",
+                            kernel_img.display()
+                        ));
+                    }
+                    let cfg_path = scratch.path().join("firecracker_config.json");
+                    fs::write(&cfg_path, &config_text)
+                        .map_err(|e| format!("Failed writing Firecracker config: {e}"))?;
+                    let mut cmd = std::process::Command::new("firecracker");
+                    cmd.arg("--no-api").arg("--config-file").arg(&cfg_path);
+                    let (ec, to, out, err) =
+                        spawn_hypervisor_with_timeout(&mut cmd, spec.timeout_secs)?;
+                    launched_live = true;
+                    exit_code = ec;
+                    timed_out = to;
+                    stdout = out;
+                    stderr = err;
+                }
+                MicroVmBackend::GVisor => {
+                    if !spec.rootfs_path.is_dir() {
+                        return Err(format!(
+                            "MICROVM_ROOTFS_MISSING: gVisor runsc requires an existing read-only OCI rootfs directory (got '{}'; ephemeral scratch wiped)",
+                            spec.rootfs_path.display()
+                        ));
+                    }
+                    let bundle_dir = scratch.path().join("oci_bundle");
+                    let state_dir = scratch.path().join("runsc_state");
+                    fs::create_dir_all(&bundle_dir)
+                        .map_err(|e| format!("Failed creating gVisor OCI bundle dir: {e}"))?;
+                    fs::create_dir_all(&state_dir)
+                        .map_err(|e| format!("Failed creating gVisor state dir: {e}"))?;
+                    fs::write(bundle_dir.join("config.json"), &config_text)
+                        .map_err(|e| format!("Failed writing gVisor config.json: {e}"))?;
+                    let cid = format!(
+                        "octopus_vm_{}_{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    );
+                    let mut cmd = std::process::Command::new("runsc");
+                    cmd.arg("--network=none")
+                        .arg("--root")
+                        .arg(&state_dir)
+                        .arg("run")
+                        .arg("--bundle")
+                        .arg(&bundle_dir)
+                        .arg(&cid);
+                    let run_res = spawn_hypervisor_with_timeout(&mut cmd, spec.timeout_secs);
+                    // Always clean up container state before wiping scratch
+                    let _ = std::process::Command::new("runsc")
+                        .arg("--root")
+                        .arg(&state_dir)
+                        .arg("delete")
+                        .arg("--force")
+                        .arg(&cid)
+                        .status();
+                    let (ec, to, out, err) = run_res?;
+                    launched_live = true;
+                    exit_code = ec;
+                    timed_out = to;
+                    stdout = out;
+                    stderr = err;
+                }
+                MicroVmBackend::HyperV => {
+                    // Never fake live execution when Hyper-V HCS VHDX image/guest-bridge is not active.
+                    return Err(format!(
+                        "MICROVM_HYPERV_HCS_LIVE_NOT_PROVISIONED: Hyper-V HCS live boot requires a pre-provisioned read-only VHDX rootfs ('{}') and HvSocket guest relay (use dry-run plan verification or Windows Sandbox / Firecracker / gVisor for direct CLI launch; ephemeral scratch wiped)",
+                        spec.rootfs_path.display()
+                    ));
+                }
+            }
         }
 
         let (files_wiped, bytes_zeroed) = scratch.wipe_and_remove()?;
@@ -753,7 +978,11 @@ impl MicroVmRunner {
         Ok(MicroVmExecutionReport {
             backend: spec.backend,
             dry_run,
-            launched_live: !dry_run,
+            launched_live,
+            exit_code,
+            timed_out,
+            stdout,
+            stderr,
             read_only_rootfs_enforced: spec.read_only_rootfs,
             zero_direct_nic_enforced: spec.zero_direct_nic,
             ephemeral_scratch_wiped: scratch_gone && files_wiped >= 1,
@@ -769,10 +998,17 @@ impl MicroVmRunner {
                     spec.backend.as_str(),
                     spec.l7_proxy_endpoint
                 )
+            } else if timed_out {
+                format!(
+                    "MICROVM_EXECUTION_TIMED_OUT: {} guest exceeded {}s timeout and was terminated; ephemeral scratch zero-wiped",
+                    spec.backend.as_str(),
+                    spec.timeout_secs
+                )
             } else {
                 format!(
-                    "MICROVM_EXECUTION_COMPLETED: {} session verified and ephemeral scratch zero-wiped",
-                    spec.backend.as_str()
+                    "MICROVM_EXECUTION_COMPLETED: {} guest exited with {:?} and ephemeral scratch zero-wiped",
+                    spec.backend.as_str(),
+                    exit_code
                 )
             },
         })

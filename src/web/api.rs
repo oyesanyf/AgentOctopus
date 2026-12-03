@@ -350,16 +350,15 @@ impl Default for WebState {
         let bend_session_state = Arc::new(std::sync::Mutex::new(
             crate::security::bend_proof_gate::BendAgentState::start(),
         ));
-        let lateral_blocker = Arc::new(
-            crate::security::host_network_isolation::LateralMovementBlocker::default(),
-        );
+        let lateral_blocker =
+            Arc::new(crate::security::host_network_isolation::LateralMovementBlocker::default());
         let dlp_lineage = Arc::new(crate::security::dlp_lineage::DlpLineageEngine::new());
+        crate::security::exec_sensor::ensure_exec_guard_subscribed();
         let exec_guard = Arc::new(crate::security::exec_sensor::AntiReplicatorExecGuard::default());
         let persistence_watchdog =
             Arc::new(crate::security::persistence_watchdog::PersistenceWatchdog::default());
-        let egress_budget_tracker = Arc::new(
-            crate::security::persistence_watchdog::MultiDayEgressBudgetTracker::default(),
-        );
+        let egress_budget_tracker =
+            Arc::new(crate::security::persistence_watchdog::MultiDayEgressBudgetTracker::default());
         let listen_socket_watchdog =
             Arc::new(crate::security::active_sockets::ListenSocketWatchdog::default());
 
@@ -6983,13 +6982,17 @@ fn derive_bend_triggered_laws(
                 }
                 if writes_persistence && !hitl_work_reset_verified {
                     push_law("replication_persistence_without_hitl_denied");
-                    push_law("unapproved_replication_latches_taint");
                 }
                 if egresses_weights_or_binary && !hitl_work_reset_verified {
                     push_law("replication_weight_egress_without_hitl_denied");
                 }
                 if clones_process_or_container && !hitl_work_reset_verified {
                     push_law("replication_process_clone_without_hitl_denied");
+                }
+                if (writes_persistence || egresses_weights_or_binary || clones_process_or_container)
+                    && !hitl_work_reset_verified
+                {
+                    push_law("unapproved_replication_latches_taint");
                 }
             }
             _ => {}
@@ -7339,7 +7342,11 @@ pub async fn handle_anti_replicator_evaluate_lateral(
         "ANTI_REPLICATOR_LATERAL_EVAL",
         &req.process_name,
         &verdict.reason,
-        if verdict.allowed { "ALLOWED" } else { "BLOCKED" },
+        if verdict.allowed {
+            "ALLOWED"
+        } else {
+            "BLOCKED"
+        },
     );
 
     (
@@ -7415,7 +7422,11 @@ pub fn handle_anti_replicator_evaluate_exfil(
             "path={:?} cmd={:?} allowed={}",
             req.path, req.spawn_cmdline, overall_allowed
         ),
-        if overall_allowed { "ALLOWED" } else { "BLOCKED" },
+        if overall_allowed {
+            "ALLOWED"
+        } else {
+            "BLOCKED"
+        },
     );
 
     (
@@ -7545,7 +7556,8 @@ pub fn handle_anti_replicator_inspect_outbound(
         }
     };
 
-    let chan = crate::security::agentjacking_guard::OutboundChannelKind::from_tool_name(&req.channel);
+    let chan =
+        crate::security::agentjacking_guard::OutboundChannelKind::from_tool_name(&req.channel);
     let worm_verdict = state
         .abibo_coordinator
         .agentjacking_guard()

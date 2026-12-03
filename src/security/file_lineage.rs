@@ -267,14 +267,18 @@ impl FileLineageTracker {
                 .insert(digest.clone());
         }
         if let Some(kind) = classify_non_egressable_artifact(path) {
+            let canonical_ne =
+                crate::security::sensitive_paths::normalize_path_for_inspection(path);
             self.non_egressable_paths
                 .write()
                 .unwrap()
-                .insert(norm.clone(), kind);
-            self.non_egressable_digests
-                .write()
-                .unwrap()
-                .insert(digest.clone(), kind);
+                .insert(canonical_ne, kind);
+            if !content.is_empty() {
+                self.non_egressable_digests
+                    .write()
+                    .unwrap()
+                    .insert(digest.clone(), kind);
+            }
         }
 
         let now_secs = SystemTime::now()
@@ -382,23 +386,30 @@ impl FileLineageTracker {
         }
     }
 
-    /// Explicitly tags a path (and optional content bytes) as non-egressable (model weights,
-    /// agent prompts/harnesses, or SSH/cloud keys).
+    /// Explicitly tags a path (and optional non-empty content bytes) as non-egressable (model
+    /// weights, agent prompts/harnesses, or SSH/cloud keys).
     pub fn tag_non_egressable(
         &self,
         path: &str,
         kind: NonEgressableArtifactKind,
         content: Option<&[u8]>,
     ) -> Option<String> {
-        let norm = Self::normalize_path(path);
-        self.non_egressable_paths.write().unwrap().insert(norm, kind);
-        if let Some(bytes) = content {
-            let digest = Self::compute_digest(bytes);
-            self.non_egressable_digests
+        let norm = crate::security::sensitive_paths::normalize_path_for_inspection(path);
+        if !norm.is_empty() {
+            self.non_egressable_paths
                 .write()
                 .unwrap()
-                .insert(digest.clone(), kind);
-            return Some(digest);
+                .insert(norm, kind);
+        }
+        if let Some(bytes) = content {
+            if !bytes.is_empty() {
+                let digest = Self::compute_digest(bytes);
+                self.non_egressable_digests
+                    .write()
+                    .unwrap()
+                    .insert(digest.clone(), kind);
+                return Some(digest);
+            }
         }
         None
     }
@@ -427,21 +438,23 @@ impl FileLineageTracker {
         is_untrusted_child_process: bool,
         max_upload_bytes: u64,
     ) -> NonEgressableVerdict {
-        let norm = Self::normalize_path(path);
-        let content_digest = content.map(Self::compute_digest);
+        let norm = crate::security::sensitive_paths::normalize_path_for_inspection(path);
+        let content_digest = content.filter(|b| !b.is_empty()).map(Self::compute_digest);
 
-        let registered_kind = self.non_egressable_paths.read().unwrap().get(&norm).copied();
-        let digest_kind = content_digest.as_ref().and_then(|d| {
-            self.non_egressable_digests
-                .read()
-                .unwrap()
-                .get(d)
-                .copied()
-        });
+        let registered_kind = self
+            .non_egressable_paths
+            .read()
+            .unwrap()
+            .get(&norm)
+            .copied();
+        let digest_kind = content_digest
+            .as_ref()
+            .and_then(|d| self.non_egressable_digests.read().unwrap().get(d).copied());
         let classified_kind = classify_non_egressable_artifact(path);
 
         let matched_kind = registered_kind.or(digest_kind).or(classified_kind);
-        let matched_by_digest = registered_kind.is_none() && classified_kind.is_none() && digest_kind.is_some();
+        let matched_by_digest =
+            registered_kind.is_none() && classified_kind.is_none() && digest_kind.is_some();
 
         if let Some(kind) = matched_kind {
             let action_desc = if is_untrusted_child_process {
@@ -466,7 +479,10 @@ impl FileLineageTracker {
             };
         }
 
-        let effective_bytes = content.map(|c| c.len() as u64).unwrap_or(0).max(payload_bytes);
+        let effective_bytes = content
+            .map(|c| c.len() as u64)
+            .unwrap_or(0)
+            .max(payload_bytes);
         let cap = if max_upload_bytes == 0 {
             DEFAULT_MAX_AGENT_UPLOAD_BYTES
         } else {
