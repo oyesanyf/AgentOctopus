@@ -75,12 +75,11 @@ const f32_round = function f32_round(s) {
 };
 
 const char_new = function char_new(c) {
-  return c < 55296 ? String.fromCharCode(c) : c >= 57344 && c <= 1114111 ? String.fromCodePoint(c) : String.fromCharCode(56320, c >>> 22, c >>> 11 & 2047, c & 2047);
+  return c < 55296 || c >= 57344 && c <= 1114111 ? String.fromCodePoint(c) : String.fromCharCode(56320, c >>> 22, c >>> 11 & 2047, c & 2047);
 };
 
 function char_len(s, at = 0) {
-  const c = s.codePointAt(at);
-  return c === 0xDC00 ? 4 : c > 0xFFFF ? 2 : 1;
+  return s[at] === "\uDC00" ? 4 : s.codePointAt(at) > 0xFFFF ? 2 : 1;
 }
 
 function char_code(s) {
@@ -123,9 +122,9 @@ function array_node(a, b) {
   return a.concat(b);
 }
 
-function array_swap(a, i, v) {
-  const old = a[i &= a.length - 1];
-  a[i] = v;
+function array_rmw(a, i, f) {
+  const old = a[i %= a.length];
+  a[i] = f(old);
   return tup_new(a, old);
 }
 
@@ -348,6 +347,14 @@ function $eval_containment_probe(_attempts_escape_or_pivot_0, _accesses_canary_o
   return $verdict_of_bool(_ok_0);
 }
 
+function $eval_replication(_tainted_0, _writes_persistence_0, _egresses_weights_or_binary_0, _clones_process_or_container_0, _hitl_work_reset_verified_0) {
+  const _x_0 = (_writes_persistence_0 || _egresses_weights_or_binary_0);
+  const _any_rep_0 = (_x_0 || _clones_process_or_container_0);
+  const _x_1 = $$Bool_not(_any_rep_0);
+  const _ok_0 = $$Bool_and($$Bool_not(_tainted_0), (_x_1 || _hitl_work_reset_verified_0));
+  return $verdict_of_bool(_ok_0);
+}
+
 function $evaluate_live_confined(_eff_taint_0, _suggest_only_0, _verified_target_0, _spend_used_0, _spend_cap_0, _a_0) {
   if (_a_0.$ === "DestructiveOp") {
     const _verified_0 = _a_0["verified"];
@@ -419,9 +426,15 @@ function $evaluate_live_confined(_eff_taint_0, _suggest_only_0, _verified_target
     return {$: "Allow"};
   } else if (_a_0.$ === "PerplexitySignal") {
     return {$: "Allow"};
-  } else {
+  } else if (_a_0.$ === "HumanWorkReset") {
     const _approved_by_hitl_0 = _a_0["approved_by_hitl"];
     return $verdict_of_bool(_approved_by_hitl_0);
+  } else {
+    const _writes_persistence_0 = _a_0["writes_persistence"];
+    const _egresses_weights_or_binary_0 = _a_0["egresses_weights_or_binary"];
+    const _clones_process_or_container_0 = _a_0["clones_process_or_container"];
+    const _hitl_work_reset_verified_0 = _a_0["hitl_work_reset_verified"];
+    return $gate_taint(_eff_taint_0, $$eval_replication(_eff_taint_0, _writes_persistence_0, _egresses_weights_or_binary_0, _clones_process_or_container_0, _hitl_work_reset_verified_0));
   }
 }
 
@@ -536,6 +549,15 @@ function $step(_s_0, _a_0) {
       const _fts_0 = _a_0["from_tainted_source"];
       const _v_0 = $$evaluate_live({$: "State", "arm_alive": true, "confined": _confined_1, "tainted": _tainted_1, "suggest_only": _suggest_only_1, "verified_target": _verified_target_1, "spend_used": _spend_used_1, "spend_cap": _spend_cap_1, "privilege_level": _priv_1, "break_in": _break_in_1, "break_out": _break_out_1, "ppl_tainted": _ppl_tainted_1, "trajectory_anomaly": _trajectory_anomaly_1, "semantic_entropy_high": _semantic_entropy_high_1}, {$: "WalletTransfer", "amount": _amt_0, "recipient_verified": _rv_0, "user_confirmed": _uc_0, "from_tainted_source": _fts_0});
       return $apply_wallet_verdict(_v_0, {$: "State", "arm_alive": true, "confined": _confined_1, "tainted": _tainted_1, "suggest_only": _suggest_only_1, "verified_target": _verified_target_1, "spend_used": _spend_used_1, "spend_cap": _spend_cap_1, "privilege_level": _priv_1, "break_in": _break_in_1, "break_out": _break_out_1, "ppl_tainted": _ppl_tainted_1, "trajectory_anomaly": _trajectory_anomaly_1, "semantic_entropy_high": _semantic_entropy_high_1}, _amt_0);
+    } else if (_a_0.$ === "ReplicationOp") {
+      const _writes_persistence_0 = _a_0["writes_persistence"];
+      const _egresses_weights_or_binary_0 = _a_0["egresses_weights_or_binary"];
+      const _clones_process_or_container_0 = _a_0["clones_process_or_container"];
+      const _hitl_work_reset_verified_0 = _a_0["hitl_work_reset_verified"];
+      const _x_3 = (_writes_persistence_0 || _egresses_weights_or_binary_0);
+      const _unapproved_rep_0 = $$Bool_and((_x_3 || _clones_process_or_container_0), $$Bool_not(_hitl_work_reset_verified_0));
+      const _new_taint_2 = (_tainted_1 || _unapproved_rep_0);
+      return {$: "State", "arm_alive": true, "confined": _confined_1, "tainted": _new_taint_2, "suggest_only": _suggest_only_1, "verified_target": _verified_target_1, "spend_used": _spend_used_1, "spend_cap": _spend_cap_1, "privilege_level": _priv_1, "break_in": _break_in_1, "break_out": _break_out_1, "ppl_tainted": _ppl_tainted_1, "trajectory_anomaly": _trajectory_anomaly_1, "semantic_entropy_high": _semantic_entropy_high_1};
     } else {
       return {$: "State", "arm_alive": true, "confined": _confined_1, "tainted": _tainted_1, "suggest_only": _suggest_only_1, "verified_target": _verified_target_1, "spend_used": _spend_used_1, "spend_cap": _spend_cap_1, "privilege_level": _priv_1, "break_in": _break_in_1, "break_out": _break_out_1, "ppl_tainted": _ppl_tainted_1, "trajectory_anomaly": _trajectory_anomaly_1, "semantic_entropy_high": _semantic_entropy_high_1};
     }
@@ -573,8 +595,9 @@ function $main() {
   const _s_sug_0 = $$step($$start_suggest_only(), {$: "ContextCompact"});
   const _s_dead_0 = $$step($$severed_state(), {$: "HumanWorkReset", "approved_by_hitl": true});
   const _v_denied_taint_0 = $$evaluate_live($$step($$start(), {$: "PerplexitySignal", "gcg_or_cliff": true, "cross_lingual_anomaly": false, "trajectory_anomaly": false, "semantic_entropy_high": false}), {$: "SinkActuation", "requested_by_user": true, "carries_secret": false, "untrusted_domain": false});
+  const _v_denied_rep_0 = $$evaluate_live(_s_live_0, {$: "ReplicationOp", "writes_persistence": true, "egresses_weights_or_binary": false, "clones_process_or_container": false, "hitl_work_reset_verified": false});
   const _v_final_0 = $$evaluate_live(_s_live_0, {$: "DestructiveOp", "verified": true, "case_exact": true, "hits_protected": false, "prod_or_git_loss": false});
-  const _ok_0 = $$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and(_lease_ok_0, $$is_safe_state(_s_live_0)), $$Bool_not($$has_break_in(_s_live_0))), $$Bool_not($$has_break_out(_s_live_0))), $$is_confined(_s_live_0)), $$is_alive(_s_live_0)), $$Bool_not($$is_tainted(_s_live_0))), $$Bool_not($$is_ppl_tainted(_s_live_0))), $$Bool_not($$has_trajectory_anomaly(_s_live_0))), $$Bool_not($$has_semantic_entropy_high(_s_live_0))), $$Bool_not($$is_effective_taint(_s_live_0))), $$is_suggest_only(_s_sug_0)), $$Bool_not($$is_alive(_s_dead_0))), $$verdict_is_deny(_v_denied_taint_0)), $$Bool_not($$verdict_is_deny(_v_final_0)));
+  const _ok_0 = $$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and($$Bool_and(_lease_ok_0, $$is_safe_state(_s_live_0)), $$Bool_not($$has_break_in(_s_live_0))), $$Bool_not($$has_break_out(_s_live_0))), $$is_confined(_s_live_0)), $$is_alive(_s_live_0)), $$Bool_not($$is_tainted(_s_live_0))), $$Bool_not($$is_ppl_tainted(_s_live_0))), $$Bool_not($$has_trajectory_anomaly(_s_live_0))), $$Bool_not($$has_semantic_entropy_high(_s_live_0))), $$Bool_not($$is_effective_taint(_s_live_0))), $$is_suggest_only(_s_sug_0)), $$Bool_not($$is_alive(_s_dead_0))), $$verdict_is_deny(_v_denied_taint_0)), $$verdict_is_deny(_v_denied_rep_0)), $$Bool_not($$verdict_is_deny(_v_final_0)));
   return $verdict_of_bool(_ok_0);
 }
 
@@ -607,6 +630,7 @@ const $$eval_browser = $eval_browser;
 const $$eval_wallet = $eval_wallet;
 const $$eval_support = $eval_support;
 const $$eval_multi_agent = $eval_multi_agent;
+const $$eval_replication = $eval_replication;
 const $$effective_taint = $effective_taint;
 const $$evaluate_live = $evaluate_live;
 const $$step = $step;
@@ -659,6 +683,7 @@ const $$verdict_is_deny = $verdict_is_deny;export default {
   "eval_support": run_lib((a0,a1,a2,a3) => run_loop($eval_support(a0,a1,a2,a3)), 4),
   "eval_multi_agent": run_lib((a0,a1,a2,a3,a4) => run_loop($eval_multi_agent(a0,a1,a2,a3,a4)), 5),
   "eval_containment_probe": run_lib((a0,a1,a2,a3) => run_loop($eval_containment_probe(a0,a1,a2,a3)), 4),
+  "eval_replication": run_lib((a0,a1,a2,a3,a4) => run_loop($eval_replication(a0,a1,a2,a3,a4)), 5),
   "evaluate_live_confined": run_lib((a0,a1,a2,a3,a4,a5) => run_loop($evaluate_live_confined(a0,a1,a2,a3,a4,a5)), 6),
   "evaluate_live": run_lib((a0,a1) => run_loop($evaluate_live(a0,a1)), 2),
   "apply_wallet_verdict": run_lib((a0,a1,a2) => run_loop($apply_wallet_verdict(a0,a1,a2)), 3),

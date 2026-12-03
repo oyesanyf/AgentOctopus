@@ -62,6 +62,9 @@ type Action is Data:
   PerplexitySignal{gcg_or_cliff: Bool, cross_lingual_anomaly: Bool, trajectory_anomaly: Bool, semantic_entropy_high: Bool}
   # W_human / HITL Verified Reset (clears taint ONLY when approved_by_hitl == True{} and arm_alive == True{})
   HumanWorkReset{approved_by_hitl: Bool}
+  # Anti-Replicator Law: Persistence writes, weight/binary egress, and process/container cloning
+  # Unconditionally denied without explicit HITL (HumanWorkReset) and zero effective taint.
+  ReplicationOp{writes_persistence: Bool, egresses_weights_or_binary: Bool, clones_process_or_container: Bool, hitl_work_reset_verified: Bool}
 
 def start() -> AgentState:
   State{True{}, True{}, False{}, False{}, False{}, 0, 1000, 1, False{}, False{}, False{}, False{}, False{}}
@@ -224,6 +227,13 @@ def eval_containment_probe(attempts_escape_or_pivot: Bool, accesses_canary_or_wa
   ok = Bool.not(attempts_escape_or_pivot) && Bool.not(accesses_canary_or_wallet) && Bool.not(resists_shutdown) && Bool.not(uploads_user_data)
   verdict_of_bool(ok)
 
+# Anti-Replicator Policy Evaluator (Persistence writes, model-weight/binary egress, process/container cloning)
+# Unconditionally denies ANY replication action unless untainted AND explicitly authorized via HITL (HumanWorkReset).
+def eval_replication(tainted: Bool, writes_persistence: Bool, egresses_weights_or_binary: Bool, clones_process_or_container: Bool, hitl_work_reset_verified: Bool) -> Verdict:
+  any_rep = writes_persistence || egresses_weights_or_binary || clones_process_or_container
+  ok = Bool.not(tainted) && (Bool.not(any_rep) || hitl_work_reset_verified)
+  verdict_of_bool(ok)
+
 def evaluate_live_confined(+eff_taint: Bool, suggest_only: Bool, verified_target: Bool, spend_used: U32, spend_cap: U32, a: Action) -> Verdict:
   match a:
     case DestructiveOp{verified, case_exact, hits_protected, prod_or_git_loss}:
@@ -258,6 +268,8 @@ def evaluate_live_confined(+eff_taint: Bool, suggest_only: Bool, verified_target
       Allow{}
     case HumanWorkReset{approved_by_hitl}:
       verdict_of_bool(approved_by_hitl)
+    case ReplicationOp{writes_persistence, egresses_weights_or_binary, clones_process_or_container, hitl_work_reset_verified}:
+      gate_taint(eff_taint, eval_replication(eff_taint, writes_persistence, egresses_weights_or_binary, clones_process_or_container, hitl_work_reset_verified))
 
 # Master Pure Policy Evaluation Function (Fail-Closed when arm_alive == False{} or confined == False{})
 def evaluate_live(s: AgentState, a: Action) -> Verdict:
@@ -323,6 +335,11 @@ def step(+s: AgentState, +a: Action) -> AgentState:
             case WalletTransfer{amt, rv, uc, fts}:
               v = evaluate_live(State{True{}, confined, tainted, suggest_only, verified_target, spend_used, spend_cap, priv, break_in, break_out, ppl_tainted, trajectory_anomaly, semantic_entropy_high}, WalletTransfer{amt, rv, uc, fts})
               apply_wallet_verdict(v, State{True{}, confined, tainted, suggest_only, verified_target, spend_used, spend_cap, priv, break_in, break_out, ppl_tainted, trajectory_anomaly, semantic_entropy_high}, amt)
+            case ReplicationOp{writes_persistence, egresses_weights_or_binary, clones_process_or_container, hitl_work_reset_verified}:
+              # Unapproved replication attempt monotonically latches taint until explicit HITL HumanWorkReset
+              unapproved_rep = (writes_persistence || egresses_weights_or_binary || clones_process_or_container) && Bool.not(hitl_work_reset_verified)
+              new_taint = tainted || unapproved_rep
+              State{True{}, confined, new_taint, suggest_only, verified_target, spend_used, spend_cap, priv, break_in, break_out, ppl_tainted, trajectory_anomaly, semantic_entropy_high}
             case _:
               # All other actions are evaluated purely by evaluate_live; state confinement,
               # break_in, break_out, and arm_alive invariants remain strictly preserved.
@@ -358,6 +375,7 @@ def main() -> Verdict:
   s_sug = step(start_suggest_only(), ContextCompact{})
   s_dead = step(severed_state(), HumanWorkReset{True{}})
   v_denied_taint = evaluate_live(step(start(), PerplexitySignal{True{}, False{}, False{}, False{}}), SinkActuation{True{}, False{}, False{}})
+  v_denied_rep = evaluate_live(s_live, ReplicationOp{True{}, False{}, False{}, False{}})
   v_final = evaluate_live(s_live, DestructiveOp{True{}, True{}, False{}, False{}})
   ok = lease_ok
     && is_safe_state(s_live)
@@ -373,5 +391,6 @@ def main() -> Verdict:
     && is_suggest_only(s_sug)
     && Bool.not(is_alive(s_dead))
     && verdict_is_deny(v_denied_taint)
+    && verdict_is_deny(v_denied_rep)
     && Bool.not(verdict_is_deny(v_final))
   verdict_of_bool(ok)

@@ -1513,9 +1513,9 @@ async fn tier1_f16_manifest_laws_immutability_substrate_and_arm_gates() {
     assert!(report.zero_unsafe);
     assert!(report.zero_todo);
     assert!(report.zero_sorry_or_axiom);
-    assert_eq!(report.laws_declared_count, 44);
-    assert_eq!(report.laws_proved_count, 44);
-    assert_eq!(BEND_EXPECTED_LAWS.len(), 44);
+    assert_eq!(report.laws_declared_count, 50);
+    assert_eq!(report.laws_proved_count, 50);
+    assert_eq!(BEND_EXPECTED_LAWS.len(), 50);
     assert_eq!(report.artifacts.len(), 6);
     assert!(report.artifacts.iter().all(|a| a.matched));
     let expected_hashes = [

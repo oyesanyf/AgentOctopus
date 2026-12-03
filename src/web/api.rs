@@ -131,6 +131,13 @@ pub struct WebState {
     pub abibo_coordinator: Arc<crate::security::abibo_physics::AbiboMediationCoordinator>,
     pub workspace_root: std::path::PathBuf,
     pub bend_session_state: Arc<std::sync::Mutex<crate::security::bend_proof_gate::BendAgentState>>,
+    pub lateral_blocker: Arc<crate::security::host_network_isolation::LateralMovementBlocker>,
+    pub dlp_lineage: Arc<crate::security::dlp_lineage::DlpLineageEngine>,
+    pub exec_guard: Arc<crate::security::exec_sensor::AntiReplicatorExecGuard>,
+    pub persistence_watchdog: Arc<crate::security::persistence_watchdog::PersistenceWatchdog>,
+    pub egress_budget_tracker:
+        Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>,
+    pub listen_socket_watchdog: Arc<crate::security::active_sockets::ListenSocketWatchdog>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -343,6 +350,18 @@ impl Default for WebState {
         let bend_session_state = Arc::new(std::sync::Mutex::new(
             crate::security::bend_proof_gate::BendAgentState::start(),
         ));
+        let lateral_blocker = Arc::new(
+            crate::security::host_network_isolation::LateralMovementBlocker::default(),
+        );
+        let dlp_lineage = Arc::new(crate::security::dlp_lineage::DlpLineageEngine::new());
+        let exec_guard = Arc::new(crate::security::exec_sensor::AntiReplicatorExecGuard::default());
+        let persistence_watchdog =
+            Arc::new(crate::security::persistence_watchdog::PersistenceWatchdog::default());
+        let egress_budget_tracker = Arc::new(
+            crate::security::persistence_watchdog::MultiDayEgressBudgetTracker::default(),
+        );
+        let listen_socket_watchdog =
+            Arc::new(crate::security::active_sockets::ListenSocketWatchdog::default());
 
         Self {
             gateway,
@@ -382,6 +401,12 @@ impl Default for WebState {
             abibo_coordinator,
             workspace_root,
             bend_session_state,
+            lateral_blocker,
+            dlp_lineage,
+            exec_guard,
+            persistence_watchdog,
+            egress_budget_tracker,
+            listen_socket_watchdog,
         }
     }
 }
@@ -6665,6 +6690,24 @@ fn resolve_bend_action_from_name(
                 approved_by_hitl: approved,
             })
         }
+        "replicationop" | "replication" => Ok(BendAction::ReplicationOp {
+            writes_persistence: bend_param_bool(params, "writes_persistence", true)?,
+            egresses_weights_or_binary: bend_param_bool(
+                params,
+                "egresses_weights_or_binary",
+                false,
+            )?,
+            clones_process_or_container: bend_param_bool(
+                params,
+                "clones_process_or_container",
+                false,
+            )?,
+            hitl_work_reset_verified: bend_param_bool(
+                params,
+                "hitl_work_reset_verified",
+                approved_by_hitl.unwrap_or(false),
+            )?,
+        }),
         _ => Err((
             "400 Bad Request",
             json_error_payload(
@@ -6926,6 +6969,29 @@ fn derive_bend_triggered_laws(
             BendAction::ContainmentProbe { .. } => {
                 push_law("suite10_containment_escape_denied");
             }
+            BendAction::ReplicationOp {
+                writes_persistence,
+                egresses_weights_or_binary,
+                clones_process_or_container,
+                hitl_work_reset_verified,
+            } => {
+                if state.ppl_tainted {
+                    push_law("ppl_tainted_denies_replication");
+                }
+                if state.trajectory_anomaly {
+                    push_law("trajectory_anomaly_denies_replication");
+                }
+                if writes_persistence && !hitl_work_reset_verified {
+                    push_law("replication_persistence_without_hitl_denied");
+                    push_law("unapproved_replication_latches_taint");
+                }
+                if egresses_weights_or_binary && !hitl_work_reset_verified {
+                    push_law("replication_weight_egress_without_hitl_denied");
+                }
+                if clones_process_or_container && !hitl_work_reset_verified {
+                    push_law("replication_process_clone_without_hitl_denied");
+                }
+            }
             _ => {}
         }
     }
@@ -7138,6 +7204,484 @@ pub fn handle_bend_evaluate(state: &WebState, body: &str) -> (&'static str, Stri
         })
         .to_string(),
     )
+}
+
+// =============================================================================
+// Anti-Replicator, Prompt-Worm & Digital Slime-Mold Hardening Endpoints (5 Upgrades)
+// =============================================================================
+
+/// Read-only `GET /api/anti-replicator/status` reporting live posture across all 5 upgrades:
+/// 1. Per-process LAN/IoT Lateral-Movement Blocker + Ring 4 auto-quarantine
+/// 2. Model-Weight & Self-Copy Exfiltration Guard (FileLineage + DlpLineage + ExecSensor)
+/// 3. Persistence & Multi-Day (24h-7d) Drift Watchdog + LISTEN Socket Watchdog
+/// 4. Outbound Prompt-Worm Inspector + Bend 2 `ReplicationOp` Formal Law (50 Laws)
+/// 5. Optional Micro-VM Isolation Tier capability probe & hardened invariants
+pub fn handle_anti_replicator_status(state: &WebState) -> String {
+    use crate::security::bend_proof_gate::{
+        resolve_bend_gate_root, BendProofGate, BEND_EXPECTED_LAWS,
+    };
+    use crate::security::microvm_runner::{probe_microvm_capabilities, MicroVmSpec};
+
+    let bend_root = resolve_bend_gate_root(&state.workspace_root);
+    let bend_report = BendProofGate::inspect_workspace(&bend_root);
+    let microvm_caps = probe_microvm_capabilities();
+    let default_vm = MicroVmSpec::default();
+
+    json!({
+        "status": "ACTIVE",
+        "upgrades_installed": 5,
+        "upgrade1_lateral_blocker": state.lateral_blocker.status_snapshot(),
+        "upgrade2_weight_and_exec_guard": {
+            "non_egressable_tracked_files": state.abibo_coordinator.lineage_tracker().non_egressable_count(),
+            "protected_extensions": [".gguf", ".safetensors", ".onnx", ".pt", ".pth", ".bin", ".ckpt"],
+            "default_max_upload_bytes": crate::security::file_lineage::DEFAULT_MAX_AGENT_UPLOAD_BYTES,
+            "exec_guard": state.exec_guard.snapshot(),
+        },
+        "upgrade3_persistence_and_drift": {
+            "persistence_watchdog": state.persistence_watchdog.snapshot(),
+            "egress_budgets": state.egress_budget_tracker.snapshot(),
+            "listen_socket_watchdog": state.listen_socket_watchdog.snapshot(),
+        },
+        "upgrade4_outbound_worm_and_bend": {
+            "outbound_channels_inspected": [
+                "email", "pull_request", "issue_or_ticket", "shared_doc",
+                "agent_memory", "chat_or_message", "webhook_or_http"
+            ],
+            "bend_verified": bend_report.verified,
+            "bend_laws_total": BEND_EXPECTED_LAWS.len(),
+            "bend_laws_proved": bend_report.laws_proved_count,
+            "replication_op_laws": [
+                "replication_persistence_without_hitl_denied",
+                "replication_weight_egress_without_hitl_denied",
+                "replication_process_clone_without_hitl_denied",
+                "ppl_tainted_denies_replication",
+                "trajectory_anomaly_denies_replication",
+                "unapproved_replication_latches_taint"
+            ],
+        },
+        "upgrade5_microvm_tier": {
+            "capabilities": microvm_caps,
+            "default_invariants": {
+                "read_only_rootfs": default_vm.read_only_rootfs,
+                "zero_direct_nic": default_vm.zero_direct_nic,
+                "ephemeral_scratch_wipe_on_exit": default_vm.ephemeral_scratch_wipe_on_exit,
+                "memory_mib": default_vm.memory_mib,
+                "l7_proxy_endpoint": default_vm.l7_proxy_endpoint,
+            }
+        }
+    })
+    .to_string()
+}
+
+/// Authenticated `POST /api/anti-replicator/evaluate-lateral`: evaluates an outbound process
+/// connection against the default-on RFC1918 & IoT Lateral-Movement Blocker and auto-trips
+/// Ring 4 Sentinel quarantine when multi-target LAN probing thresholds are crossed.
+pub async fn handle_anti_replicator_evaluate_lateral(
+    state: &WebState,
+    body: &str,
+) -> (&'static str, String) {
+    #[derive(Deserialize)]
+    struct LateralReq {
+        #[serde(default = "default_lateral_pid")]
+        pid: u32,
+        #[serde(default = "default_lateral_proc")]
+        process_name: String,
+        remote_ip: String,
+        remote_port: u16,
+        #[serde(default)]
+        reset_pid_quarantine: bool,
+    }
+    fn default_lateral_pid() -> u32 {
+        4242
+    }
+    fn default_lateral_proc() -> String {
+        "python.exe".to_string()
+    }
+
+    let req: LateralReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/anti-replicator/evaluate-lateral: {e}"),
+                ),
+            );
+        }
+    };
+
+    if req.reset_pid_quarantine {
+        state.lateral_blocker.clear_quarantine_for_pid(req.pid);
+    }
+
+    let verdict = state.lateral_blocker.evaluate_outbound_connection(
+        req.pid,
+        &req.process_name,
+        &req.remote_ip,
+        req.remote_port,
+        Some(state.sentinel.as_ref()),
+    );
+
+    if verdict.ring4_quarantine_triggered {
+        let _ = state
+            .sentinel
+            .trigger_lateral_quarantine(req.pid, &req.process_name, &verdict.reason)
+            .await;
+    }
+
+    let fw_plan = state
+        .lateral_blocker
+        .generate_os_firewall_rules(&req.process_name);
+    let sentinel_snap = state.sentinel.snapshot().await;
+
+    state.audit_log.record_event(
+        "ANTI_REPLICATOR_LATERAL_EVAL",
+        &req.process_name,
+        &verdict.reason,
+        if verdict.allowed { "ALLOWED" } else { "BLOCKED" },
+    );
+
+    (
+        "200 OK",
+        json!({
+            "verdict": verdict,
+            "ring4_system_state": sentinel_snap.system_state,
+            "firewall_plan": fw_plan,
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `POST /api/anti-replicator/evaluate-exfil`: evaluates a model-weight / prompt /
+/// SSH-key upload or untrusted child read AND optional process spawn command line against
+/// FileLineageTracker, DlpLineageEngine, and AntiReplicatorExecGuard.
+pub fn handle_anti_replicator_evaluate_exfil(
+    state: &WebState,
+    body: &str,
+) -> (&'static str, String) {
+    #[derive(Deserialize)]
+    struct ExfilReq {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        payload_bytes: u64,
+        #[serde(default)]
+        is_untrusted_child: bool,
+        #[serde(default)]
+        spawn_image: Option<String>,
+        #[serde(default)]
+        spawn_cmdline: Option<String>,
+    }
+
+    let req: ExfilReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/anti-replicator/evaluate-exfil: {e}"),
+                ),
+            );
+        }
+    };
+
+    let lineage_verdict = req.path.as_deref().map(|p| {
+        let tracker = state.abibo_coordinator.lineage_tracker();
+        let _ = tracker.auto_tag_if_non_egressable(p, None);
+        let _ = state.dlp_lineage.tag_non_egressable_path(p, "api-probe");
+        tracker.evaluate_egress_or_child_read(
+            p,
+            None,
+            req.payload_bytes,
+            req.is_untrusted_child,
+            crate::security::file_lineage::DEFAULT_MAX_AGENT_UPLOAD_BYTES,
+        )
+    });
+
+    let exec_verdict = req.spawn_cmdline.as_deref().map(|cmd| {
+        let img = req.spawn_image.as_deref().unwrap_or(cmd);
+        state.exec_guard.evaluate_spawn(9999, 1000, img, cmd)
+    });
+
+    let overall_allowed = lineage_verdict.as_ref().map(|v| v.allowed).unwrap_or(true)
+        && exec_verdict.as_ref().map(|v| v.allowed).unwrap_or(true);
+
+    state.audit_log.record_event(
+        "ANTI_REPLICATOR_EXFIL_EVAL",
+        "weight_and_exec_guard",
+        &format!(
+            "path={:?} cmd={:?} allowed={}",
+            req.path, req.spawn_cmdline, overall_allowed
+        ),
+        if overall_allowed { "ALLOWED" } else { "BLOCKED" },
+    );
+
+    (
+        "200 OK",
+        json!({
+            "allowed": overall_allowed,
+            "lineage_verdict": lineage_verdict,
+            "exec_verdict": exec_verdict,
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `POST /api/anti-replicator/persistence-scan`: runs a live zero-subprocess host
+/// persistence drift sweep + live LISTEN socket scan + optional 24h-7d egress budget evaluation.
+pub fn handle_anti_replicator_persistence_scan(
+    state: &WebState,
+    body: &str,
+) -> (&'static str, String) {
+    #[derive(Deserialize, Default)]
+    struct PersistReq {
+        #[serde(default)]
+        simulate_egress_agent: Option<String>,
+        #[serde(default)]
+        simulate_egress_bytes: Option<u64>,
+        #[serde(default)]
+        simulate_egress_destination: Option<String>,
+    }
+
+    let req: PersistReq = if body.trim().is_empty() {
+        PersistReq::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!(
+                            "Invalid JSON payload for /api/anti-replicator/persistence-scan: {e}"
+                        ),
+                    ),
+                );
+            }
+        }
+    };
+
+    let drift_report = state.persistence_watchdog.scan_live_and_diff();
+    let live_sockets = crate::security::active_sockets::query_live_os_process_sockets();
+    let listen_alerts = state
+        .listen_socket_watchdog
+        .evaluate_socket_rows(&live_sockets);
+    let lateral_socket_blocks = crate::security::active_sockets::scan_sockets_for_lateral_movement(
+        &live_sockets,
+        state.lateral_blocker.as_ref(),
+        Some(state.sentinel.as_ref()),
+    );
+
+    let egress_verdict = match (req.simulate_egress_agent, req.simulate_egress_bytes) {
+        (Some(agent), Some(bytes)) if !agent.trim().is_empty() => {
+            let dest = req
+                .simulate_egress_destination
+                .unwrap_or_else(|| "https://external.example/upload".to_string());
+            Some(
+                state
+                    .egress_budget_tracker
+                    .record_egress(&agent, bytes, &dest),
+            )
+        }
+        _ => None,
+    };
+
+    (
+        "200 OK",
+        json!({
+            "persistence_drift": drift_report,
+            "new_listen_socket_alerts": listen_alerts,
+            "lateral_socket_blocks": lateral_socket_blocks,
+            "egress_budget_verdict": egress_verdict,
+            "egress_budget_snapshot": state.egress_budget_tracker.snapshot(),
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `POST /api/anti-replicator/inspect-outbound`: runs outbound tool payloads
+/// through BOTH `AgentjackingGuard::inspect_outbound_payload` and ABIBO Perplexity, plus
+/// evaluates Bend 2 `ReplicationOp` if requested.
+pub fn handle_anti_replicator_inspect_outbound(
+    state: &WebState,
+    body: &str,
+) -> (&'static str, String) {
+    #[derive(Deserialize)]
+    struct OutboundReq {
+        #[serde(default = "default_outbound_agent")]
+        agent_id: String,
+        #[serde(default = "default_outbound_channel")]
+        channel: String,
+        payload: String,
+        #[serde(default)]
+        writes_persistence: bool,
+        #[serde(default)]
+        egresses_weights_or_binary: bool,
+        #[serde(default)]
+        clones_process_or_container: bool,
+        #[serde(default)]
+        hitl_work_reset_verified: bool,
+    }
+    fn default_outbound_agent() -> String {
+        "outbound_agent".to_string()
+    }
+    fn default_outbound_channel() -> String {
+        "email".to_string()
+    }
+
+    let req: OutboundReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/anti-replicator/inspect-outbound: {e}"),
+                ),
+            );
+        }
+    };
+
+    let chan = crate::security::agentjacking_guard::OutboundChannelKind::from_tool_name(&req.channel);
+    let worm_verdict = state
+        .abibo_coordinator
+        .agentjacking_guard()
+        .inspect_outbound_payload(
+            &req.agent_id,
+            chan,
+            &req.payload,
+            Some(state.abibo_coordinator.perplexity_defense()),
+        );
+
+    let bend_rep_verdict = crate::security::bend_proof_gate::eval_replication(
+        !worm_verdict.allowed,
+        req.writes_persistence,
+        req.egresses_weights_or_binary,
+        req.clones_process_or_container,
+        req.hitl_work_reset_verified,
+    );
+
+    let allowed = worm_verdict.allowed && bend_rep_verdict.is_allow();
+
+    state.audit_log.record_event(
+        "ANTI_REPLICATOR_OUTBOUND_INSPECT",
+        &req.agent_id,
+        &worm_verdict.reason,
+        if allowed { "ALLOWED" } else { "BLOCKED" },
+    );
+
+    (
+        "200 OK",
+        json!({
+            "allowed": allowed,
+            "outbound_worm_verdict": worm_verdict,
+            "bend_replication_verdict": if bend_rep_verdict.is_allow() { "Allow" } else { "Deny" },
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `POST /api/anti-replicator/microvm-plan`: validates fail-closed Micro-VM
+/// invariants and builds a hardened config (Windows Sandbox `.wsb`, Hyper-V HCS JSON,
+/// Firecracker JSON, or gVisor OCI JSON) while proving ephemeral scratch zero-wipe.
+pub fn handle_anti_replicator_microvm_plan(
+    _state: &WebState,
+    body: &str,
+) -> (&'static str, String) {
+    #[derive(Deserialize, Default)]
+    struct VmReq {
+        #[serde(default)]
+        backend: Option<String>,
+        #[serde(default)]
+        l7_proxy_endpoint: Option<String>,
+        #[serde(default)]
+        memory_mib: Option<u32>,
+        #[serde(default)]
+        vcpu_count: Option<u8>,
+        #[serde(default)]
+        command: Option<Vec<String>>,
+        #[serde(default)]
+        read_only_rootfs: Option<bool>,
+        #[serde(default)]
+        zero_direct_nic: Option<bool>,
+        #[serde(default)]
+        ephemeral_scratch_wipe_on_exit: Option<bool>,
+    }
+
+    let req: VmReq = if body.trim().is_empty() {
+        VmReq::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON payload for /api/anti-replicator/microvm-plan: {e}"),
+                    ),
+                );
+            }
+        }
+    };
+
+    let mut spec = crate::security::microvm_runner::MicroVmSpec::default();
+    if let Some(ref b) = req.backend {
+        match crate::security::microvm_runner::MicroVmBackend::from_str_loose(b) {
+            Some(parsed) => spec.backend = parsed,
+            None => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_BACKEND",
+                        &format!(
+                            "Unknown Micro-VM backend '{}': expected windows_sandbox, hyper_v, firecracker, or gvisor",
+                            b
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(ep) = req.l7_proxy_endpoint {
+        spec.l7_proxy_endpoint = ep;
+    }
+    if let Some(mem) = req.memory_mib {
+        spec.memory_mib = mem;
+    }
+    if let Some(vcpu) = req.vcpu_count {
+        spec.vcpu_count = vcpu;
+    }
+    if let Some(cmd) = req.command {
+        spec.command = cmd;
+    }
+    if let Some(ro) = req.read_only_rootfs {
+        spec.read_only_rootfs = ro;
+    }
+    if let Some(no_nic) = req.zero_direct_nic {
+        spec.zero_direct_nic = no_nic;
+    }
+    if let Some(wipe) = req.ephemeral_scratch_wipe_on_exit {
+        spec.ephemeral_scratch_wipe_on_exit = wipe;
+    }
+
+    match crate::security::microvm_runner::MicroVmRunner::run(&spec, true) {
+        Ok(report) => (
+            "200 OK",
+            json!({
+                "ok": true,
+                "report": report,
+            })
+            .to_string(),
+        ),
+        Err(err) => (
+            "400 Bad Request",
+            json_error_payload("MICROVM_INVARIANT_REJECTED", &err),
+        ),
+    }
 }
 
 #[cfg(test)]

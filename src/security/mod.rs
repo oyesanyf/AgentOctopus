@@ -88,7 +88,8 @@ pub use linux_sandbox::{
 };
 
 pub use agentjacking_guard::{
-    AgentjackingGuard, AgentjackingPhase, AgentjackingVerdict, SessionTaintState,
+    AgentjackingGuard, AgentjackingPhase, AgentjackingVerdict, OutboundChannelKind,
+    OutboundPromptWormVerdict, SessionTaintState,
 };
 pub use log_sanitizer::LogSanitizer;
 pub use oss_fuzz_arm::{ContinuousOssFuzzArm, OssFuzzCycleReport, TargetTelemetry};
@@ -190,7 +191,9 @@ pub use dlp_lineage::{
     ProcessInstanceKey,
 };
 pub use file_lineage::{
-    FileLineageRecord, FileLineageTracker, LineageCheckVerdict, MAX_LINEAGE_RECORDS,
+    classify_non_egressable_artifact, FileLineageRecord, FileLineageTracker, LineageCheckVerdict,
+    NonEgressableArtifactKind, NonEgressableVerdict, DEFAULT_MAX_AGENT_UPLOAD_BYTES,
+    MAX_LINEAGE_RECORDS,
 };
 pub use glm_fusion_calibration::{
     calibrate_glm_for_hardware, probe_ollama_installed_tags_fast, GlmFusionCalibrationReport,
@@ -290,12 +293,17 @@ pub use host_network_isolation::{
     build_linux_nft_vpatch_netlink_batch, build_virtual_patch_perimeter_spec,
     disarm_virtual_patch_perimeter_shield, discover_active_octopus_ports,
     generate_bsd_darwin_pf_virtual_patch_rules, generate_linux_nftables_virtual_patch_rules,
-    generate_macos_pf_quarantine_rules, global_host_killswitch, handle_wfp_kernel_apply_cli,
-    has_live_active_vpatch_wfp_filters, has_live_active_wfp_filters, is_current_process_elevated,
+    generate_macos_pf_quarantine_rules, global_host_killswitch, global_lateral_movement_blocker,
+    handle_wfp_kernel_apply_cli, has_live_active_vpatch_wfp_filters, has_live_active_wfp_filters,
+    is_blocked_lateral_pivot_or_discovery_port, is_cloud_metadata_or_link_local_ip,
+    is_current_process_elevated, is_mdns_upnp_ssdp_multicast_ip, is_rfc1918_ip,
     load_persisted_vpatch_wfp_filter_ids, load_persisted_wfp_filter_ids,
     terminate_non_loopback_tcp_sockets, FwpmFilter0, HostIsolationError, HostIsolationReceipt,
     HostKillSwitchManager, HostKillSwitchStatus, KernelIsolationBackend, KernelPerimeterPatchSpec,
-    BLOCKED_L2_ETHERTYPES, DEFAULT_OCTOPUS_PORT, FORBIDDEN_PORT_5000, VIRTUAL_PATCH_INBOUND_PORTS,
+    LateralMovementBlocker, LateralMovementPolicy, LateralMovementStatusSnapshot,
+    LateralMovementVerdict, LateralProbeEvent, OsLateralFirewallPlan, BLOCKED_L2_ETHERTYPES,
+    DEFAULT_OCTOPUS_PORT, DEFAULT_WATCHED_AGENT_PROCESSES, FORBIDDEN_PORT_5000,
+    LATERAL_BLOCKED_DISCOVERY_PORTS, LATERAL_BLOCKED_PIVOT_PORTS, VIRTUAL_PATCH_INBOUND_PORTS,
     WFP_RULE_PREFIX, WFP_VPATCH_RULE_PREFIX,
 };
 pub use universal_protocols::{
@@ -307,6 +315,8 @@ pub mod active_sockets;
 pub mod agent_hooks;
 pub mod circumvention;
 pub mod exec_sensor;
+pub mod microvm_runner;
+pub mod persistence_watchdog;
 pub mod process_immunity;
 pub mod semantic_command;
 pub mod semantic_dlp;
@@ -342,7 +352,11 @@ pub use abibo_physics::{
     TranslationBackend, TranslationInspectionVerdict, TranslationLayerConfig,
     WindowedPerplexityAnalyzer, WindowedPerplexityVerdict, DEFAULT_HITL_TTL_SECS,
 };
-pub use active_sockets::{query_live_os_process_sockets, OsQueryProcessSocketRow};
+pub use active_sockets::{
+    query_live_os_process_sockets, scan_sockets_for_lateral_movement, ListenSocketAlert,
+    ListenSocketWatchdog, ListenSocketWatchdogSnapshot, OsQueryProcessSocketRow,
+    DEFAULT_LISTEN_ALLOWLIST_BINARIES, HIGH_RISK_LISTEN_PORTS,
+};
 pub use agent_hooks::{
     evaluate_hook_synchronously, format_claude_response, format_copilot_response,
     format_cursor_response, format_mcp_error_response, format_opencode_response,
@@ -365,17 +379,17 @@ pub use artemis_dfir::{
 };
 pub use bend_proof_gate::{
     apply_wallet_verdict, attenuate_lease, bend_main_self_check, effective_taint, eval_browser,
-    eval_containment_probe, eval_destructive, eval_multi_agent, eval_ops, eval_personal, eval_sink,
-    eval_supply_chain, eval_support, eval_wallet, evaluate_live, evaluate_live_confined,
-    gate_taint, has_break_in, has_break_out, has_semantic_entropy_high, has_trajectory_anomaly,
-    is_alive, is_confined, is_effective_taint, is_ppl_tainted, is_safe_state, is_suggest_only,
-    is_tainted, lease_within_bounds, replay, resolve_bend_gate_root, severed_state, start,
-    start_suggest_only, step, strip_bend_comments, verdict_is_deny, verdict_of_bool,
-    within_spend_cap, BendAction, BendAgentState, BendArtifactDigestStatus, BendCapabilityLease,
-    BendProofGate, BendProofReport, BendSubstrateEnforcer, BendToolchainVerdict, BendVerdict,
-    PerplexityFactsBridge, BEND_CONTAINMENT_SHA256, BEND_DIST_CONTAINMENT_C_SHA256,
-    BEND_DIST_CONTAINMENT_MJS_SHA256, BEND_DIST_PROOF_BENDTT_SHA256, BEND_EXPECTED_LAWS,
-    BEND_LAWS_SHA256, BEND_PROOF_SHA256,
+    eval_containment_probe, eval_destructive, eval_multi_agent, eval_ops, eval_personal,
+    eval_replication, eval_sink, eval_supply_chain, eval_support, eval_wallet, evaluate_live,
+    evaluate_live_confined, gate_taint, has_break_in, has_break_out, has_semantic_entropy_high,
+    has_trajectory_anomaly, is_alive, is_confined, is_effective_taint, is_ppl_tainted,
+    is_safe_state, is_suggest_only, is_tainted, lease_within_bounds, replay,
+    resolve_bend_gate_root, severed_state, start, start_suggest_only, step, strip_bend_comments,
+    verdict_is_deny, verdict_of_bool, within_spend_cap, BendAction, BendAgentState,
+    BendArtifactDigestStatus, BendCapabilityLease, BendProofGate, BendProofReport,
+    BendSubstrateEnforcer, BendToolchainVerdict, BendVerdict, PerplexityFactsBridge,
+    BEND_CONTAINMENT_SHA256, BEND_DIST_CONTAINMENT_C_SHA256, BEND_DIST_CONTAINMENT_MJS_SHA256,
+    BEND_DIST_PROOF_BENDTT_SHA256, BEND_EXPECTED_LAWS, BEND_LAWS_SHA256, BEND_PROOF_SHA256,
 };
 pub use circumvention::{
     evaluate_denial_outcome, is_cross_boundary_invocation, observe_denial, CircumventionAlert,
@@ -383,8 +397,24 @@ pub use circumvention::{
     TemporalCircumventionEngine,
 };
 pub use exec_sensor::{
-    ExecEvent, ExecEventSubscriber, ExecSensorBuffer, EXEC_SENSOR_BUFFER,
-    EXEC_SENSOR_DEFAULT_CAPACITY,
+    ensure_exec_guard_subscribed, global_exec_guard, AntiReplicatorExecGuard, ExecEvent,
+    ExecEventSubscriber, ExecGuardSnapshot, ExecPolicyAction, ExecRuleVerdict, ExecSensorBuffer,
+    ExecThreatCategory, EXEC_SENSOR_BUFFER, EXEC_SENSOR_DEFAULT_CAPACITY, GLOBAL_EXEC_GUARD,
+};
+pub use microvm_runner::{
+    build_firecracker_config_json, build_gvisor_oci_spec, build_hyperv_isolation_spec,
+    build_windows_sandbox_wsb, probe_microvm_capabilities, validate_microvm_l7_proxy_endpoint,
+    EphemeralScratchDisk, MicroVmBackend, MicroVmExecutionReport, MicroVmHostCapabilities,
+    MicroVmRunner, MicroVmSpec, DEFAULT_MICROVM_MEMORY_MIB, DEFAULT_MICROVM_SCRATCH_MIB,
+    DEFAULT_MICROVM_TIMEOUT_SECS,
+};
+pub use persistence_watchdog::{
+    collect_all_host_persistence_entries, parse_ssh_authorized_keys_entries,
+    AgentEgressBudgetSummary, EgressBudgetVerdict, MultiDayEgressBudgetConfig,
+    MultiDayEgressBudgetSnapshot, MultiDayEgressBudgetTracker, PersistenceDriftAlert,
+    PersistenceDriftKind, PersistenceDriftReport, PersistenceEntry, PersistenceSurfaceKind,
+    PersistenceWatchdog, PersistenceWatchdogSnapshot, DEFAULT_24H_EGRESS_BUDGET_BYTES,
+    DEFAULT_7D_EGRESS_BUDGET_BYTES, SECS_24H, SECS_7D,
 };
 pub use latent_shield::{
     extract_sbom_features, load_cyclonedx_sbom_file, parse_cyclonedx_sbom_bounded,

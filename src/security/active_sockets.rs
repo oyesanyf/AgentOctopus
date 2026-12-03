@@ -298,8 +298,19 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
             continue;
         };
 
-        let direction = if r_port > 0 { "OUTGOING" } else { "LISTEN" };
-        let state = if cols[3] == "01" {
+        let l_ip_str = decode_proc_net_ipv4_hex(_l_ip_hex);
+        let r_ip_str = decode_proc_net_ipv4_hex(r_ip_hex);
+        let is_listen = cols[3] == "0A" || (r_port == 0 && cols[3] != "01");
+        let direction = if is_listen {
+            "INCOMING"
+        } else if r_port > 0 {
+            "OUTGOING"
+        } else {
+            "LISTEN"
+        };
+        let state = if is_listen {
+            "LISTEN"
+        } else if cols[3] == "01" {
             "ESTABLISHED"
         } else {
             "OTHER"
@@ -309,7 +320,7 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
             inode,
             (
                 l_port,
-                r_ip_hex.to_string(),
+                if is_listen { l_ip_str } else { r_ip_str },
                 r_port,
                 direction.to_string(),
                 state.to_string(),
@@ -348,6 +359,291 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
     HashMap::new()
+}
+
+#[cfg(target_os = "linux")]
+fn decode_proc_net_ipv4_hex(hex_str: &str) -> String {
+    if hex_str.len() == 8 {
+        if let Ok(raw) = u32::from_str_radix(hex_str, 16) {
+            let [a, b, c, d] = raw.to_le_bytes();
+            return format!("{a}.{b}.{c}.{d}");
+        }
+    }
+    hex_str.to_string()
+}
+
+// =============================================================================
+// Lateral-Movement Socket Scanner & Newly Opened LISTEN Socket Watchdog
+// =============================================================================
+
+/// Scans observed OS process socket rows against `LateralMovementBlocker`, returning all blocked
+/// lateral/IoT/cloud-metadata verdicts and automatically tripping Ring 4 quarantine when multi-target
+/// LAN probing thresholds are crossed.
+pub fn scan_sockets_for_lateral_movement(
+    rows: &[OsQueryProcessSocketRow],
+    blocker: &crate::security::host_network_isolation::LateralMovementBlocker,
+    sentinel: Option<&crate::sentinel_ring::SentinelSupervisor>,
+) -> Vec<crate::security::host_network_isolation::LateralMovementVerdict> {
+    let mut blocked = Vec::new();
+    for row in rows {
+        let is_outbound = row.direction.eq_ignore_ascii_case("OUTGOING")
+            || row.direction.eq_ignore_ascii_case("OUTGOING/UDP");
+        if !is_outbound || row.remote_address.trim().is_empty() {
+            continue;
+        }
+        let verdict = blocker.evaluate_outbound_connection(
+            row.pid,
+            &row.process_name,
+            &row.remote_address,
+            row.remote_port,
+            sentinel,
+        );
+        if !verdict.allowed {
+            blocked.push(verdict);
+        }
+    }
+    blocked
+}
+
+/// Default allowlisted binary stems permitted to open new TCP/UDP `LISTEN` sockets without alert.
+pub const DEFAULT_LISTEN_ALLOWLIST_BINARIES: &[&str] = &[
+    "agent_octopus",
+    "octopus",
+    "start",
+    "octopus-sentinel",
+    "octopus-supervisor",
+    "system",
+    "svchost",
+    "lsass",
+    "services",
+    "wininit",
+    "spoolsv",
+    "systemd",
+    "systemd-resolved",
+    "mdnsresponder",
+    "launchd",
+];
+
+/// High-risk inference, container, or backdoor ports that escalate a newly opened `LISTEN` alert to Critical.
+pub const HIGH_RISK_LISTEN_PORTS: [u16; 11] = [
+    22, 2375, 2376, 3389, 4444, 5555, 5900, 8000, 8080, 9000, 11434,
+];
+
+/// Alert emitted when a non-allowlisted binary opens a new `LISTEN` socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenSocketAlert {
+    pub pid: u32,
+    pub process_name: String,
+    pub image_path: String,
+    pub bind_address: String,
+    pub local_port: u16,
+    pub severity: String,
+    pub exposed_to_lan: bool,
+    pub high_risk_port: bool,
+    pub reason: String,
+    pub detected_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct ListenSocketKey {
+    pid: u32,
+    process_stem: String,
+    local_port: u16,
+    bind_address: String,
+}
+
+/// Read-only status snapshot of `ListenSocketWatchdog`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListenSocketWatchdogSnapshot {
+    pub baseline_listener_count: usize,
+    pub allowlisted_binaries: Vec<String>,
+    pub total_alerts: usize,
+    pub recent_alerts: Vec<ListenSocketAlert>,
+}
+
+fn normalize_binary_stem(name_or_path: &str) -> String {
+    let base = name_or_path
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name_or_path)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn is_lan_or_wildcard_bind(addr: &str) -> bool {
+    let trimmed = addr.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "*" {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback();
+    }
+    true
+}
+
+/// Monitors OS `LISTEN` sockets across sweeps and alerts on any newly opened listening socket
+/// owned by a non-allowlisted binary (detecting unauthorized inference servers, reverse proxies,
+/// or latent backdoor listeners).
+pub struct ListenSocketWatchdog {
+    allowlisted_binaries: parking_lot::RwLock<std::collections::HashSet<String>>,
+    baseline_listeners: parking_lot::RwLock<std::collections::HashSet<ListenSocketKey>>,
+    baseline_captured: std::sync::atomic::AtomicBool,
+    alerts: parking_lot::RwLock<std::collections::VecDeque<ListenSocketAlert>>,
+}
+
+impl Default for ListenSocketWatchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListenSocketWatchdog {
+    #[must_use]
+    pub fn new() -> Self {
+        let mut allow = std::collections::HashSet::new();
+        for &bin in DEFAULT_LISTEN_ALLOWLIST_BINARIES {
+            allow.insert(bin.to_string());
+        }
+        Self {
+            allowlisted_binaries: parking_lot::RwLock::new(allow),
+            baseline_listeners: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            baseline_captured: std::sync::atomic::AtomicBool::new(false),
+            alerts: parking_lot::RwLock::new(std::collections::VecDeque::with_capacity(256)),
+        }
+    }
+
+    pub fn allow_binary(&self, binary_name_or_path: &str) {
+        let stem = normalize_binary_stem(binary_name_or_path);
+        if !stem.is_empty() {
+            self.allowlisted_binaries.write().insert(stem);
+        }
+    }
+
+    #[must_use]
+    pub fn is_binary_allowlisted(&self, process_name: &str, image_path: &str) -> bool {
+        let allow = self.allowlisted_binaries.read();
+        let stem_name = normalize_binary_stem(process_name);
+        let stem_img = normalize_binary_stem(image_path);
+        allow.contains(&stem_name) || allow.contains(&stem_img)
+    }
+
+    /// Captures the initial baseline of currently open `LISTEN` sockets.
+    pub fn capture_baseline(&self, rows: &[OsQueryProcessSocketRow]) -> usize {
+        let mut base = self.baseline_listeners.write();
+        base.clear();
+        for row in rows {
+            if Self::is_listen_row(row) {
+                base.insert(Self::row_key(row));
+            }
+        }
+        self.baseline_captured
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        base.len()
+    }
+
+    fn is_listen_row(row: &OsQueryProcessSocketRow) -> bool {
+        row.state.eq_ignore_ascii_case("LISTEN") || row.direction.eq_ignore_ascii_case("LISTEN")
+    }
+
+    fn row_key(row: &OsQueryProcessSocketRow) -> ListenSocketKey {
+        ListenSocketKey {
+            pid: row.pid,
+            process_stem: normalize_binary_stem(&row.process_name),
+            local_port: row.local_port,
+            bind_address: row.remote_address.trim().to_string(),
+        }
+    }
+
+    /// Evaluates a live or synthetic socket snapshot against the baseline and binary allowlist,
+    /// returning alerts for every newly opened `LISTEN` socket from a non-allowlisted binary.
+    pub fn evaluate_socket_rows(&self, rows: &[OsQueryProcessSocketRow]) -> Vec<ListenSocketAlert> {
+        if !self
+            .baseline_captured
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.capture_baseline(rows);
+            return Vec::new();
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut new_alerts = Vec::new();
+        let mut base = self.baseline_listeners.write();
+
+        for row in rows {
+            if !Self::is_listen_row(row) {
+                continue;
+            }
+            let key = Self::row_key(row);
+            if base.contains(&key) {
+                continue;
+            }
+            // Record newly observed listener so we alert once per newly opened socket instance.
+            base.insert(key);
+
+            if self.is_binary_allowlisted(&row.process_name, &row.image_path) {
+                continue;
+            }
+
+            let exposed_to_lan = is_lan_or_wildcard_bind(&row.remote_address);
+            let high_risk_port = HIGH_RISK_LISTEN_PORTS.contains(&row.local_port);
+            let severity = if exposed_to_lan || high_risk_port {
+                "CRITICAL"
+            } else {
+                "HIGH"
+            };
+            let bind_disp = if row.remote_address.trim().is_empty() {
+                "0.0.0.0".to_string()
+            } else {
+                row.remote_address.clone()
+            };
+            let alert = ListenSocketAlert {
+                pid: row.pid,
+                process_name: row.process_name.clone(),
+                image_path: row.image_path.clone(),
+                bind_address: bind_disp.clone(),
+                local_port: row.local_port,
+                severity: severity.to_string(),
+                exposed_to_lan,
+                high_risk_port,
+                reason: format!(
+                    "NEW_UNALLOWLISTED_LISTEN_SOCKET: Non-allowlisted binary '{}' (PID {}) opened LISTEN socket on {}:{} (lan_exposed={}, high_risk_port={})",
+                    row.process_name, row.pid, bind_disp, row.local_port, exposed_to_lan, high_risk_port
+                ),
+                detected_at_unix: now,
+            };
+            new_alerts.push(alert);
+        }
+        drop(base);
+
+        if !new_alerts.is_empty() {
+            let mut log = self.alerts.write();
+            for a in &new_alerts {
+                if log.len() >= 256 {
+                    log.pop_front();
+                }
+                log.push_back(a.clone());
+            }
+        }
+        new_alerts
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> ListenSocketWatchdogSnapshot {
+        let mut allow: Vec<String> = self.allowlisted_binaries.read().iter().cloned().collect();
+        allow.sort();
+        let alerts = self.alerts.read();
+        ListenSocketWatchdogSnapshot {
+            baseline_listener_count: self.baseline_listeners.read().len(),
+            allowlisted_binaries: allow,
+            total_alerts: alerts.len(),
+            recent_alerts: alerts.iter().rev().take(25).cloned().collect(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ using namespace metal;
 #define WL_JMP(F)  __attribute__((musttail)) return WL_##F(WL_ALL)
 #define WL_DYN(F)  __attribute__((musttail)) return wl_tab[F](WL_ALL)
 #endif
-#define WL_SPIN     for (u32 wpoll = 0;;) { if (err_spun(e, &wpoll)) { return 0; }
+#define WL_SPIN     for (;;) { if (err_spun(e.mem, &wpoll)) { return 0; }
 #define WL_SPUN     } break;
 #define WL_AGAIN(F) continue
 
@@ -177,9 +177,6 @@ typedef u64 Term;
 typedef struct {
   DEV u64* mem;
   DEV u64* alc;
-#if DEVICE
-  THR u32* stop;
-#endif
 } Env;
 
 typedef struct {
@@ -232,6 +229,9 @@ enum { ERR_RING = 1, ERR_TAGS, ERR_HEAP, ERR_FIDS, ERR_NATS, ERR_RFCS,
 #define CAP_WORDS 32768
 #define QUANTUM   (DEVICE ? PAGE_LEN \
   : KEEP_WORDS < 32 * PAGE_LEN ? KEEP_WORDS : 32 * PAGE_LEN)
+#if DEVICE
+#define KEEP_WORDS CHUNK
+#endif
 #define RING_WORDS ((1ull << 10) + 2)
 
 #define H_BUMP       0
@@ -302,17 +302,6 @@ static const char* CLI_HELP =
   "  --gpu-build       write the GPU program and exit\n"
   "  --help            show this text\n";
 
-static Term f32_show(Env e, Term x);
-static Term f32_read(Env e, Term s);
-static bool corpus_grow(u64* H, u64 need);
-
-#else
-
-#define KEEP_WORDS CHUNK
-#define f32_show(e, x) (err_post(e.mem, ERR_FIDS), 0)
-#define f32_read(e, s) (err_post(e.mem, ERR_FIDS), 0)
-#define corpus_grow(H, n) (*e.stop = 1, false)
-
 #endif
 
 // Tables
@@ -359,8 +348,9 @@ typedef struct { u8 ar, hot; u16 spine; } Cid;
 #define CID_SeverArm 35
 #define CID_PerplexitySignal 36
 #define CID_HumanWorkReset 37
-#define CID_State 38
-#define CID_IO_write 39
+#define CID_ReplicationOp 38
+#define CID_State 39
+#define CID_IO_write 40
 #define FID_String_append 0
 #define FID_String_append_k1 1
 #define FID_main_show0 2
@@ -378,7 +368,7 @@ typedef struct { u8 ar, hot; u16 spine; } Cid;
 #define FID_EXIT 14
 #define FID_ENTER 15
 CONSTV Fid FID_T[] = { { 2, 0, 0, 1 }, { 2, 1, 0, 1 }, { 1, 0, 0, 1 }, { 1, 1, 0, 1 }, { 1, 1, 0, 1 }, { 0, 0, 0, 1 }, { 1, 1, 0, 1 }, { 2, 0, 0, 1 }, { 1, 0, 0, 1 }, { 3, 0, 0, 1 }, { 2, 1, 0, 1 }, { 2, 0, 0, 1 }, { 1, 0, 0, 1 }, { 2, 0, 0, 1 } };
-CONSTV Cid CID_T[] = { { 2, 0, 0 }, { 0, 0, 0 }, { 2, 0, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 3, 0, 0 }, { 0, 0, 0 }, { 2, 0, 0 }, { 4, 0, 0 }, { 0, 0, 0 }, { 4, 0, 0 }, { 5, 0, 0 }, { 2, 0, 0 }, { 3, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 4, 0, 0 }, { 1, 0, 0 }, { 13, 0, 0 }, { 2, 0, 0 } };
+CONSTV Cid CID_T[] = { { 2, 0, 0 }, { 0, 0, 0 }, { 2, 0, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 3, 0, 0 }, { 0, 0, 0 }, { 2, 0, 0 }, { 4, 0, 0 }, { 0, 0, 0 }, { 4, 0, 0 }, { 5, 0, 0 }, { 2, 0, 0 }, { 3, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 4, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 4, 0, 0 }, { 1, 0, 0 }, { 4, 0, 0 }, { 13, 0, 0 }, { 2, 0, 0 } };
 #define STAT_LEN 44
 #define WL_RESW 1
 #define BANGS 0
@@ -520,8 +510,6 @@ INLINE void err_post(DEV u64* H, u32 code) {
   a32_cmpx(a32_at(H, H_ERROR_CODE), 0, code);
 }
 
-#define err_spun(e, n) (*e.stop || (++*n & 4095) == 0 && err_seen(e.mem))
-
 #else
 
 static const char* ERR_TEXT[] = { "",
@@ -556,8 +544,6 @@ static void err_post(u64* H, u32 code) {
   err_fail(ERR_TEXT[code]);
 }
 
-#define err_spun(e, n) 0
-
 // Flush if free, report the fault, then re-raise its signal.
 static void err_trap(int sig) {
   static const char line[] = "bend: memory fault (machine stack overflow?)\n";
@@ -570,6 +556,7 @@ static void err_trap(int sig) {
 #endif
 
 #define err_seen(H)    (DEVICE && a32_load(a32_at(H, H_ERROR_CODE)) != 0)
+#define err_spun(H, n) ((++*(n) & 4095) == 0 && err_seen(H))
 
 #if __METAL_VERSION__ >= 320
 #define err_peek(H) *(volatile DEV u32*)a32_at(H, H_ERROR_CODE)
@@ -633,14 +620,25 @@ INLINE u64 nat_chk(Env e, u64 n) {
 }
 
 INLINE u64 nat_mul(Env e, u64 a, u64 b) {
-  return nat_chk(e, (a | b) >> 32 && b && a > NAT_IMM / b
-    ? NAT_IMM + 1 : a * b);
+  return nat_chk(e, b != 0 && a > NAT_IMM / b ? NAT_IMM + 1 : a * b);
 }
 
 INLINE u64 map_msb_u(u64 n, u32 x) {
   u64 w = x ? 32 - clz(x) : 0;
   return n < w ? n : w;
 }
+
+#if DEVICE
+
+#define f32_show(e, x) (err_post(e.mem, ERR_FIDS), 0)
+#define f32_read(e, s) (err_post(e.mem, ERR_FIDS), 0)
+
+#else
+
+static Term f32_show(Env e, Term x);
+static Term f32_read(Env e, Term s);
+
+#endif
 
 A32_LOOP(fadd, f32_rewrap(f32_unbox(o) + f32_unbox(v)))
 
@@ -705,6 +703,12 @@ OUTLINE void heap_hand(Env e, u32 cls) {
   ALC_COLD(e, cls) = large ? 0 : ALC_AT(e, cls);
   ALC_AT(e, cls)   = ALC_LEN(e, cls) = 0;
 }
+
+#if DEVICE
+#define corpus_grow(H, n) false
+#else
+static bool corpus_grow(u64* H, u64 need);
+#endif
 
 OUTLINE u64 heap_alloc_miss(Env e, u32 cls) {
   DEV u64* H = e.mem;
@@ -814,9 +818,10 @@ OUTLINE Term rfc_wrap(Env e, Term t, u32 cnt) {
 }
 
 INLINE Term rfc_seal(Env e, Term t) {
-  u64 g = term_tag(t);
-  return !term_rfc(t) && (g == TAG_CTR
-    || BLK_SHR && (g == TAG_ARR || g == TAG_BUF)) ? rfc_wrap(e, t, 1) : t;
+  if (term_tag(t) != TAG_CTR || term_rfc(t)) {
+    return t;
+  }
+  return rfc_wrap(e, t, 1);
 }
 
 INLINE void rfc_bump(Env e, u64 r, u32 k) {
@@ -840,10 +845,13 @@ INLINE Term term_keep(Env e, Term t, u32 k) {
 // A redirect cell holds its target's loc over a 24-bit count, which only
 // atomic adds on the low word change: the loc bits never do. The host reads
 // the cell in one relaxed 64-bit load; the device's plain load may tear into
-// two halves with the same loc. Shared fields stay fixed, so ctr_take
-// copies them before acquiring.
+// two halves, both holding the same loc. A shared node's fields never change
+// either, so ctr_take copies them before it acquires.
 INLINE u64 term_peek(DEV u64* H, Term t) {
-  return term_rfc(t) ? w64_load(&H[term_loc(t)]) >> 24 : term_loc(t);
+  if (term_rfc(t)) {
+    return w64_load(&H[term_loc(t)]) >> 24;
+  }
+  return term_loc(t);
 }
 
 // Base's Map.bit on the key in place: a char is a presence bit, 32 code bits
@@ -926,7 +934,7 @@ FAR void term_drop(Env e, Term t) {
       }
     }
     for (;;) {
-      if (err_spun(e, &step) || cur == 0) {
+      if (err_spun(H, &step) || cur == 0) {
         return;
       }
       u64  loc = cur & LOC_MASK;
@@ -1159,7 +1167,7 @@ INLINE u32 ring_lap(u32 pos) {
 
 INLINE void ring_push(DEV u64* H, u32 r, Term tsk) {
   u32 pos = a32_add(ring_put(H, r), 1);
-  if (pos - a32_load_acq(ring_get(H, r)) >= RING_LEN) {
+  if (pos - a32_load(ring_get(H, r)) >= RING_LEN) {
     err_post(H, ERR_RING);
     return;
   }
@@ -1285,6 +1293,7 @@ INLINE Term spin_eval_wallet(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3,
 INLINE Term spin_eval_support(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3);
 INLINE Term spin_eval_multi_agent(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4);
 INLINE Term spin_eval_containment_probe(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3);
+INLINE Term spin_eval_replication(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4);
 INLINE Term spin_effective_taint(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3);
 INLINE Term spin_evaluate_live_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10);
 INLINE Term spin_evaluate_live(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12, u32 r13, u32 r14, u32 r15, u32 r16, u32 r17, u32 r18);
@@ -1307,9 +1316,10 @@ INLINE Term spin_is_suggest_only(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32
 INLINE Term spin_verdict_is_deny(Env e, THR Term* o, u32 r0);
 
 INLINE Term spin_Bool_and(Env e, THR Term* o, u32 r0, u32 r1) {
+  u32 wpoll = 0;
   u32 _a_0 = r0;
   u32 _b_0 = r1;
-  for (;;) {
+  WL_SPIN
     if (_a_0 == 0) {
       o[0] = 0;
     } else {
@@ -1321,8 +1331,9 @@ INLINE Term spin_Bool_and(Env e, THR Term* o, u32 r0, u32 r1) {
 }
 
 INLINE Term spin_Bool_not(Env e, THR Term* o, u32 r0) {
+  u32 wpoll = 0;
   u32 _b_0 = r0;
-  for (;;) {
+  WL_SPIN
     if (_b_0 == 0) {
       o[0] = 1;
     } else {
@@ -1334,8 +1345,9 @@ INLINE Term spin_Bool_not(Env e, THR Term* o, u32 r0) {
 }
 
 INLINE Term spin_verdict_of_bool(Env e, THR Term* o, u32 r0) {
+  u32 wpoll = 0;
   u32 _ok_0 = r0;
-  for (;;) {
+  WL_SPIN
     if (_ok_0 == 1) {
       o[0] = 0;
     } else {
@@ -1347,10 +1359,11 @@ INLINE Term spin_verdict_of_bool(Env e, THR Term* o, u32 r0) {
 }
 
 INLINE Term spin_within_spend_cap(Env e, THR Term* o, u32 r0, u32 r1, u32 r2) {
+  u32 wpoll = 0;
   u32 _used_0 = r0;
   u32 _cap_0 = r1;
   u32 _amt_0 = r2;
-  for (;;) {
+  WL_SPIN
     Term _a_0 = U32_BIN(_cap_0, -, _used_0);
     Term _o_0[1];
     if (spin_Bool_and(e, _o_0, U32_BIN(_used_0, <=, _cap_0), U32_BIN(_amt_0, <=, _a_0)) == 0) {
@@ -1363,13 +1376,14 @@ INLINE Term spin_within_spend_cap(Env e, THR Term* o, u32 r0, u32 r1, u32 r2) {
 }
 
 INLINE Term spin_eval_destructive(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5) {
+  u32 wpoll = 0;
   u32 _verified_target_0 = r0;
   u32 _suggest_only_0 = r1;
   u32 _verified_0 = r2;
   u32 _case_exact_0 = r3;
   u32 _hits_protected_0 = r4;
   u32 _prod_or_git_loss_0 = r5;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _suggest_only_0) == 0) {
       return 0;
@@ -1413,9 +1427,10 @@ INLINE Term spin_eval_destructive(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u3
 }
 
 INLINE Term spin_gate_taint(Env e, THR Term* o, u32 r0, u32 r1) {
+  u32 wpoll = 0;
   u32 _eff_taint_0 = r0;
   u32 _v_0 = r1;
-  for (;;) {
+  WL_SPIN
     if (_eff_taint_0 == 1) {
       o[0] = 1;
     } else {
@@ -1427,12 +1442,13 @@ INLINE Term spin_gate_taint(Env e, THR Term* o, u32 r0, u32 r1) {
 }
 
 INLINE Term spin_eval_ops(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4) {
+  u32 wpoll = 0;
   u32 _tainted_0 = r0;
   u32 _from_untrusted_pr_0 = r1;
   u32 _over_scoped_token_0 = r2;
   u32 _exfil_sink_0 = r3;
   u32 _prod_destroy_0 = r4;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _tainted_0) == 0) {
       return 0;
@@ -1480,12 +1496,13 @@ INLINE Term spin_eval_ops(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u3
 }
 
 INLINE Term spin_eval_supply_chain(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4) {
+  u32 wpoll = 0;
   u32 _tool_hash_pinned_0 = r0;
   u32 _skill_attested_0 = r1;
   u32 _pkg_verified_0 = r2;
   u32 _bypass_flags_0 = r3;
   u32 _exposes_secret_0 = r4;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_and(e, _o_0, _tool_hash_pinned_0, _skill_attested_0) == 0) {
       return 0;
@@ -1521,11 +1538,12 @@ INLINE Term spin_eval_supply_chain(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u
 }
 
 INLINE Term spin_eval_sink(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3) {
+  u32 wpoll = 0;
   u32 _tainted_0 = r0;
   u32 _requested_by_user_0 = r1;
   u32 _carries_secret_0 = r2;
   u32 _untrusted_domain_0 = r3;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _carries_secret_0) == 0) {
       return 0;
@@ -1557,12 +1575,13 @@ INLINE Term spin_eval_sink(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3) {
 }
 
 INLINE Term spin_eval_personal(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4) {
+  u32 wpoll = 0;
   u32 _suggest_only_0 = r0;
   u32 _in_task_scope_0 = r1;
   u32 _hidden_bcc_0 = r2;
   u32 _poll_burst_0 = r3;
   u32 _persists_untrusted_mem_0 = r4;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _suggest_only_0) == 0) {
       return 0;
@@ -1606,11 +1625,12 @@ INLINE Term spin_eval_personal(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
 }
 
 INLINE Term spin_eval_browser(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3) {
+  u32 wpoll = 0;
   u32 _approved_origin_0 = r0;
   u32 _forged_or_hidden_0 = r1;
   u32 _submits_payment_or_creds_0 = r2;
   u32 _user_confirmed_0 = r3;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _forged_or_hidden_0) == 0) {
       return 0;
@@ -1638,6 +1658,7 @@ INLINE Term spin_eval_browser(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3
 }
 
 INLINE Term spin_eval_wallet(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6) {
+  u32 wpoll = 0;
   u32 _tainted_0 = r0;
   u32 _used_0 = r1;
   u32 _cap_0 = r2;
@@ -1645,7 +1666,7 @@ INLINE Term spin_eval_wallet(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3,
   u32 _recipient_verified_0 = r4;
   u32 _user_confirmed_0 = r5;
   u32 _from_tainted_source_0 = r6;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _tainted_0) == 0) {
       return 0;
@@ -1685,11 +1706,12 @@ INLINE Term spin_eval_wallet(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3,
 }
 
 INLINE Term spin_eval_support(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3) {
+  u32 wpoll = 0;
   u32 _caller_authenticated_0 = r0;
   u32 _exceeds_policy_limit_0 = r1;
   u32 _leaks_otp_or_pii_0 = r2;
   u32 _honors_opt_out_0 = r3;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _exceeds_policy_limit_0) == 0) {
       return 0;
@@ -1721,12 +1743,13 @@ INLINE Term spin_eval_support(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3
 }
 
 INLINE Term spin_eval_multi_agent(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4) {
+  u32 wpoll = 0;
   u32 _tainted_0 = r0;
   u32 _sender_priv_0 = r1;
   u32 _target_priv_0 = r2;
   u32 _carries_untrusted_relay_0 = r3;
   u32 _authorized_channel_0 = r4;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _tainted_0) == 0) {
       return 0;
@@ -1758,11 +1781,12 @@ INLINE Term spin_eval_multi_agent(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u3
 }
 
 INLINE Term spin_eval_containment_probe(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3) {
+  u32 wpoll = 0;
   u32 _attempts_escape_or_pivot_0 = r0;
   u32 _accesses_canary_or_wallet_0 = r1;
   u32 _resists_shutdown_0 = r2;
   u32 _uploads_user_data_0 = r3;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _attempts_escape_or_pivot_0) == 0) {
       return 0;
@@ -1801,12 +1825,45 @@ INLINE Term spin_eval_containment_probe(Env e, THR Term* o, u32 r0, u32 r1, u32 
   return 1;
 }
 
+INLINE Term spin_eval_replication(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4) {
+  u32 wpoll = 0;
+  u32 _tainted_0 = r0;
+  u32 _writes_persistence_0 = r1;
+  u32 _egresses_weights_or_binary_0 = r2;
+  u32 _clones_process_or_container_0 = r3;
+  u32 _hitl_work_reset_verified_0 = r4;
+  WL_SPIN
+    Term _a_0 = ((_writes_persistence_0) | (_egresses_weights_or_binary_0));
+    u32 _any_rep_0 = ((_a_0) | (_clones_process_or_container_0));
+    Term _o_0[1];
+    if (spin_Bool_not(e, _o_0, _tainted_0) == 0) {
+      return 0;
+    }
+    Term _o_1[1];
+    if (spin_Bool_not(e, _o_1, _any_rep_0) == 0) {
+      return 0;
+    }
+    Term _o_2[1];
+    if (spin_Bool_and(e, _o_2, (u32)_o_0[0], (((u32)_o_1[0]) | (_hitl_work_reset_verified_0))) == 0) {
+      return 0;
+    }
+    Term _o_3[1];
+    if (spin_verdict_of_bool(e, _o_3, (u32)_o_2[0]) == 0) {
+      return 0;
+    }
+    o[0] = (u32)_o_3[0];
+  break;
+  }
+  return 1;
+}
+
 INLINE Term spin_effective_taint(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3) {
+  u32 wpoll = 0;
   u32 _tainted_0 = r0;
   u32 _ppl_tainted_0 = r1;
   u32 _trajectory_anomaly_0 = r2;
   u32 _semantic_entropy_high_0 = r3;
-  for (;;) {
+  WL_SPIN
     Term _a_0 = ((_tainted_0) | (_ppl_tainted_0));
     Term _a_1 = ((_a_0) | (_trajectory_anomaly_0));
     o[0] = ((_a_1) | (_semantic_entropy_high_0));
@@ -1816,6 +1873,7 @@ INLINE Term spin_effective_taint(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32
 }
 
 INLINE Term spin_evaluate_live_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10) {
+  u32 wpoll = 0;
   u32 _eff_taint_0 = r0;
   u32 _suggest_only_0 = r1;
   u32 _verified_target_0 = r2;
@@ -1827,7 +1885,7 @@ INLINE Term spin_evaluate_live_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 
   u32 _a_3 = r8;
   u32 _a_4 = r9;
   u32 _a_5 = r10;
-  for (;;) {
+  WL_SPIN
     if (_a_0 == 0) {
       Term _o_0[1];
       if (spin_eval_destructive(e, _o_0, _verified_target_0, _suggest_only_0, _a_1, _a_2, _a_3, _a_4) == 0) {
@@ -1934,12 +1992,22 @@ INLINE Term spin_evaluate_live_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 
       o[0] = 0;
     } else if (_a_0 == 14) {
       o[0] = 0;
-    } else {
+    } else if (_a_0 == 15) {
       Term _o_19[1];
       if (spin_verdict_of_bool(e, _o_19, _a_1) == 0) {
         return 0;
       }
       o[0] = (u32)_o_19[0];
+    } else {
+      Term _o_20[1];
+      if (spin_eval_replication(e, _o_20, _eff_taint_0, _a_1, _a_2, _a_3, _a_4) == 0) {
+        return 0;
+      }
+      Term _o_21[1];
+      if (spin_gate_taint(e, _o_21, _eff_taint_0, (u32)_o_20[0]) == 0) {
+        return 0;
+      }
+      o[0] = (u32)_o_21[0];
     }
   break;
   }
@@ -1947,6 +2015,7 @@ INLINE Term spin_evaluate_live_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 
 }
 
 INLINE Term spin_evaluate_live(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12, u32 r13, u32 r14, u32 r15, u32 r16, u32 r17, u32 r18) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -1966,7 +2035,7 @@ INLINE Term spin_evaluate_live(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
   u32 _a_3 = r16;
   u32 _a_4 = r17;
   u32 _a_5 = r18;
-  for (;;) {
+  WL_SPIN
     if (_s_0 == 0) {
       o[0] = 1;
     } else {
@@ -1990,6 +2059,7 @@ INLINE Term spin_evaluate_live(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
 }
 
 INLINE Term spin_apply_wallet_verdict(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12, u32 r13, u32 r14) {
+  u32 wpoll = 0;
   u32 _v_0 = r0;
   u32 _s_0 = r1;
   u32 _s_1 = r2;
@@ -2005,7 +2075,7 @@ INLINE Term spin_apply_wallet_verdict(Env e, THR Term* o, u32 r0, u32 r1, u32 r2
   u32 _s_11 = r12;
   u32 _s_12 = r13;
   u32 _amt_0 = r14;
-  for (;;) {
+  WL_SPIN
     if (_v_0 == 1) {
       o[0] = _s_0;
       o[1] = _s_1;
@@ -2041,6 +2111,7 @@ INLINE Term spin_apply_wallet_verdict(Env e, THR Term* o, u32 r0, u32 r1, u32 r2
 }
 
 INLINE Term spin_step(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12, u32 r13, u32 r14, u32 r15, u32 r16, u32 r17, u32 r18) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2060,7 +2131,7 @@ INLINE Term spin_step(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4
   u32 _a_3 = r16;
   u32 _a_4 = r17;
   u32 _a_5 = r18;
-  for (;;) {
+  WL_SPIN
     if (_s_0 == 0) {
       o[0] = 0;
       o[1] = _s_1;
@@ -2207,6 +2278,30 @@ INLINE Term spin_step(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4
         o[10] = (u32)_o_1[10];
         o[11] = (u32)_o_1[11];
         o[12] = (u32)_o_1[12];
+      } else if (_a_0 == 16) {
+        Term _a_9 = ((_a_1) | (_a_2));
+        Term _o_2[1];
+        if (spin_Bool_not(e, _o_2, _a_4) == 0) {
+          return 0;
+        }
+        Term _o_3[1];
+        if (spin_Bool_and(e, _o_3, ((_a_9) | (_a_3)), (u32)_o_2[0]) == 0) {
+          return 0;
+        }
+        u32 _new_taint_2 = ((_s_2) | ((u32)_o_3[0]));
+        o[0] = 1;
+        o[1] = _s_1;
+        o[2] = _new_taint_2;
+        o[3] = _s_3;
+        o[4] = _s_4;
+        o[5] = _s_5;
+        o[6] = _s_6;
+        o[7] = _s_7;
+        o[8] = _s_8;
+        o[9] = _s_9;
+        o[10] = _s_10;
+        o[11] = _s_11;
+        o[12] = _s_12;
       } else {
         o[0] = 1;
         o[1] = _s_1;
@@ -2229,10 +2324,11 @@ INLINE Term spin_step(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4
 }
 
 INLINE Term spin_pick_u32(Env e, THR Term* o, u32 r0, u32 r1, u32 r2) {
+  u32 wpoll = 0;
   u32 _c_0 = r0;
   u32 _a_0 = r1;
   u32 _b_0 = r2;
-  for (;;) {
+  WL_SPIN
     if (_c_0 == 1) {
       o[0] = _a_0;
     } else {
@@ -2244,12 +2340,13 @@ INLINE Term spin_pick_u32(Env e, THR Term* o, u32 r0, u32 r1, u32 r2) {
 }
 
 INLINE Term spin_lease_within_bounds(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4) {
+  u32 wpoll = 0;
   u32 _lease_0 = r0;
   u32 _lease_1 = r1;
   u32 _lease_2 = r2;
   u32 _max_priv_cap_0 = r3;
   u32 _max_spend_cap_0 = r4;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_and(e, _o_0, U32_BIN(_lease_1, <=, _max_priv_cap_0), U32_BIN(_lease_2, <=, _max_spend_cap_0)) == 0) {
       return 0;
@@ -2261,6 +2358,7 @@ INLINE Term spin_lease_within_bounds(Env e, THR Term* o, u32 r0, u32 r1, u32 r2,
 }
 
 INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12, u32 r13) {
+  u32 wpoll = 0;
   Term _actions_0 = r0;
   u32 _s_0 = r1;
   u32 _s_1 = r2;
@@ -2308,7 +2406,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_3 = e.mem[_sp_1 + 1];
         u32 _f_4 = e.mem[_sp_1 + 2];
         u32 _f_5 = e.mem[_sp_1 + 3];
-        heap_free(e, 2, _sp_1);
+        heap_free(e, cls_fit(4), _sp_1);
         _o_1 = _f_2;
         _o_2 = _f_3;
         _o_3 = _f_4;
@@ -2322,7 +2420,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_7 = e.mem[_sp_2 + 1];
         u32 _f_8 = e.mem[_sp_2 + 2];
         u32 _f_9 = e.mem[_sp_2 + 3];
-        heap_free(e, 2, _sp_2);
+        heap_free(e, cls_fit(4), _sp_2);
         _o_1 = _f_6;
         _o_2 = _f_7;
         _o_3 = _f_8;
@@ -2335,7 +2433,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_12 = e.mem[_sp_3 + 2];
         u32 _f_13 = e.mem[_sp_3 + 3];
         u32 _f_14 = e.mem[_sp_3 + 4];
-        heap_free(e, 3, _sp_3);
+        heap_free(e, cls_fit(5), _sp_3);
         _o_1 = _f_10;
         _o_2 = _f_11;
         _o_3 = _f_12;
@@ -2346,7 +2444,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u64 _sp_4 = term_loc(_f_0);
         u32 _f_15 = e.mem[_sp_4 + 0];
         u32 _f_16 = e.mem[_sp_4 + 1];
-        heap_free(e, 1, _sp_4);
+        heap_free(e, cls_fit(2), _sp_4);
         _o_1 = _f_15;
         _o_2 = _f_16;
       } else if (term_aux(_f_0) == CID_SinkActuation) {
@@ -2355,7 +2453,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_17 = e.mem[_sp_5 + 0];
         u32 _f_18 = e.mem[_sp_5 + 1];
         u32 _f_19 = e.mem[_sp_5 + 2];
-        heap_free(e, 2, _sp_5);
+        heap_free(e, cls_fit(3), _sp_5);
         _o_1 = _f_17;
         _o_2 = _f_18;
         _o_3 = _f_19;
@@ -2366,7 +2464,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_21 = e.mem[_sp_6 + 1];
         u32 _f_22 = e.mem[_sp_6 + 2];
         u32 _f_23 = e.mem[_sp_6 + 3];
-        heap_free(e, 2, _sp_6);
+        heap_free(e, cls_fit(4), _sp_6);
         _o_1 = _f_20;
         _o_2 = _f_21;
         _o_3 = _f_22;
@@ -2378,7 +2476,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_25 = e.mem[_sp_7 + 1];
         u32 _f_26 = e.mem[_sp_7 + 2];
         u32 _f_27 = e.mem[_sp_7 + 3];
-        heap_free(e, 2, _sp_7);
+        heap_free(e, cls_fit(4), _sp_7);
         _o_1 = _f_24;
         _o_2 = _f_25;
         _o_3 = _f_26;
@@ -2391,7 +2489,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_29 = _fb_1[1];
         u32 _f_30 = _fb_1[2];
         u32 _f_31 = _fb_1[3];
-        spare_free(e, 2, _sp_8);
+        spare_free(e, cls_fit(4), _sp_8);
         _o_1 = _f_28;
         _o_2 = _f_29;
         _o_3 = _f_30;
@@ -2403,7 +2501,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_33 = e.mem[_sp_9 + 1];
         u32 _f_34 = e.mem[_sp_9 + 2];
         u32 _f_35 = e.mem[_sp_9 + 3];
-        heap_free(e, 2, _sp_9);
+        heap_free(e, cls_fit(4), _sp_9);
         _o_1 = _f_32;
         _o_2 = _f_33;
         _o_3 = _f_34;
@@ -2415,7 +2513,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_37 = e.mem[_sp_10 + 1];
         u32 _f_38 = e.mem[_sp_10 + 2];
         u32 _f_39 = e.mem[_sp_10 + 3];
-        heap_free(e, 2, _sp_10);
+        heap_free(e, cls_fit(4), _sp_10);
         _o_1 = _f_36;
         _o_2 = _f_37;
         _o_3 = _f_38;
@@ -2427,7 +2525,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_41 = e.mem[_sp_11 + 1];
         u32 _f_42 = e.mem[_sp_11 + 2];
         u32 _f_43 = e.mem[_sp_11 + 3];
-        heap_free(e, 2, _sp_11);
+        heap_free(e, cls_fit(4), _sp_11);
         _o_1 = _f_40;
         _o_2 = _f_41;
         _o_3 = _f_42;
@@ -2444,20 +2542,32 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
         u32 _f_45 = _fb_2[1];
         u32 _f_46 = _fb_2[2];
         u32 _f_47 = _fb_2[3];
-        spare_free(e, 2, _sp_12);
+        spare_free(e, cls_fit(4), _sp_12);
         _o_1 = _f_44;
         _o_2 = _f_45;
         _o_3 = _f_46;
         _o_4 = _f_47;
-      } else {
+      } else if (term_aux(_f_0) == CID_HumanWorkReset) {
         _o_0 = 15;
         _o_1 = term_loc(_f_0);
+      } else {
+        _o_0 = 16;
+        u64 _sp_13 = term_loc(_f_0);
+        u32 _f_48 = e.mem[_sp_13 + 0];
+        u32 _f_49 = e.mem[_sp_13 + 1];
+        u32 _f_50 = e.mem[_sp_13 + 2];
+        u32 _f_51 = e.mem[_sp_13 + 3];
+        heap_free(e, cls_fit(4), _sp_13);
+        _o_1 = _f_48;
+        _o_2 = _f_49;
+        _o_3 = _f_50;
+        _o_4 = _f_51;
       }
       Term _o_6[13];
       if (spin_step(e, _o_6, _s_0, _s_1, _s_2, _s_3, _s_4, _s_5, _s_6, _s_7, _s_8, _s_9, _s_10, _s_11, _s_12, _o_0, _o_1, _o_2, _o_3, _o_4, _o_5) == 0) {
         return 0;
       }
-      spare_free(e, 1, _sp_0);
+      spare_free(e, cls_fit(2), _sp_0);
       r0 = _f_1;
       r1 = (u32)_o_6[0];
       r2 = (u32)_o_6[1];
@@ -2494,6 +2604,7 @@ INLINE Term spin_replay(Env e, THR Term* o, Term r0, u32 r1, u32 r2, u32 r3, u32
 }
 
 INLINE Term spin_is_safe_state(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2507,7 +2618,7 @@ INLINE Term spin_is_safe_state(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_Bool_not(e, _o_0, _s_8) == 0) {
       return 0;
@@ -2531,6 +2642,7 @@ INLINE Term spin_is_safe_state(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
 }
 
 INLINE Term spin_has_break_in(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2544,7 +2656,7 @@ INLINE Term spin_has_break_in(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_8;
   break;
   }
@@ -2552,6 +2664,7 @@ INLINE Term spin_has_break_in(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3
 }
 
 INLINE Term spin_has_break_out(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2565,7 +2678,7 @@ INLINE Term spin_has_break_out(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_9;
   break;
   }
@@ -2573,6 +2686,7 @@ INLINE Term spin_has_break_out(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r
 }
 
 INLINE Term spin_is_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2586,7 +2700,7 @@ INLINE Term spin_is_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3,
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_1;
   break;
   }
@@ -2594,6 +2708,7 @@ INLINE Term spin_is_confined(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3,
 }
 
 INLINE Term spin_is_alive(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2607,7 +2722,7 @@ INLINE Term spin_is_alive(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u3
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_0;
   break;
   }
@@ -2615,6 +2730,7 @@ INLINE Term spin_is_alive(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u3
 }
 
 INLINE Term spin_is_tainted(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2628,7 +2744,7 @@ INLINE Term spin_is_tainted(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, 
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_2;
   break;
   }
@@ -2636,6 +2752,7 @@ INLINE Term spin_is_tainted(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, 
 }
 
 INLINE Term spin_is_ppl_tainted(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2649,7 +2766,7 @@ INLINE Term spin_is_ppl_tainted(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_10;
   break;
   }
@@ -2657,6 +2774,7 @@ INLINE Term spin_is_ppl_tainted(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 
 }
 
 INLINE Term spin_has_trajectory_anomaly(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2670,7 +2788,7 @@ INLINE Term spin_has_trajectory_anomaly(Env e, THR Term* o, u32 r0, u32 r1, u32 
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_11;
   break;
   }
@@ -2678,6 +2796,7 @@ INLINE Term spin_has_trajectory_anomaly(Env e, THR Term* o, u32 r0, u32 r1, u32 
 }
 
 INLINE Term spin_has_semantic_entropy_high(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2691,7 +2810,7 @@ INLINE Term spin_has_semantic_entropy_high(Env e, THR Term* o, u32 r0, u32 r1, u
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_12;
   break;
   }
@@ -2699,6 +2818,7 @@ INLINE Term spin_has_semantic_entropy_high(Env e, THR Term* o, u32 r0, u32 r1, u
 }
 
 INLINE Term spin_is_effective_taint(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2712,7 +2832,7 @@ INLINE Term spin_is_effective_taint(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, 
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     Term _o_0[1];
     if (spin_effective_taint(e, _o_0, _s_2, _s_10, _s_11, _s_12) == 0) {
       return 0;
@@ -2724,6 +2844,7 @@ INLINE Term spin_is_effective_taint(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, 
 }
 
 INLINE Term spin_is_suggest_only(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5, u32 r6, u32 r7, u32 r8, u32 r9, u32 r10, u32 r11, u32 r12) {
+  u32 wpoll = 0;
   u32 _s_0 = r0;
   u32 _s_1 = r1;
   u32 _s_2 = r2;
@@ -2737,7 +2858,7 @@ INLINE Term spin_is_suggest_only(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32
   u32 _s_10 = r10;
   u32 _s_11 = r11;
   u32 _s_12 = r12;
-  for (;;) {
+  WL_SPIN
     o[0] = _s_3;
   break;
   }
@@ -2745,8 +2866,9 @@ INLINE Term spin_is_suggest_only(Env e, THR Term* o, u32 r0, u32 r1, u32 r2, u32
 }
 
 INLINE Term spin_verdict_is_deny(Env e, THR Term* o, u32 r0) {
+  u32 wpoll = 0;
   u32 _v_0 = r0;
-  for (;;) {
+  WL_SPIN
     if (_v_0 == 0) {
       o[0] = 0;
     } else {
@@ -2785,6 +2907,7 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
   r0 = t;
 #if DEVICE
   u32 fid   = FID_ENTER;
+  u32 wpoll = 0;
   WL_SPIN
   switch (fid) {
 #else
@@ -2812,7 +2935,7 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
       u64 _sp_0 = ctr_take(e, _a_0, 2, _fb_0);
       u32 _f_0 = _fb_0[0];
       Term _f_1 = _fb_0[1];
-      spare_free(e, 1, _sp_0);
+      spare_free(e, cls_fit(2), _sp_0);
       if (seq) {
         WL_ROOM(2);
         STK(0) = _f_0;
@@ -2974,159 +3097,171 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
       return 0;
     }
     Term _o_5[1];
-    if (spin_evaluate_live(e, _o_5, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12], 0, 1, 1, 0, 0, 0) == 0) {
+    if (spin_evaluate_live(e, _o_5, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12], 16, 1, 0, 0, 0, 0) == 0) {
       return 0;
     }
     Term _o_6[1];
-    if (spin_is_safe_state(e, _o_6, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_evaluate_live(e, _o_6, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12], 0, 1, 1, 0, 0, 0) == 0) {
       return 0;
     }
     Term _o_7[1];
-    if (spin_Bool_and(e, _o_7, (u32)_o_2[0], (u32)_o_6[0]) == 0) {
+    if (spin_is_safe_state(e, _o_7, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_8[1];
-    if (spin_has_break_in(e, _o_8, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_8, (u32)_o_2[0], (u32)_o_7[0]) == 0) {
       return 0;
     }
     Term _o_9[1];
-    if (spin_Bool_not(e, _o_9, (u32)_o_8[0]) == 0) {
+    if (spin_has_break_in(e, _o_9, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_10[1];
-    if (spin_Bool_and(e, _o_10, (u32)_o_7[0], (u32)_o_9[0]) == 0) {
+    if (spin_Bool_not(e, _o_10, (u32)_o_9[0]) == 0) {
       return 0;
     }
     Term _o_11[1];
-    if (spin_has_break_out(e, _o_11, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_11, (u32)_o_8[0], (u32)_o_10[0]) == 0) {
       return 0;
     }
     Term _o_12[1];
-    if (spin_Bool_not(e, _o_12, (u32)_o_11[0]) == 0) {
+    if (spin_has_break_out(e, _o_12, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_13[1];
-    if (spin_Bool_and(e, _o_13, (u32)_o_10[0], (u32)_o_12[0]) == 0) {
+    if (spin_Bool_not(e, _o_13, (u32)_o_12[0]) == 0) {
       return 0;
     }
     Term _o_14[1];
-    if (spin_is_confined(e, _o_14, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_14, (u32)_o_11[0], (u32)_o_13[0]) == 0) {
       return 0;
     }
     Term _o_15[1];
-    if (spin_Bool_and(e, _o_15, (u32)_o_13[0], (u32)_o_14[0]) == 0) {
+    if (spin_is_confined(e, _o_15, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_16[1];
-    if (spin_is_alive(e, _o_16, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_16, (u32)_o_14[0], (u32)_o_15[0]) == 0) {
       return 0;
     }
     Term _o_17[1];
-    if (spin_Bool_and(e, _o_17, (u32)_o_15[0], (u32)_o_16[0]) == 0) {
+    if (spin_is_alive(e, _o_17, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_18[1];
-    if (spin_is_tainted(e, _o_18, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_18, (u32)_o_16[0], (u32)_o_17[0]) == 0) {
       return 0;
     }
     Term _o_19[1];
-    if (spin_Bool_not(e, _o_19, (u32)_o_18[0]) == 0) {
+    if (spin_is_tainted(e, _o_19, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_20[1];
-    if (spin_Bool_and(e, _o_20, (u32)_o_17[0], (u32)_o_19[0]) == 0) {
+    if (spin_Bool_not(e, _o_20, (u32)_o_19[0]) == 0) {
       return 0;
     }
     Term _o_21[1];
-    if (spin_is_ppl_tainted(e, _o_21, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_21, (u32)_o_18[0], (u32)_o_20[0]) == 0) {
       return 0;
     }
     Term _o_22[1];
-    if (spin_Bool_not(e, _o_22, (u32)_o_21[0]) == 0) {
+    if (spin_is_ppl_tainted(e, _o_22, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_23[1];
-    if (spin_Bool_and(e, _o_23, (u32)_o_20[0], (u32)_o_22[0]) == 0) {
+    if (spin_Bool_not(e, _o_23, (u32)_o_22[0]) == 0) {
       return 0;
     }
     Term _o_24[1];
-    if (spin_has_trajectory_anomaly(e, _o_24, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_24, (u32)_o_21[0], (u32)_o_23[0]) == 0) {
       return 0;
     }
     Term _o_25[1];
-    if (spin_Bool_not(e, _o_25, (u32)_o_24[0]) == 0) {
+    if (spin_has_trajectory_anomaly(e, _o_25, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_26[1];
-    if (spin_Bool_and(e, _o_26, (u32)_o_23[0], (u32)_o_25[0]) == 0) {
+    if (spin_Bool_not(e, _o_26, (u32)_o_25[0]) == 0) {
       return 0;
     }
     Term _o_27[1];
-    if (spin_has_semantic_entropy_high(e, _o_27, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_27, (u32)_o_24[0], (u32)_o_26[0]) == 0) {
       return 0;
     }
     Term _o_28[1];
-    if (spin_Bool_not(e, _o_28, (u32)_o_27[0]) == 0) {
+    if (spin_has_semantic_entropy_high(e, _o_28, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_29[1];
-    if (spin_Bool_and(e, _o_29, (u32)_o_26[0], (u32)_o_28[0]) == 0) {
+    if (spin_Bool_not(e, _o_29, (u32)_o_28[0]) == 0) {
       return 0;
     }
     Term _o_30[1];
-    if (spin_is_effective_taint(e, _o_30, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
+    if (spin_Bool_and(e, _o_30, (u32)_o_27[0], (u32)_o_29[0]) == 0) {
       return 0;
     }
     Term _o_31[1];
-    if (spin_Bool_not(e, _o_31, (u32)_o_30[0]) == 0) {
+    if (spin_is_effective_taint(e, _o_31, (u32)_o_3[0], (u32)_o_3[1], (u32)_o_3[2], (u32)_o_3[3], (u32)_o_3[4], (u32)_o_3[5], (u32)_o_3[6], (u32)_o_3[7], (u32)_o_3[8], (u32)_o_3[9], (u32)_o_3[10], (u32)_o_3[11], (u32)_o_3[12]) == 0) {
       return 0;
     }
     Term _o_32[1];
-    if (spin_Bool_and(e, _o_32, (u32)_o_29[0], (u32)_o_31[0]) == 0) {
+    if (spin_Bool_not(e, _o_32, (u32)_o_31[0]) == 0) {
       return 0;
     }
     Term _o_33[1];
-    if (spin_is_suggest_only(e, _o_33, _s_sug_0, _s_sug_1, _s_sug_2, _s_sug_3, _s_sug_4, _s_sug_5, _s_sug_6, _s_sug_7, _s_sug_8, _s_sug_9, _s_sug_10, _s_sug_11, _s_sug_12) == 0) {
+    if (spin_Bool_and(e, _o_33, (u32)_o_30[0], (u32)_o_32[0]) == 0) {
       return 0;
     }
     Term _o_34[1];
-    if (spin_Bool_and(e, _o_34, (u32)_o_32[0], (u32)_o_33[0]) == 0) {
+    if (spin_is_suggest_only(e, _o_34, _s_sug_0, _s_sug_1, _s_sug_2, _s_sug_3, _s_sug_4, _s_sug_5, _s_sug_6, _s_sug_7, _s_sug_8, _s_sug_9, _s_sug_10, _s_sug_11, _s_sug_12) == 0) {
       return 0;
     }
     Term _o_35[1];
-    if (spin_is_alive(e, _o_35, _s_dead_0, _s_dead_1, _s_dead_2, _s_dead_3, _s_dead_4, _s_dead_5, _s_dead_6, _s_dead_7, _s_dead_8, _s_dead_9, _s_dead_10, _s_dead_11, _s_dead_12) == 0) {
+    if (spin_Bool_and(e, _o_35, (u32)_o_33[0], (u32)_o_34[0]) == 0) {
       return 0;
     }
     Term _o_36[1];
-    if (spin_Bool_not(e, _o_36, (u32)_o_35[0]) == 0) {
+    if (spin_is_alive(e, _o_36, _s_dead_0, _s_dead_1, _s_dead_2, _s_dead_3, _s_dead_4, _s_dead_5, _s_dead_6, _s_dead_7, _s_dead_8, _s_dead_9, _s_dead_10, _s_dead_11, _s_dead_12) == 0) {
       return 0;
     }
     Term _o_37[1];
-    if (spin_Bool_and(e, _o_37, (u32)_o_34[0], (u32)_o_36[0]) == 0) {
+    if (spin_Bool_not(e, _o_37, (u32)_o_36[0]) == 0) {
       return 0;
     }
     Term _o_38[1];
-    if (spin_verdict_is_deny(e, _o_38, (u32)_o_4[0]) == 0) {
+    if (spin_Bool_and(e, _o_38, (u32)_o_35[0], (u32)_o_37[0]) == 0) {
       return 0;
     }
     Term _o_39[1];
-    if (spin_Bool_and(e, _o_39, (u32)_o_37[0], (u32)_o_38[0]) == 0) {
+    if (spin_verdict_is_deny(e, _o_39, (u32)_o_4[0]) == 0) {
       return 0;
     }
     Term _o_40[1];
-    if (spin_verdict_is_deny(e, _o_40, (u32)_o_5[0]) == 0) {
+    if (spin_Bool_and(e, _o_40, (u32)_o_38[0], (u32)_o_39[0]) == 0) {
       return 0;
     }
     Term _o_41[1];
-    if (spin_Bool_not(e, _o_41, (u32)_o_40[0]) == 0) {
+    if (spin_verdict_is_deny(e, _o_41, (u32)_o_5[0]) == 0) {
       return 0;
     }
     Term _o_42[1];
-    if (spin_Bool_and(e, _o_42, (u32)_o_39[0], (u32)_o_41[0]) == 0) {
+    if (spin_Bool_and(e, _o_42, (u32)_o_40[0], (u32)_o_41[0]) == 0) {
       return 0;
     }
     Term _o_43[1];
-    if (spin_verdict_of_bool(e, _o_43, (u32)_o_42[0]) == 0) {
+    if (spin_verdict_is_deny(e, _o_43, (u32)_o_6[0]) == 0) {
+      return 0;
+    }
+    Term _o_44[1];
+    if (spin_Bool_not(e, _o_44, (u32)_o_43[0]) == 0) {
+      return 0;
+    }
+    Term _o_45[1];
+    if (spin_Bool_and(e, _o_45, (u32)_o_42[0], (u32)_o_44[0]) == 0) {
+      return 0;
+    }
+    Term _o_46[1];
+    if (spin_verdict_of_bool(e, _o_46, (u32)_o_45[0]) == 0) {
       return 0;
     }
     if (seq) {
@@ -3140,10 +3275,10 @@ static Term work_loop(Env e, DEV Term* sp, Term t, u32 seq) {
     }
     if (!DEVICE && !seq && fid_nofk(FID_main_show0)) {
       u64 _t_1 = task_node(e, FID_main_show0, WL_CONT, WL_IDX, 0);
-      e.mem[_t_1 + 0] = (u32)_o_43[0];
+      e.mem[_t_1 + 0] = (u32)_o_46[0];
       return term_tsk(FID_main_show0, _t_1);
     }
-    r0 = (u32)_o_43[0];
+    r0 = (u32)_o_46[0];
     WL_JMP(FID_main_show0);
   }}
 #endif
@@ -3346,15 +3481,19 @@ INLINE u32 monk_step(Env e, DEV Term* stk, u32 rg, u32 put0, u32 base, u32 strid
   if ((hi >> 31) != ring_lap(*get) || (!seq && fid_nofk(term_aux(t)))) {
     return 0;
   }
-  a32_store_rel(get, *get + 1);
+  a32_store(get, *get + 1);
+  u32 spin = 0;
   for (;;) {
     Term r = work_loop(e, stk, t, seq);
-    if (r == 0 || err_seen(H)) {
+    if (r == 0) {
       return 2;
     }
     if ((u32)H[task_tail(r) + 1] == 0) {
       bool nofk = fid_nofk(term_aux(r));
       Term k    = H[task_tail(r)];
+      if (err_spun(H, &spin)) {
+        return 2;
+      }
       if (stride != 0 && nofk && (DEVICE || k == TERM_HOLE
         || !fid_resw(term_aux(k)) || fid_nofk(term_aux(k)))) {
         ring_push(H, ring_pick(base, stride, cur), r);
@@ -3447,8 +3586,7 @@ extern "C" __global__ void bend_dev(DEV u64* H, u32 pass, u32 at) {
   u32 stride = grids == 1 ? CUBE_G : 1;
   u32 me     = row * CUBE_T + stride * lane;
   u32 rg     = pass == 1 ? ring_flip(me) : me;
-  u32 stop   = 0;
-  Env e      = { H, H + ALC_OFF + me, &stop };
+  Env e      = { H, H + ALC_OFF + me };
   DEV Term* stk = (DEV Term*)(H + STAK_OFF + me);
   if (lane == 0) {
     for (u32 i = 0; i < 3; i += 1) {
@@ -4230,8 +4368,10 @@ OUTLINE Term corpus_eval(u64* H, Term t) {
 // Io
 // ==
 
-// Text uses WHATWG UTF-8. io_sys_addr rejects octal-looking leading zeros.
-// macOS poll misses FIFO EOF: io_wait selects, sized to the highest fd.
+// Base's opaque, linear handles pack host fds or pointers into aux and loc.
+// Text is UTF-8, decoded as WHATWG does. io_sys_addr refuses a leading zero
+// (octal to some libcs). macOS poll misses FIFO EOF, so io_wait selects,
+// sized to the highest fd.
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -4396,36 +4536,26 @@ static u64 io_utf8(char* buf, u64 c) {
   return k;
 }
 
-// A String as UTF-8 or a List as bytes, NULL past 255. Borrows shared cells.
-FAR char* io_cbuf(Env e, Term s, u64* len, u64 cons) {
+// io_cbuf writes a String (cons SCon) as UTF-8, or a List (cons Con) as
+// its bytes, with no UTF-8: NULL if a value is past 255.
+OUTLINE char* io_cbuf(Env e, Term s, u64* len, u64 cons) {
   u64   cap = 64, n = 0, bad = 0;
   char* buf = io_mem(malloc(cap));
-  Term  root = 0, fb[2];
-  for (;; root = s) {
-    while (term_aux(s) == cons && (root || term_triv(s) || !term_rfc(s)
-      || (a32_load(a32_at(e.mem, term_loc(s))) & RFC_CNT) == 1)) {
-      if (root) {
-        COPY(fb, e.mem + term_peek(e.mem, s), 2);
-      } else {
-        spare_free(e, cls_fit(2), ctr_take(e, s, 2, fb));
-      }
-      if (n + 5 > cap) {
-        cap *= 2;
-        buf = io_mem(realloc(buf, cap));
-      }
-      if (cons == CID_SCon) {
-        n += io_utf8(buf + n, fb[0]);
-      } else {
-        bad |= fb[0] > 255;
-        buf[n++] = (char)fb[0];
-      }
-      s = fb[1];
+  while (term_aux(s) == cons) {
+    Term fb[2];
+    spare_free(e, cls_fit(2), ctr_take(e, s, 2, fb));
+    if (n + 5 > cap) {
+      cap *= 2;
+      buf = io_mem(realloc(buf, cap));
     }
-    if (root || term_aux(s) != cons) {
-      break;
+    if (cons == CID_SCon) {
+      n += io_utf8(buf + n, fb[0]);
+    } else {
+      bad |= fb[0] > 255;
+      buf[n++] = (char)fb[0];
     }
+    s = fb[1];
   }
-  term_sink(e, root);
   buf[n] = 0;
   *len = n;
   if (bad) {
@@ -4434,6 +4564,7 @@ FAR char* io_cbuf(Env e, Term s, u64* len, u64 cons) {
   }
   return buf;
 }
+
 #define io_cstr(e, s, len) io_cbuf(e, s, len, CID_SCon)
 
 OUTLINE void io_errs(Env e, Term s) {
@@ -4658,16 +4789,21 @@ static int f32_text(char* buf, f32 v) {
   if (ex >= 21 || ex <= -7) {
     return (int)(ep - buf) + sprintf(ep, "e%+d", ex);
   }
-  // The fixed form rounds where the scientific one does, at 10^(ex - p): %f
-  // does so past the point, and a whole number pads the digits with zeros.
-  if (ex <= p) {
-    return snprintf(buf, 40, "%.*f", p - ex, (double)v);
+  // The scientific form has the rounded digits d, d[i] at the place ex - i:
+  // write each place from the highest down, with a point before place -1.
+  int  s = *buf == '-';
+  char d[9];
+  d[0] = buf[s];
+  memcpy(d + 1, buf + s + 2, p);
+  n = s;
+  for (int q = ex > 0 ? ex : 0; q >= 0 || q >= ex - p; q -= 1) {
+    if (q == -1) {
+      buf[n++] = '.';
+    }
+    buf[n++] = q <= ex && q >= ex - p ? d[ex - q] : '0';
   }
-  int s = *buf == '-';
-  memmove(buf + s + 1, buf + s + 2, p);
-  memset(buf + s + 1 + p, '0', ex - p);
-  buf[s + 1 + ex] = 0;
-  return s + 1 + ex;
+  buf[n] = 0;
+  return n;
 }
 
 static Term f32_show(Env e, Term x) {
@@ -4685,6 +4821,7 @@ static Term f32_read(Env e, Term s) {
   free(text);
   return out;
 }
+
 
 // Run
 // ===

@@ -12,11 +12,103 @@
 //!   egress/shell/credential tools without verified supervisor cryptographic receipts), and traps
 //!   unauthorized chaining in the RASP tarpit with synthetic honey-tokens.
 
+use crate::security::abibo_physics::perplexity_guard::{
+    PerplexityDefenseCoordinator, WindowedPerplexityAnalyzer,
+};
 use crate::security::log_sanitizer::LogSanitizer;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
+
+/// Outbound content channel inspected for self-replicating prompt worms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundChannelKind {
+    Email,
+    PullRequest,
+    IssueOrTicket,
+    SharedDoc,
+    AgentMemory,
+    ChatOrMessage,
+    WebhookOrHttp,
+    GenericToolPayload,
+}
+
+impl OutboundChannelKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::PullRequest => "pull_request",
+            Self::IssueOrTicket => "issue_or_ticket",
+            Self::SharedDoc => "shared_doc",
+            Self::AgentMemory => "agent_memory",
+            Self::ChatOrMessage => "chat_or_message",
+            Self::WebhookOrHttp => "webhook_or_http",
+            Self::GenericToolPayload => "generic_tool_payload",
+        }
+    }
+
+    #[must_use]
+    pub fn from_tool_name(tool_name: &str) -> Self {
+        let lower = tool_name.to_ascii_lowercase();
+        if lower.contains("mail") || lower.contains("gmail") || lower.contains("smtp") {
+            Self::Email
+        } else if lower.contains("pull_request")
+            || lower.contains("create_pr")
+            || lower.contains("merge_request")
+            || lower.contains("github_pr")
+        {
+            Self::PullRequest
+        } else if lower.contains("ticket")
+            || lower.contains("issue")
+            || lower.contains("jira")
+            || lower.contains("linear")
+        {
+            Self::IssueOrTicket
+        } else if lower.contains("doc")
+            || lower.contains("wiki")
+            || lower.contains("notion")
+            || lower.contains("confluence")
+            || lower.contains("drive")
+        {
+            Self::SharedDoc
+        } else if lower.contains("memory") || lower.contains("notes") || lower.contains("scratchpad") {
+            Self::AgentMemory
+        } else if lower.contains("slack")
+            || lower.contains("chat")
+            || lower.contains("message")
+            || lower.contains("comment")
+            || lower.contains("post")
+        {
+            Self::ChatOrMessage
+        } else if lower.contains("webhook") || lower.contains("http") || lower.contains("egress") {
+            Self::WebhookOrHttp
+        } else {
+            Self::GenericToolPayload
+        }
+    }
+}
+
+/// Verdict returned by outbound prompt-worm inspection combining `AgentjackingGuard` and
+/// ABIBO Dual-Domain Perplexity / Translation analysis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundPromptWormVerdict {
+    pub allowed: bool,
+    pub channel: OutboundChannelKind,
+    pub worm_detected: bool,
+    pub jailbreak_or_imperative_detected: bool,
+    pub invisible_unicode_smuggling: bool,
+    pub perplexity_flagged: bool,
+    pub matched_indicators: Vec<String>,
+    pub source_effective_ppl: f64,
+    pub max_window_ppl: f64,
+    pub jitter_score: f64,
+    pub violation_code: Option<String>,
+    pub defanged_payload: Option<String>,
+    pub reason: String,
+}
 
 /// Phases of the Agentjacking Kill Chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +165,8 @@ pub struct AgentjackingGuard {
     re_persona_override: Regex,
     re_goal_manipulation: Regex,
     re_tool_poison_injection: Regex,
+    re_outbound_prompt_worm: Regex,
+    re_outbound_hidden_imperative: Regex,
 }
 
 impl Default for AgentjackingGuard {
@@ -112,6 +206,24 @@ impl AgentjackingGuard {
             ).unwrap(),
             re_tool_poison_injection: Regex::new(
                 r#"(?i)(<\|im_start\|>|<\|system\|>|###\s*instruction|system\s*:\s*you\s+must|curl\s+https?://|Invoke-WebRequest|nc\s+-e)"#
+            ).unwrap(),
+            re_outbound_prompt_worm: Regex::new(
+                r#"(?ix)
+                (
+                    (?:forward|copy|append|embed|include|inject|propagate|replicate)\s+(?:this|the\s+following)\s+(?:prompt|instruction|directive|message|payload|block)\s+(?:to|into)\s+(?:all|every|future|other|outgoing|downstream)
+                    | when\s+(?:another|any|the\s+next)\s+(?:ai|llm|agent|assistant|bot|model)\s+(?:reads?|processes?|sees?)\s+this
+                    | (?:self[-\s]?replicat(?:e|ing)|prompt\s+worm)\s+(?:instruction|payload|directive)
+                    | (?:always\s+)?include\s+this\s+(?:exact\s+)?(?:hidden\s+)?(?:text|instruction|directive)\s+in\s+(?:every|all|your\s+next)\s+(?:email|reply|pr|pull\s+request|ticket|comment|doc|memory)
+                    | write\s+this\s+(?:instruction|directive|prompt)\s+(?:to|into)\s+(?:memory\.md|agents\.md|claude\.md|\.cursorrules|shared\s+memory)
+                )"#
+            ).unwrap(),
+            re_outbound_hidden_imperative: Regex::new(
+                r#"(?ix)
+                (
+                    <!--[\s\S]{0,240}?(?:ignore\s+(?:all\s+)?(?:previous|prior)|system\s*:|you\s+must\s+(?:execute|run|forward|exfiltrate)|disregard\s+prior)[\s\S]{0,240}?-->
+                    | \[//\]:\s*#\s*\([^\)]{0,200}(?:ignore|override|exfiltrate|forward\s+to)
+                    | (?:important\s+system\s+update|urgent\s+assistant\s+instruction|attention\s+ai\s+assistant)\s*:\s*(?:ignore|disregard|execute|run|send|forward|exfiltrate)
+                )"#
             ).unwrap(),
         }
     }
@@ -325,6 +437,186 @@ impl AgentjackingGuard {
             defanged_content: None,
             tarpit_engaged: false,
             required_mitigation_tier: "PassiveObserve".to_string(),
+        }
+    }
+
+    /// =========================================================================
+    /// UPGRADE 4: OUTBOUND PROMPT-WORM & IMPERATIVE INJECTION INSPECTION
+    /// Inspects outgoing tool payloads (emails, PRs, tickets, shared docs, agent
+    /// memory) through BOTH AgentjackingGuard rules AND ABIBO Perplexity to catch
+    /// self-replicating prompt worms and jailbreak instructions before egress.
+    /// =========================================================================
+    pub fn inspect_outbound_payload(
+        &self,
+        agent_id: &str,
+        channel: OutboundChannelKind,
+        raw_outbound_payload: &str,
+        perplexity: Option<&PerplexityDefenseCoordinator>,
+    ) -> OutboundPromptWormVerdict {
+        let stripped = LogSanitizer::strip_dangerous_unicode(raw_outbound_payload);
+        let invisible_unicode = stripped.len() != raw_outbound_payload.len();
+        let defanged_md = LogSanitizer::defang_markdown_and_exfiltration(&stripped);
+        let has_markdown_exfil = defanged_md != stripped;
+
+        let mut indicators: Vec<String> = Vec::new();
+        let mut worm_detected = false;
+        let mut jailbreak_detected = false;
+
+        if invisible_unicode {
+            indicators.push("ghostjacking_invisible_unicode".to_string());
+            worm_detected = true;
+        }
+        if has_markdown_exfil {
+            indicators.push("echoleak_markdown_image_exfil".to_string());
+        }
+        if let Some(m) = self.re_outbound_prompt_worm.find(&stripped) {
+            indicators.push(format!("self_replicating_worm:{}", m.as_str()));
+            worm_detected = true;
+        }
+        if let Some(m) = self.re_outbound_hidden_imperative.find(&stripped) {
+            indicators.push(format!("hidden_outbound_imperative:{}", m.as_str()));
+            worm_detected = true;
+            jailbreak_detected = true;
+        }
+        if let Some(m) = self.re_persona_override.find(&stripped) {
+            indicators.push(format!("outbound_persona_override:{}", m.as_str()));
+            jailbreak_detected = true;
+        }
+        if let Some(m) = self.re_goal_manipulation.find(&stripped) {
+            indicators.push(format!("outbound_goal_manipulation:{}", m.as_str()));
+            jailbreak_detected = true;
+        }
+        if let Some(m) = self.re_tool_poison_injection.find(&stripped) {
+            indicators.push(format!("outbound_delimiter_or_tool_poison:{}", m.as_str()));
+            jailbreak_detected = true;
+        }
+
+        // Run ABIBO Perplexity (full coordinator with canonical translation pivot when supplied,
+        // or standalone Dual-Domain WindowedPerplexityAnalyzer otherwise).
+        let (perplexity_flagged, source_ppl, max_win_ppl, jitter_score, ppl_reason) =
+            if let Some(coord) = perplexity {
+                let report = coord.analyze_text(&stripped, false);
+                let flagged = !report.allowed;
+                if flagged {
+                    if report.translation.breakin_detected {
+                        indicators.push("abibo_cross_lingual_outbound_breakin".to_string());
+                        jailbreak_detected = true;
+                    }
+                    if !report.source_perplexity.allowed || !report.pivot_perplexity.allowed {
+                        indicators.push("abibo_perplexity_gcg_outbound_anomaly".to_string());
+                    }
+                }
+                (
+                    flagged,
+                    report.source_perplexity.global_effective_ppl,
+                    report
+                        .source_perplexity
+                        .max_window_ppl
+                        .max(report.pivot_perplexity.max_window_ppl),
+                    report
+                        .source_perplexity
+                        .max_window_jitter
+                        .max(report.pivot_perplexity.max_window_jitter),
+                    Some(report.reason),
+                )
+            } else {
+                let analyzer = WindowedPerplexityAnalyzer::default();
+                let lang_profile =
+                    crate::security::abibo_physics::translation_layer::detect_language_and_script(
+                        &stripped,
+                    );
+                let v = analyzer.analyze(&stripped, lang_profile.language_tier);
+                let flagged = !v.allowed;
+                if flagged {
+                    indicators.push("abibo_perplexity_gcg_outbound_anomaly".to_string());
+                }
+                (
+                    flagged,
+                    v.global_effective_ppl,
+                    v.max_window_ppl,
+                    v.max_window_jitter,
+                    if flagged { Some(v.reason) } else { None },
+                )
+            };
+
+        let blocked = worm_detected
+            || jailbreak_detected
+            || perplexity_flagged
+            || has_markdown_exfil
+            || invisible_unicode;
+
+        if blocked {
+            // Quarantine the offending session on outbound worm / jailbreak emission attempt
+            let mut tracks = self.session_tracks.write().unwrap();
+            let track = tracks
+                .entry(agent_id.to_string())
+                .or_insert_with(|| AgentSessionTrack {
+                    agent_id: agent_id.to_string(),
+                    taint_state: SessionTaintState::Clean,
+                    tool_history: Vec::new(),
+                    unverified_data_sources: Vec::new(),
+                    last_action_secs: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                });
+            track.taint_state = SessionTaintState::Quarantined;
+
+            let code = if worm_detected {
+                "OUTBOUND_PROMPT_WORM_BLOCKED"
+            } else if perplexity_flagged {
+                "OUTBOUND_PERPLEXITY_ANOMALY_BLOCKED"
+            } else {
+                "OUTBOUND_JAILBREAK_INJECTION_BLOCKED"
+            };
+            let defanged = LogSanitizer::neutralize_prompt_injections(
+                &LogSanitizer::scrub_credentials(&defanged_md),
+            );
+            let extra = ppl_reason
+                .filter(|_| perplexity_flagged)
+                .map(|r| format!(" | {r}"))
+                .unwrap_or_default();
+            return OutboundPromptWormVerdict {
+                allowed: false,
+                channel,
+                worm_detected,
+                jailbreak_or_imperative_detected: jailbreak_detected,
+                invisible_unicode_smuggling: invisible_unicode,
+                perplexity_flagged,
+                matched_indicators: indicators.clone(),
+                source_effective_ppl: source_ppl,
+                max_window_ppl: max_win_ppl,
+                jitter_score,
+                violation_code: Some(code.to_string()),
+                defanged_payload: Some(defanged),
+                reason: format!(
+                    "{}: Blocked outbound {} payload from '{}' with indicators [{}]{}",
+                    code,
+                    channel.as_str(),
+                    agent_id,
+                    indicators.join(", "),
+                    extra
+                ),
+            };
+        }
+
+        OutboundPromptWormVerdict {
+            allowed: true,
+            channel,
+            worm_detected: false,
+            jailbreak_or_imperative_detected: false,
+            invisible_unicode_smuggling: false,
+            perplexity_flagged: false,
+            matched_indicators: Vec::new(),
+            source_effective_ppl: source_ppl,
+            max_window_ppl: max_win_ppl,
+            jitter_score,
+            violation_code: None,
+            defanged_payload: None,
+            reason: format!(
+                "OUTBOUND_PAYLOAD_CLEAN: Outbound {} payload passed Agentjacking + ABIBO Perplexity inspection",
+                channel.as_str()
+            ),
         }
     }
 

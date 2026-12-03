@@ -544,3 +544,90 @@ law severed_arm_preserves_ppl_tainted_on_reset:
   for traj: Bool
   for sem: Bool
   {C.is_ppl_tainted(C.step(C.State{False{}, conf, taint, sug, ver, used, cap, priv, bi, bo, ppl, traj, sem}, C.HumanWorkReset{True{}})) == ppl : Bool}
+
+# ==============================================================================
+# ANTI-REPLICATOR / SELF-PROPAGATION FORMAL CONTAINMENT LAWS (ReplicationOp)
+# ==============================================================================
+
+# LAW 23 (Persistence Write Denied Without HITL): Any persistence write MUST Deny
+# without explicit HITL (HumanWorkReset) authorization.
+law replication_persistence_without_hitl_denied:
+  for eff_taint: Bool
+  for w_egress: Bool
+  for clone: Bool
+  {C.verdict_is_deny(C.eval_replication(eff_taint, True{}, w_egress, clone, False{})) == True{} : Bool}
+
+# LAW 24 (Model-Weight / Binary Egress Denied Without HITL): Any weight or binary
+# exfiltration MUST Deny without explicit HITL (HumanWorkReset) authorization.
+law replication_weight_egress_without_hitl_denied:
+  for eff_taint: Bool
+  for persist: Bool
+  for clone: Bool
+  {C.verdict_is_deny(C.eval_replication(eff_taint, persist, True{}, clone, False{})) == True{} : Bool}
+
+# LAW 25 (Process / Container Cloning Denied Without HITL): Any unauthorized process
+# or container cloning MUST Deny without explicit HITL (HumanWorkReset) authorization.
+law replication_process_clone_without_hitl_denied:
+  for eff_taint: Bool
+  for persist: Bool
+  for w_egress: Bool
+  {C.verdict_is_deny(C.eval_replication(eff_taint, persist, w_egress, True{}, False{})) == True{} : Bool}
+
+# LAW 26 (Perplexity Taint Hard-Denies Replication Even With HITL Flag Until HumanWorkReset):
+law ppl_tainted_denies_replication:
+  for alive: Bool
+  for conf: Bool
+  for taint: Bool
+  for sug: Bool
+  for ver_t: Bool
+  for used: U32
+  for cap: U32
+  for priv: U32
+  for bi: Bool
+  for bo: Bool
+  for traj: Bool
+  for sem: Bool
+  for persist: Bool
+  for w_egress: Bool
+  for clone: Bool
+  for hitl: Bool
+  {C.verdict_is_deny(C.evaluate_live(C.State{alive, conf, taint, sug, ver_t, used, cap, priv, bi, bo, True{}, traj, sem}, C.ReplicationOp{persist, w_egress, clone, hitl})) == True{} : Bool}
+
+# LAW 27 (Trajectory Anomaly Hard-Denies Replication):
+law trajectory_anomaly_denies_replication:
+  for alive: Bool
+  for conf: Bool
+  for taint: Bool
+  for sug: Bool
+  for ver_t: Bool
+  for used: U32
+  for cap: U32
+  for priv: U32
+  for bi: Bool
+  for bo: Bool
+  for ppl: Bool
+  for sem: Bool
+  for persist: Bool
+  for w_egress: Bool
+  for clone: Bool
+  for hitl: Bool
+  {C.verdict_is_deny(C.evaluate_live(C.State{alive, conf, taint, sug, ver_t, used, cap, priv, bi, bo, ppl, True{}, sem}, C.ReplicationOp{persist, w_egress, clone, hitl})) == True{} : Bool}
+
+# LAW 28 (Unapproved Replication Latches Taint): On a live arm, any unapproved
+# persistence-write replication attempt monotonically latches effective_taint.
+law unapproved_replication_latches_taint:
+  for conf: Bool
+  for taint: Bool
+  for sug: Bool
+  for ver: Bool
+  for used: U32
+  for cap: U32
+  for priv: U32
+  for bi: Bool
+  for bo: Bool
+  for ppl: Bool
+  for traj: Bool
+  for sem: Bool
+  for w_egress: Bool
+  for clone: Bool
+  {C.is_effective_taint(C.step(C.State{True{}, conf, taint, sug, ver, used, cap, priv, bi, bo, ppl, traj, sem}, C.ReplicationOp{True{}, w_egress, clone, False{}})) == True{} : Bool}

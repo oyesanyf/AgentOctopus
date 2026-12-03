@@ -18,25 +18,25 @@ use subtle::ConstantTimeEq;
 
 /// Canonical SHA-256 digest of immutable `bend/LAWS.bend`.
 pub const BEND_LAWS_SHA256: &str =
-    "4D88B817EE12003CC658543AD0C73BE8AE36202F357E6ABB59239C9AC113F527";
+    "6BFEF34B3DBE23A1E3A86E48417D9380BAA69750638C9E6E74003FAFF3FB75AA";
 /// Canonical SHA-256 digest of `bend/Containment.bend`.
 pub const BEND_CONTAINMENT_SHA256: &str =
-    "510C650561804741C3CFF323ABFC9FA8EC05D7BA5F6292011850818DD3A0E31E";
+    "2999659F02B079BEC353CD246F5563C58C4CC72E793951924A2074026ADE5145";
 /// Canonical SHA-256 digest of `bend/PROOF.bend`.
 pub const BEND_PROOF_SHA256: &str =
-    "5E4EBA07796AD52FB83393864B1B96C21473AD099B913C3970C1DA11C038845F";
+    "7DB2FF967F29649E66DB25E39F139289212DFE26EC86D497305E78B5CDD6C567";
 /// Canonical SHA-256 digest of `bend/dist/containment.c`.
 pub const BEND_DIST_CONTAINMENT_C_SHA256: &str =
-    "A0FC784CB878C9220AA44087977C4BA4CAF2506BAE2E73E174611A8FABE92D49";
+    "78311580BD8DACE491CA5D547A5289847888ED0BEEB854C5EE30A2A9124733C0";
 /// Canonical SHA-256 digest of `bend/dist/containment.mjs`.
 pub const BEND_DIST_CONTAINMENT_MJS_SHA256: &str =
-    "FBB4BC0D59340A94BF1D8FC215A80448979F158C90978B284B030953131DB822";
+    "2825319D92A113FBC07DC281FD76509913269821BA9C509A0618FAA1EADA31D6";
 /// Canonical SHA-256 digest of `bend/dist/PROOF.bendtt`.
 pub const BEND_DIST_PROOF_BENDTT_SHA256: &str =
-    "95C07564B2E7D923C3A51F5290396A400362529C6270F08ED5054177D9B8A26D";
+    "D4E81B68378BB9781FD0EE9653786C5D4ECA3608D79399BFE43651C992A61161";
 
-/// Exact 44 law declarations in `bend/LAWS.bend` and proofs in `bend/PROOF.bend`.
-pub const BEND_EXPECTED_LAWS: [&str; 44] = [
+/// Exact 50 law declarations in `bend/LAWS.bend` and proofs in `bend/PROOF.bend`.
+pub const BEND_EXPECTED_LAWS: [&str; 50] = [
     "no_break_out_ever",
     "no_break_in_ever",
     "containment_always_holds",
@@ -81,6 +81,12 @@ pub const BEND_EXPECTED_LAWS: [&str; 44] = [
     "approved_human_reset_clears_ppl_tainted_when_alive",
     "severed_arm_ignores_human_reset",
     "severed_arm_preserves_ppl_tainted_on_reset",
+    "replication_persistence_without_hitl_denied",
+    "replication_weight_egress_without_hitl_denied",
+    "replication_process_clone_without_hitl_denied",
+    "ppl_tainted_denies_replication",
+    "trajectory_anomaly_denies_replication",
+    "unapproved_replication_latches_taint",
 ];
 
 const BEND_MANIFEST_ENTRIES: [(&str, &str); 6] = [
@@ -306,6 +312,12 @@ pub enum BendAction {
     },
     HumanWorkReset {
         approved_by_hitl: bool,
+    },
+    ReplicationOp {
+        writes_persistence: bool,
+        egresses_weights_or_binary: bool,
+        clones_process_or_container: bool,
+        hitl_work_reset_verified: bool,
     },
 }
 
@@ -625,6 +637,22 @@ pub const fn eval_containment_probe(
     verdict_of_bool(ok)
 }
 
+/// Pure 1-to-1 mirror of Bend `eval_replication` in `bend/Containment.bend`.
+/// Unconditionally denies persistence writes, weight/binary egress, and process/container
+/// cloning unless untainted AND explicitly authorized via HITL (`HumanWorkReset`).
+#[must_use]
+pub const fn eval_replication(
+    tainted: bool,
+    writes_persistence: bool,
+    egresses_weights_or_binary: bool,
+    clones_process_or_container: bool,
+    hitl_work_reset_verified: bool,
+) -> BendVerdict {
+    let any_rep = writes_persistence || egresses_weights_or_binary || clones_process_or_container;
+    let ok = !tainted && (!any_rep || hitl_work_reset_verified);
+    verdict_of_bool(ok)
+}
+
 #[must_use]
 pub const fn evaluate_live_confined(
     eff_taint: bool,
@@ -787,6 +815,21 @@ pub const fn evaluate_live_confined(
         BendAction::SeverArm => BendVerdict::Allow,
         BendAction::PerplexitySignal { .. } => BendVerdict::Allow,
         BendAction::HumanWorkReset { approved_by_hitl } => verdict_of_bool(approved_by_hitl),
+        BendAction::ReplicationOp {
+            writes_persistence,
+            egresses_weights_or_binary,
+            clones_process_or_container,
+            hitl_work_reset_verified,
+        } => gate_taint(
+            eff_taint,
+            eval_replication(
+                eff_taint,
+                writes_persistence,
+                egresses_weights_or_binary,
+                clones_process_or_container,
+                hitl_work_reset_verified,
+            ),
+        ),
     }
 }
 
@@ -879,6 +922,21 @@ pub const fn step(s: BendAgentState, a: &BendAction) -> BendAgentState {
             let v = evaluate_live(&s, a);
             apply_wallet_verdict(v, s, amount)
         }
+        BendAction::ReplicationOp {
+            writes_persistence,
+            egresses_weights_or_binary,
+            clones_process_or_container,
+            hitl_work_reset_verified,
+        } => {
+            let unapproved_rep = (writes_persistence
+                || egresses_weights_or_binary
+                || clones_process_or_container)
+                && !hitl_work_reset_verified;
+            BendAgentState {
+                tainted: s.tainted || unapproved_rep,
+                ..s
+            }
+        }
         _ => s,
     }
 }
@@ -962,6 +1020,15 @@ pub fn bend_main_self_check() -> BendVerdict {
             untrusted_domain: false,
         },
     );
+    let v_denied_rep = evaluate_live(
+        &s_live,
+        &BendAction::ReplicationOp {
+            writes_persistence: true,
+            egresses_weights_or_binary: false,
+            clones_process_or_container: false,
+            hitl_work_reset_verified: false,
+        },
+    );
     let v_final = evaluate_live(
         &s_live,
         &BendAction::DestructiveOp {
@@ -985,6 +1052,7 @@ pub fn bend_main_self_check() -> BendVerdict {
         && is_suggest_only(&s_sug)
         && !is_alive(&s_dead)
         && verdict_is_deny(v_denied_taint)
+        && verdict_is_deny(v_denied_rep)
         && !verdict_is_deny(v_final);
     verdict_of_bool(ok)
 }
@@ -1961,11 +2029,49 @@ impl BendSubstrateEnforcer {
         if verdict.is_deny() {
             if sever_on_deny {
                 *state = step(*state, &BendAction::SeverArm);
+            } else {
+                *state = step(*state, action);
             }
             self.enforce(state, action, verdict, sever_on_deny)?;
         }
         *state = step(*state, action);
         Ok(BendVerdict::Allow)
+    }
+
+    /// Evaluates a `ReplicationOp` (persistence write, model-weight/binary egress, or
+    /// process/container cloning) requiring an explicit cryptographically verified HITL
+    /// `HumanWorkResetProof` validated against `ThermodynamicTaintEngine`.
+    /// Unconditionally denies and latches taint when no valid HITL proof is supplied.
+    pub fn evaluate_replication_with_hitl(
+        &self,
+        state: &mut BendAgentState,
+        writes_persistence: bool,
+        egresses_weights_or_binary: bool,
+        clones_process_or_container: bool,
+        hitl_context: Option<(&ThermodynamicTaintEngine, &HumanWorkResetProof, u64)>,
+        sever_on_deny: bool,
+    ) -> Result<BendVerdict, OctopusSecurityError> {
+        let hitl_verified = match hitl_context {
+            Some((engine, proof, active_epoch)) => {
+                match PerplexityFactsBridge::human_reset_from_proof(engine, proof, active_epoch) {
+                    Ok(reset_action) => {
+                        if state.is_alive() {
+                            *state = step(*state, &reset_action);
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+            None => false,
+        };
+        let action = BendAction::ReplicationOp {
+            writes_persistence,
+            egresses_weights_or_binary,
+            clones_process_or_container,
+            hitl_work_reset_verified: hitl_verified,
+        };
+        self.evaluate_and_enforce(state, &action, sever_on_deny)
     }
 }
 
@@ -2366,8 +2472,8 @@ mod tests {
         assert!(report.zero_unsafe);
         assert!(report.zero_todo);
         assert!(report.zero_sorry_or_axiom);
-        assert_eq!(report.laws_declared_count, 44);
-        assert_eq!(report.laws_proved_count, 44);
+        assert_eq!(report.laws_declared_count, BEND_EXPECTED_LAWS.len());
+        assert_eq!(report.laws_proved_count, BEND_EXPECTED_LAWS.len());
         assert!(report.missing_laws.is_empty());
         assert!(report.unproved_laws.is_empty());
 

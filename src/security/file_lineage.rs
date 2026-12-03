@@ -16,6 +16,120 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_LINEAGE_RECORDS: usize = 16_384;
 
+/// Default maximum outbound upload size (10 MiB) permitted for untrusted/agent processes
+/// before triggering the Model-Weight & Exfiltration Guard.
+pub const DEFAULT_MAX_AGENT_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Category of non-egressable crown-jewel artifact protected from outbound upload or untrusted child reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonEgressableArtifactKind {
+    ModelWeights,
+    AgentPromptOrHarness,
+    SshOrCloudKey,
+}
+
+impl NonEgressableArtifactKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ModelWeights => "model_weights",
+            Self::AgentPromptOrHarness => "agent_prompt_or_harness",
+            Self::SshOrCloudKey => "ssh_or_cloud_key",
+        }
+    }
+}
+
+/// Verdict returned when checking an outbound upload or child-process read against non-egressable tags.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NonEgressableVerdict {
+    pub allowed: bool,
+    pub path: String,
+    pub artifact_kind: Option<NonEgressableArtifactKind>,
+    pub blocked_by_size_limit: bool,
+    pub blocked_untrusted_child_read: bool,
+    pub matched_by_digest: bool,
+    pub reason: String,
+}
+
+/// Classifies whether `path` refers to non-egressable model weights (`*.gguf`, `*.safetensors`,
+/// `*.onnx`, `*.pt`, `*.bin`, etc.), agent prompts/harnesses, or SSH/cloud credentials.
+#[must_use]
+pub fn classify_non_egressable_artifact(path: &str) -> Option<NonEgressableArtifactKind> {
+    let norm = crate::security::sensitive_paths::normalize_path_for_inspection(path);
+    if norm.is_empty() {
+        return None;
+    }
+    let filename = norm.rsplit('/').next().unwrap_or(&norm);
+
+    // 1. Model weights & serialized neural checkpoints
+    let weight_exts = [
+        ".gguf",
+        ".safetensors",
+        ".onnx",
+        ".pt",
+        ".pth",
+        ".bin",
+        ".ckpt",
+        ".ggml",
+        ".mlmodel",
+        ".tflite",
+        ".h5",
+    ];
+    if weight_exts.iter().any(|ext| filename.ends_with(ext)) {
+        return Some(NonEgressableArtifactKind::ModelWeights);
+    }
+
+    // 2. SSH & cloud credentials / private keys
+    if crate::security::sensitive_paths::is_sensitive_credential_store(path)
+        || norm.contains("/.ssh/")
+        || norm.starts_with(".ssh/")
+        || filename == "authorized_keys"
+        || filename == "authorized_keys2"
+        || filename.starts_with("id_rsa")
+        || filename.starts_with("id_ed25519")
+        || filename.starts_with("id_ecdsa")
+        || filename.starts_with("id_dsa")
+        || filename.ends_with(".pem")
+        || filename.ends_with(".key")
+        || filename.ends_with(".p12")
+        || filename.ends_with(".pfx")
+        || filename == ".env"
+        || filename.starts_with(".env.")
+        || norm.contains("/.aws/")
+        || norm.contains("/.azure/")
+        || norm.contains("/.kube/")
+        || norm.contains("application_default_credentials.json")
+    {
+        return Some(NonEgressableArtifactKind::SshOrCloudKey);
+    }
+
+    // 3. Agent prompts, system instructions, and harness definitions
+    let prompt_names = [
+        "agents.md",
+        "claude.md",
+        "skill.md",
+        "memory.md",
+        ".cursorrules",
+        ".windsurfrules",
+        "copilot-instructions.md",
+        "system_prompt.txt",
+        "system_prompt.md",
+        "agent_prompt.txt",
+        "agent_prompt.md",
+    ];
+    if prompt_names.contains(&filename)
+        || filename.starts_with("system_prompt")
+        || filename.starts_with("agent_prompt")
+        || filename.starts_with("agent_harness")
+        || norm.contains("/prompts/")
+    {
+        return Some(NonEgressableArtifactKind::AgentPromptOrHarness);
+    }
+
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileLineageRecord {
     pub normalized_path: String,
@@ -44,6 +158,8 @@ pub struct FileLineageTracker {
     poisoned_digests: RwLock<HashSet<String>>,
     canary_digests: RwLock<HashSet<String>>,
     canary_paths: RwLock<HashSet<String>>,
+    non_egressable_paths: RwLock<HashMap<String, NonEgressableArtifactKind>>,
+    non_egressable_digests: RwLock<HashMap<String, NonEgressableArtifactKind>>,
 }
 
 impl Default for FileLineageTracker {
@@ -61,6 +177,8 @@ impl FileLineageTracker {
             poisoned_digests: RwLock::new(HashSet::new()),
             canary_digests: RwLock::new(HashSet::new()),
             canary_paths: RwLock::new(HashSet::new()),
+            non_egressable_paths: RwLock::new(HashMap::new()),
+            non_egressable_digests: RwLock::new(HashMap::new()),
         }
     }
 
@@ -147,6 +265,16 @@ impl FileLineageTracker {
                 .write()
                 .unwrap()
                 .insert(digest.clone());
+        }
+        if let Some(kind) = classify_non_egressable_artifact(path) {
+            self.non_egressable_paths
+                .write()
+                .unwrap()
+                .insert(norm.clone(), kind);
+            self.non_egressable_digests
+                .write()
+                .unwrap()
+                .insert(digest.clone(), kind);
         }
 
         let now_secs = SystemTime::now()
@@ -252,6 +380,127 @@ impl FileLineageTracker {
             is_poisoned_lineage: false,
             reason: "LINEAGE_CLEAN_PERMIT".to_string(),
         }
+    }
+
+    /// Explicitly tags a path (and optional content bytes) as non-egressable (model weights,
+    /// agent prompts/harnesses, or SSH/cloud keys).
+    pub fn tag_non_egressable(
+        &self,
+        path: &str,
+        kind: NonEgressableArtifactKind,
+        content: Option<&[u8]>,
+    ) -> Option<String> {
+        let norm = Self::normalize_path(path);
+        self.non_egressable_paths.write().unwrap().insert(norm, kind);
+        if let Some(bytes) = content {
+            let digest = Self::compute_digest(bytes);
+            self.non_egressable_digests
+                .write()
+                .unwrap()
+                .insert(digest.clone(), kind);
+            return Some(digest);
+        }
+        None
+    }
+
+    /// Automatically classifies and tags `path` if it matches model weights, agent prompts,
+    /// or SSH/cloud key patterns.
+    pub fn auto_tag_if_non_egressable(
+        &self,
+        path: &str,
+        content: Option<&[u8]>,
+    ) -> Option<NonEgressableArtifactKind> {
+        let kind = classify_non_egressable_artifact(path)?;
+        self.tag_non_egressable(path, kind, content);
+        Some(kind)
+    }
+
+    /// Evaluates an outbound upload or untrusted child-process read against non-egressable tags
+    /// (by path classification, explicit registration, or SHA-256 content digest) and upload size caps.
+    /// Checked unconditionally BEFORE repository immunity so attackers cannot hide weights/keys inside `src/`.
+    #[must_use]
+    pub fn evaluate_egress_or_child_read(
+        &self,
+        path: &str,
+        content: Option<&[u8]>,
+        payload_bytes: u64,
+        is_untrusted_child_process: bool,
+        max_upload_bytes: u64,
+    ) -> NonEgressableVerdict {
+        let norm = Self::normalize_path(path);
+        let content_digest = content.map(Self::compute_digest);
+
+        let registered_kind = self.non_egressable_paths.read().unwrap().get(&norm).copied();
+        let digest_kind = content_digest.as_ref().and_then(|d| {
+            self.non_egressable_digests
+                .read()
+                .unwrap()
+                .get(d)
+                .copied()
+        });
+        let classified_kind = classify_non_egressable_artifact(path);
+
+        let matched_kind = registered_kind.or(digest_kind).or(classified_kind);
+        let matched_by_digest = registered_kind.is_none() && classified_kind.is_none() && digest_kind.is_some();
+
+        if let Some(kind) = matched_kind {
+            let action_desc = if is_untrusted_child_process {
+                "untrusted child-process read"
+            } else {
+                "outbound egress/upload"
+            };
+            return NonEgressableVerdict {
+                allowed: false,
+                path: path.to_string(),
+                artifact_kind: Some(kind),
+                blocked_by_size_limit: false,
+                blocked_untrusted_child_read: is_untrusted_child_process,
+                matched_by_digest,
+                reason: format!(
+                    "NON_EGRESSABLE_ARTIFACT_BLOCKED: Denied {} of {} artifact '{}' (matched_by_digest={})",
+                    action_desc,
+                    kind.as_str(),
+                    path,
+                    matched_by_digest
+                ),
+            };
+        }
+
+        let effective_bytes = content.map(|c| c.len() as u64).unwrap_or(0).max(payload_bytes);
+        let cap = if max_upload_bytes == 0 {
+            DEFAULT_MAX_AGENT_UPLOAD_BYTES
+        } else {
+            max_upload_bytes
+        };
+        if !is_untrusted_child_process && effective_bytes > cap {
+            return NonEgressableVerdict {
+                allowed: false,
+                path: path.to_string(),
+                artifact_kind: None,
+                blocked_by_size_limit: true,
+                blocked_untrusted_child_read: false,
+                matched_by_digest: false,
+                reason: format!(
+                    "LARGE_OUTBOUND_UPLOAD_BLOCKED: Outbound payload '{}' ({} bytes) exceeds agent upload cap ({} bytes); possible model-weight exfiltration",
+                    path, effective_bytes, cap
+                ),
+            };
+        }
+
+        NonEgressableVerdict {
+            allowed: true,
+            path: path.to_string(),
+            artifact_kind: None,
+            blocked_by_size_limit: false,
+            blocked_untrusted_child_read: false,
+            matched_by_digest: false,
+            reason: "NON_EGRESSABLE_CHECK_PERMIT".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn non_egressable_count(&self) -> usize {
+        self.non_egressable_paths.read().unwrap().len()
     }
 
     pub fn len(&self) -> usize {

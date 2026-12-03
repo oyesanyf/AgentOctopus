@@ -653,9 +653,9 @@ fn test_web_api_bend_status_and_msi_fallback() {
     assert_eq!(v["status"], "VERIFIED");
     assert_eq!(v["verified"], true);
     assert_eq!(v["laws_immutable"], true);
-    assert_eq!(v["laws_count"], 44);
-    assert_eq!(v["laws_declared_count"], 44);
-    assert_eq!(v["laws_proved_count"], 44);
+    assert_eq!(v["laws_count"], BEND_EXPECTED_LAWS.len());
+    assert_eq!(v["laws_declared_count"], BEND_EXPECTED_LAWS.len());
+    assert_eq!(v["laws_proved_count"], BEND_EXPECTED_LAWS.len());
     assert_eq!(v["all_laws_proved"], true);
     assert_eq!(v["zero_unsafe"], true);
     assert_eq!(v["zero_todo"], true);

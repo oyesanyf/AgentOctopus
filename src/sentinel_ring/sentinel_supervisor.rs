@@ -407,6 +407,48 @@ impl SentinelSupervisor {
         Ok(SentinelAction::Continue)
     }
 
+    /// Transitions Ring 4 into `Quarantined` state when a watched agent/model process probes
+    /// multiple LAN/RFC1918/IoT targets or pivot ports, recording an out-of-band forensic audit entry.
+    pub async fn trigger_lateral_quarantine(
+        &self,
+        pid: u32,
+        process_name: &str,
+        reason: &str,
+    ) -> SentinelAction {
+        {
+            let mut st = self.state.write().await;
+            if *st != SentinelSystemState::Lockdown {
+                *st = SentinelSystemState::Quarantined;
+            }
+        }
+        let _ = self
+            .forensic_audit
+            .append_event(
+                "RING4_LATERAL_MOVEMENT_QUARANTINE",
+                Some(pid as u64),
+                "IsolateArm",
+                &format!("pid={} process={} reason={}", pid, process_name, reason),
+            )
+            .await;
+        let _ = self
+            .process_monitor
+            .terminate_worker_non_cooperative(pid as u64)
+            .await;
+        SentinelAction::IsolateArm(pid as u64)
+    }
+
+    /// Best-effort synchronous Ring 4 quarantine trigger for non-async callers (transitions state
+    /// immediately to `SentinelSystemState::Quarantined` without blocking a Tokio runtime).
+    pub fn try_quarantine_lateral_sync(&self) -> bool {
+        if let Ok(mut st) = self.state.try_write() {
+            if *st != SentinelSystemState::Lockdown {
+                *st = SentinelSystemState::Quarantined;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Transitions system to Emergency Lockdown.
     pub async fn trigger_lockdown(&self, trigger: &str, reason: &str) -> LockdownReport {
         let mut st = self.state.write().await;

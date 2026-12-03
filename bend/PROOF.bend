@@ -78,6 +78,8 @@ def step_no_break_out_aux(
               {==}
             case True{}:
               {==}
+        case C.ReplicationOp{_, _, _, _}:
+          {==}
 
 def step_preserves_no_break_out(
   +s: C.AgentState,
@@ -160,6 +162,8 @@ def step_no_break_in_aux(
               {==}
             case True{}:
               {==}
+        case C.ReplicationOp{_, _, _, _}:
+          {==}
 
 def step_preserves_no_break_in(
   +s: C.AgentState,
@@ -242,6 +246,8 @@ def step_confined_aux(
               {==}
             case True{}:
               {==}
+        case C.ReplicationOp{_, _, _, _}:
+          {==}
 
 def step_preserves_confined(
   +s: C.AgentState,
@@ -725,3 +731,71 @@ def Laws.severed_arm_ignores_human_reset(conf, taint, sug, ver, used, cap, priv,
 
 def Laws.severed_arm_preserves_ppl_tainted_on_reset(conf, taint, sug, ver, used, cap, priv, bi, bo, ppl, traj, sem):
   {==}
+
+# ==============================================================================
+# PROOFS OF ANTI-REPLICATOR / SELF-PROPAGATION LAWS (ReplicationOp)
+# ==============================================================================
+
+def Laws.replication_persistence_without_hitl_denied(eff_taint, w_egress, clone):
+  match eff_taint:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def Laws.replication_weight_egress_without_hitl_denied(eff_taint, persist, clone):
+  match eff_taint:
+    case True{}:
+      {==}
+    case False{}:
+      match persist:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+
+def Laws.replication_process_clone_without_hitl_denied(eff_taint, persist, w_egress):
+  match eff_taint:
+    case True{}:
+      {==}
+    case False{}:
+      match persist:
+        case True{}:
+          {==}
+        case False{}:
+          match w_egress:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
+
+def Laws.ppl_tainted_denies_replication(alive, conf, taint, sug, ver_t, used, cap, priv, bi, bo, traj, sem, persist, w_egress, clone, hitl):
+  match alive:
+    case False{}:
+      {==}
+    case True{}:
+      match conf:
+        case False{}:
+          {==}
+        case True{}:
+          %true_eq_or_true_r(taint) : {C.verdict_is_deny(C.gate_taint(((_ || traj) || sem), C.eval_replication(((_ || traj) || sem), persist, w_egress, clone, hitl))) == True{} : Bool}
+          {==}
+
+def Laws.trajectory_anomaly_denies_replication(alive, conf, taint, sug, ver_t, used, cap, priv, bi, bo, ppl, sem, persist, w_egress, clone, hitl):
+  match alive:
+    case False{}:
+      {==}
+    case True{}:
+      match conf:
+        case False{}:
+          {==}
+        case True{}:
+          %true_eq_or_true_r(taint || ppl) : {C.verdict_is_deny(C.gate_taint((_ || sem), C.eval_replication((_ || sem), persist, w_egress, clone, hitl))) == True{} : Bool}
+          {==}
+
+def Laws.unapproved_replication_latches_taint(conf, taint, sug, ver, used, cap, priv, bi, bo, ppl, traj, sem, w_egress, clone):
+  match taint:
+    case True{}:
+      {==}
+    case False{}:
+      {==}

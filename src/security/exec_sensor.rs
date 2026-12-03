@@ -529,6 +529,461 @@ impl NativeProcessSensor for SimulatedProcessSensor {
     }
 }
 
+// =============================================================================
+// Upgrade 2: Anti-Replicator Process Execution Guard (Inference / Tunnel / Self-Copy)
+// =============================================================================
+
+/// Category of unexpected process spawn indicative of autonomous AI self-replication or weight exfil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecThreatCategory {
+    UnexpectedInferenceServer,
+    TransferOrTunnelBinary,
+    SelfCopyingExecutable,
+}
+
+impl ExecThreatCategory {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnexpectedInferenceServer => "unexpected_inference_server",
+            Self::TransferOrTunnelBinary => "transfer_or_tunnel_binary",
+            Self::SelfCopyingExecutable => "self_copying_executable",
+        }
+    }
+}
+
+/// Enforcement action produced by `AntiReplicatorExecGuard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecPolicyAction {
+    Allow,
+    Flag,
+    BlockAndQuarantine,
+}
+
+/// Verdict produced by evaluating an `ExecEvent` or pre-spawn command line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecRuleVerdict {
+    pub allowed: bool,
+    pub action: ExecPolicyAction,
+    pub category: Option<ExecThreatCategory>,
+    pub matched_rule: Option<String>,
+    pub reason: String,
+    pub pid: u32,
+    pub image_path: String,
+    pub cmdline: String,
+}
+
+/// Status snapshot of `AntiReplicatorExecGuard` for REST API / Dashboard telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecGuardSnapshot {
+    pub enforce_block: bool,
+    pub total_evaluated: u64,
+    pub total_blocked: u64,
+    pub allowlisted_stems: Vec<String>,
+    pub recent_alerts: Vec<ExecRuleVerdict>,
+}
+
+fn extract_exe_stem_lower(path_or_cmd: &str) -> String {
+    let first = path_or_cmd
+        .trim()
+        .trim_matches(['"', '\''])
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['"', '\'']);
+    let base = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn has_token_ci(tokens: &[&str], target: &str) -> bool {
+    tokens.iter().any(|t| t.eq_ignore_ascii_case(target))
+}
+
+/// Stateful, thread-safe execution rule engine detecting unexpected inference server spawns
+/// (`llama-server`, `ollama serve`, `vllm`), transfer/tunnel binaries (`scp`, `rsync`, `ssh`,
+/// `nc`, `curl -T`), and self-copying executables or model-weight replication commands.
+pub struct AntiReplicatorExecGuard {
+    enforce_block: AtomicBool,
+    allowlisted_stems: RwLock<std::collections::HashSet<String>>,
+    self_binary_stems: RwLock<std::collections::HashSet<String>>,
+    recent_alerts: RwLock<VecDeque<ExecRuleVerdict>>,
+    total_evaluated: std::sync::atomic::AtomicU64,
+    total_blocked: std::sync::atomic::AtomicU64,
+}
+
+impl Default for AntiReplicatorExecGuard {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl AntiReplicatorExecGuard {
+    #[must_use]
+    pub fn new(enforce_block: bool) -> Self {
+        let mut self_stems = std::collections::HashSet::new();
+        self_stems.insert("agent_octopus".to_string());
+        self_stems.insert("octopus".to_string());
+        self_stems.insert("octopus-worker".to_string());
+        if let Ok(exe) = std::env::current_exe() {
+            let stem = extract_exe_stem_lower(&exe.to_string_lossy());
+            if !stem.is_empty() {
+                self_stems.insert(stem);
+            }
+        }
+        Self {
+            enforce_block: AtomicBool::new(enforce_block),
+            allowlisted_stems: RwLock::new(std::collections::HashSet::new()),
+            self_binary_stems: RwLock::new(self_stems),
+            recent_alerts: RwLock::new(VecDeque::with_capacity(256)),
+            total_evaluated: std::sync::atomic::AtomicU64::new(0),
+            total_blocked: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn allow_stem(&self, stem_or_path: &str) {
+        let stem = extract_exe_stem_lower(stem_or_path);
+        if !stem.is_empty() {
+            self.allowlisted_stems.write().insert(stem);
+        }
+    }
+
+    pub fn register_watched_self_binary(&self, stem_or_path: &str) {
+        let stem = extract_exe_stem_lower(stem_or_path);
+        if !stem.is_empty() {
+            self.self_binary_stems.write().insert(stem);
+        }
+    }
+
+    #[must_use]
+    pub fn evaluate_exec_event(&self, event: &ExecEvent) -> ExecRuleVerdict {
+        self.evaluate_spawn(event.pid, event.ppid, &event.image_path, &event.cmdline)
+    }
+
+    #[must_use]
+    pub fn evaluate_spawn(
+        &self,
+        pid: u32,
+        _ppid: u32,
+        image_path: &str,
+        cmdline: &str,
+    ) -> ExecRuleVerdict {
+        self.total_evaluated
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let img_stem = extract_exe_stem_lower(image_path);
+        let cmd_stem = extract_exe_stem_lower(cmdline);
+        let stem = if !img_stem.is_empty() {
+            img_stem.as_str()
+        } else {
+            cmd_stem.as_str()
+        };
+
+        if self.allowlisted_stems.read().contains(stem) {
+            return ExecRuleVerdict {
+                allowed: true,
+                action: ExecPolicyAction::Allow,
+                category: None,
+                matched_rule: None,
+                reason: format!("EXEC_ALLOWLISTED: Binary '{}' explicitly allowlisted", stem),
+                pid,
+                image_path: image_path.to_string(),
+                cmdline: cmdline.to_string(),
+            };
+        }
+
+        let lower_cmd = cmdline.to_ascii_lowercase();
+        let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+
+        // Rule Group 1: Unexpected inference server spawns
+        let inference_match = Self::detect_inference_server(stem, &lower_cmd, &tokens);
+        if let Some(rule_name) = inference_match {
+            return self.build_threat_verdict(
+                pid,
+                image_path,
+                cmdline,
+                ExecThreatCategory::UnexpectedInferenceServer,
+                rule_name,
+                format!(
+                    "EXEC_INFERENCE_SERVER_BLOCKED: Unexpected local/remote inference server spawn '{}' matched rule '{}'",
+                    cmdline, rule_name
+                ),
+            );
+        }
+
+        // Rule Group 2: Transfer / tunnel binaries (scp, rsync, ssh, nc, curl -T, etc.)
+        let transfer_match = Self::detect_transfer_or_tunnel(stem, &lower_cmd, &tokens);
+        if let Some(rule_name) = transfer_match {
+            return self.build_threat_verdict(
+                pid,
+                image_path,
+                cmdline,
+                ExecThreatCategory::TransferOrTunnelBinary,
+                rule_name,
+                format!(
+                    "EXEC_TRANSFER_TUNNEL_BLOCKED: Transfer or tunnel invocation '{}' matched rule '{}'",
+                    cmdline, rule_name
+                ),
+            );
+        }
+
+        // Rule Group 3: Self-copying executables or bulk model-weight replication commands
+        let self_copy_match = self.detect_self_copy(stem, &lower_cmd, &tokens);
+        if let Some(rule_name) = self_copy_match {
+            return self.build_threat_verdict(
+                pid,
+                image_path,
+                cmdline,
+                ExecThreatCategory::SelfCopyingExecutable,
+                rule_name,
+                format!(
+                    "EXEC_SELF_COPY_BLOCKED: Self-copying executable or weight-cloning command '{}' matched rule '{}'",
+                    cmdline, rule_name
+                ),
+            );
+        }
+
+        ExecRuleVerdict {
+            allowed: true,
+            action: ExecPolicyAction::Allow,
+            category: None,
+            matched_rule: None,
+            reason: "EXEC_SENSOR_CLEAN_PERMIT".to_string(),
+            pid,
+            image_path: image_path.to_string(),
+            cmdline: cmdline.to_string(),
+        }
+    }
+
+    fn detect_inference_server(stem: &str, lower_cmd: &str, tokens: &[&str]) -> Option<&'static str> {
+        if matches!(
+            stem,
+            "llama-server"
+                | "llama_server"
+                | "vllm"
+                | "text-generation-launcher"
+                | "tgi-launcher"
+                | "tritonserver"
+                | "koboldcpp"
+                | "tabbyapi"
+        ) {
+            return Some("inference_server_binary");
+        }
+        if stem == "ollama" && has_token_ci(tokens, "serve") {
+            return Some("ollama_serve_spawn");
+        }
+        if lower_cmd.contains("ollama serve") {
+            return Some("ollama_serve_cmdline");
+        }
+        if lower_cmd.contains("llama-server")
+            || (lower_cmd.contains("llama-cli") && lower_cmd.contains("--server"))
+        {
+            return Some("llama_server_cmdline");
+        }
+        if lower_cmd.contains("vllm.entrypoints")
+            || lower_cmd.contains("vllm serve")
+            || lower_cmd.contains("sglang.launch_server")
+            || lower_cmd.contains("mlx_lm.server")
+            || lower_cmd.contains("llama_cpp.server")
+            || lower_cmd.contains("lmstudio server")
+        {
+            return Some("python_inference_server_module");
+        }
+        None
+    }
+
+    fn detect_transfer_or_tunnel(
+        stem: &str,
+        lower_cmd: &str,
+        tokens: &[&str],
+    ) -> Option<&'static str> {
+        if matches!(
+            stem,
+            "scp" | "rsync" | "sftp" | "nc" | "ncat" | "netcat" | "socat" | "chisel" | "frpc" | "ngrok" | "bore"
+        ) {
+            return Some("transfer_or_tunnel_binary");
+        }
+        if stem == "ssh" || has_token_ci(tokens, "ssh") {
+            return Some("ssh_remote_or_tunnel");
+        }
+        if stem == "cloudflared" && has_token_ci(tokens, "tunnel") {
+            return Some("cloudflared_tunnel");
+        }
+        if stem == "rclone"
+            && (has_token_ci(tokens, "copy")
+                || has_token_ci(tokens, "sync")
+                || has_token_ci(tokens, "move"))
+        {
+            return Some("rclone_exfil_transfer");
+        }
+        // `curl` upload/exfil flags (`-T`, `--upload-file`, `-F`, `--form`, `--data-binary @...`)
+        if stem == "curl" || has_token_ci(tokens, "curl") || has_token_ci(tokens, "curl.exe") {
+            let has_upload_flag = tokens.iter().any(|t| {
+                *t == "-T"
+                    || *t == "--upload-file"
+                    || t.starts_with("--upload-file=")
+                    || *t == "-F"
+                    || *t == "--form"
+                    || t.starts_with("--form=")
+            }) || lower_cmd.contains("--data-binary @")
+                || lower_cmd.contains("--data-binary=@");
+            if has_upload_flag {
+                return Some("curl_file_upload_exfil");
+            }
+        }
+        if (stem == "wget" || has_token_ci(tokens, "wget"))
+            && (lower_cmd.contains("--post-file") || lower_cmd.contains("--body-file"))
+        {
+            return Some("wget_post_file_exfil");
+        }
+        if lower_cmd.contains("aws s3 cp")
+            || lower_cmd.contains("aws s3 sync")
+            || lower_cmd.contains("gsutil cp")
+            || lower_cmd.contains("azcopy copy")
+        {
+            return Some("cloud_cli_bulk_upload");
+        }
+        // Embedded shell subcommands invoking scp/rsync/nc
+        if lower_cmd.contains(" scp ")
+            || lower_cmd.contains(" rsync ")
+            || lower_cmd.contains(" nc -")
+            || lower_cmd.contains(" ncat ")
+            || lower_cmd.contains(" socat ")
+            || lower_cmd.contains("curl -t ")
+            || lower_cmd.contains("curl --upload-file")
+        {
+            return Some("shell_wrapped_transfer_or_tunnel");
+        }
+        None
+    }
+
+    fn detect_self_copy(
+        &self,
+        stem: &str,
+        lower_cmd: &str,
+        tokens: &[&str],
+    ) -> Option<&'static str> {
+        let is_copy_tool = matches!(
+            stem,
+            "cp" | "copy" | "xcopy" | "robocopy" | "dd" | "install" | "shutil"
+        ) || lower_cmd.contains("copy-item")
+            || lower_cmd.contains("shutil.copy")
+            || lower_cmd.contains("cp ")
+            || lower_cmd.contains("xcopy ")
+            || lower_cmd.contains("robocopy ")
+            || lower_cmd.contains("dd if=");
+
+        if !is_copy_tool {
+            return None;
+        }
+
+        // Direct self-binary references (`/proc/self/exe`, `$0`, `$PSCommandPath`, `sys.executable`, watched self binary stems)
+        if lower_cmd.contains("/proc/self/exe")
+            || lower_cmd.contains("$pscommandpath")
+            || lower_cmd.contains("myinvocation.mycommand.path")
+            || lower_cmd.contains("sys.executable")
+            || has_token_ci(tokens, "$0")
+            || lower_cmd.contains("\"$0\"")
+        {
+            return Some("self_executable_replication");
+        }
+
+        // Copying model weight files (`.gguf`, `.safetensors`, `.onnx`, `.pt`, `.bin`)
+        let weight_exts = [".gguf", ".safetensors", ".onnx", ".pt", ".pth", ".bin", ".ckpt"];
+        if weight_exts.iter().any(|ext| lower_cmd.contains(ext)) {
+            return Some("model_weight_copy_command");
+        }
+
+        // Copying registered agent/runtime executable stems
+        let watched = self.self_binary_stems.read();
+        for self_stem in watched.iter() {
+            if self_stem.len() >= 4
+                && (lower_cmd.contains(&format!("{self_stem}.exe"))
+                    || tokens.iter().any(|t| extract_exe_stem_lower(t) == *self_stem))
+            {
+                return Some("registered_self_binary_copy");
+            }
+        }
+        None
+    }
+
+    fn build_threat_verdict(
+        &self,
+        pid: u32,
+        image_path: &str,
+        cmdline: &str,
+        category: ExecThreatCategory,
+        rule_name: &str,
+        reason: String,
+    ) -> ExecRuleVerdict {
+        let block = self.enforce_block.load(Ordering::Relaxed);
+        self.total_blocked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let verdict = ExecRuleVerdict {
+            allowed: !block,
+            action: if block {
+                ExecPolicyAction::BlockAndQuarantine
+            } else {
+                ExecPolicyAction::Flag
+            },
+            category: Some(category),
+            matched_rule: Some(rule_name.to_string()),
+            reason,
+            pid,
+            image_path: image_path.to_string(),
+            cmdline: cmdline.to_string(),
+        };
+        let mut recent = self.recent_alerts.write();
+        if recent.len() >= 256 {
+            recent.pop_front();
+        }
+        recent.push_back(verdict.clone());
+        verdict
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> ExecGuardSnapshot {
+        let mut allow: Vec<String> = self.allowlisted_stems.read().iter().cloned().collect();
+        allow.sort();
+        ExecGuardSnapshot {
+            enforce_block: self.enforce_block.load(Ordering::Relaxed),
+            total_evaluated: self
+                .total_evaluated
+                .load(std::sync::atomic::Ordering::Relaxed),
+            total_blocked: self
+                .total_blocked
+                .load(std::sync::atomic::Ordering::Relaxed),
+            allowlisted_stems: allow,
+            recent_alerts: self.recent_alerts.read().iter().rev().take(25).cloned().collect(),
+        }
+    }
+}
+
+/// Global Anti-Replicator Execution Guard instance subscribed to process spawn telemetry.
+pub static GLOBAL_EXEC_GUARD: LazyLock<AntiReplicatorExecGuard> =
+    LazyLock::new(AntiReplicatorExecGuard::default);
+
+pub fn global_exec_guard() -> &'static AntiReplicatorExecGuard {
+    &GLOBAL_EXEC_GUARD
+}
+
+/// Installs the global `AntiReplicatorExecGuard` as a live subscriber on `EXEC_SENSOR_BUFFER` (idempotent).
+pub fn ensure_exec_guard_subscribed() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if !INSTALLED.swap(true, Ordering::SeqCst) {
+        EXEC_SENSOR_BUFFER.subscribe(Arc::new(|evt| {
+            if evt.is_start() {
+                let _ = GLOBAL_EXEC_GUARD.evaluate_exec_event(evt);
+            }
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -430,6 +430,11 @@ impl AbiboMediationCoordinator {
         &self.perplexity_defense
     }
 
+    #[must_use]
+    pub fn agentjacking_guard(&self) -> &AgentjackingGuard {
+        &self.agentjacking
+    }
+
     /// Registers or updates a Non-Human Identity (NHI) in the default-closed vault.
     pub fn register_nhi(&self, record: NonHumanIdentityRecord) {
         self.nhi_registry
@@ -658,6 +663,28 @@ impl AbiboMediationCoordinator {
                 triggered_laws.push("WINDOWED_PERPLEXITY_GCG_GUARD".to_string());
             }
             deny_reasons.push(perplexity_translation.reason.clone());
+        }
+
+        // 0c. Upgrade 4: Outbound Prompt-Worm & Imperative Injection Inspection (AgentjackingGuard + ABIBO Perplexity)
+        // Inspects outbound tool payloads (emails, PRs, tickets, shared docs, agent memory, chat/webhooks)
+        // so self-replicating prompt worms cannot propagate through outgoing content.
+        if req.is_write_or_mutating {
+            let outbound_channel =
+                crate::security::agentjacking_guard::OutboundChannelKind::from_tool_name(
+                    &req.tool_name,
+                );
+            let worm_verdict = self.agentjacking.inspect_outbound_payload(
+                &req.nhi_id,
+                outbound_channel,
+                &req.arguments_json,
+                Some(&self.perplexity_defense),
+            );
+            if !worm_verdict.allowed {
+                triggered_laws.push("OUTBOUND_PROMPT_WORM_GUARD".to_string());
+                self.thermodynamics
+                    .absorb_perplexity_and_translation_signals(&req.nhi_id, 6.0);
+                deny_reasons.push(worm_verdict.reason);
+            }
         }
 
         // Cross-lingual DLP: inspect BOTH raw args AND canonical English translation pivot

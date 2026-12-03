@@ -164,6 +164,10 @@ pub struct DlpBaggage {
     pub transform: Option<String>,
     pub rehydrated: Option<String>,
     pub custom: BTreeMap<String, String>,
+    #[serde(default)]
+    pub non_egressable: bool,
+    #[serde(default)]
+    pub non_egressable_kind: Option<String>,
 }
 
 impl DlpBaggage {
@@ -181,6 +185,30 @@ impl DlpBaggage {
             transform: None,
             rehydrated: None,
             custom: BTreeMap::new(),
+            non_egressable: false,
+            non_egressable_kind: None,
+        }
+    }
+
+    /// Constructs a non-egressable Crown Jewel quarantine baggage for model weights,
+    /// agent prompts/harnesses, or SSH/cloud credentials.
+    pub fn non_egressable(
+        kind: impl Into<String>,
+        source_sha256: impl Into<String>,
+    ) -> Self {
+        let k = kind.into();
+        let mut custom = BTreeMap::new();
+        custom.insert("non_egressable_kind".to_string(), k.clone());
+        Self {
+            classification: ClassificationLattice::CrownJewel,
+            policy: PolicyLattice::Quarantine,
+            tainted: true,
+            source_sha256: source_sha256.into(),
+            transform: None,
+            rehydrated: None,
+            custom,
+            non_egressable: true,
+            non_egressable_kind: Some(k),
         }
     }
 
@@ -193,6 +221,8 @@ impl DlpBaggage {
             transform: None,
             rehydrated: None,
             custom: BTreeMap::new(),
+            non_egressable: false,
+            non_egressable_kind: None,
         }
     }
 
@@ -201,6 +231,11 @@ impl DlpBaggage {
         let classification = self.classification.join(other.classification);
         let policy = self.policy.join(other.policy);
         let tainted = self.tainted || other.tainted;
+        let non_egressable = self.non_egressable || other.non_egressable;
+        let non_egressable_kind = self
+            .non_egressable_kind
+            .clone()
+            .or_else(|| other.non_egressable_kind.clone());
 
         let source_sha256 = if self.classification > other.classification {
             self.source_sha256.clone()
@@ -227,6 +262,8 @@ impl DlpBaggage {
             transform,
             rehydrated,
             custom,
+            non_egressable,
+            non_egressable_kind,
         }
     }
 }
@@ -340,6 +377,85 @@ impl DlpLineageEngine {
             .cloned()
     }
 
+    /// Automatically classifies `path` (model weights, agent prompts, SSH/cloud keys) and tags it
+    /// as non-egressable in both artifact and SHA-256 rehydration tables.
+    pub fn tag_non_egressable_path(
+        &self,
+        path: &str,
+        sha256_hex: &str,
+    ) -> Option<(ArtifactKey, DlpBaggage)> {
+        let kind = crate::security::file_lineage::classify_non_egressable_artifact(path)?;
+        let key = ArtifactKey::from_synthetic_path(path);
+        let baggage = DlpBaggage::non_egressable(kind.as_str(), sha256_hex);
+        self.tag_artifact(key, baggage.clone());
+        Some((key, baggage))
+    }
+
+    /// Denies untrusted child processes from reading non-egressable artifacts (model weights,
+    /// prompts/harnesses, SSH/cloud keys). Trusted reads still propagate taint monotonically.
+    pub fn check_child_read(
+        &self,
+        child_proc: ProcessInstanceKey,
+        art_key: ArtifactKey,
+        is_untrusted_child: bool,
+    ) -> (bool, String) {
+        let art_baggage = self
+            .artifact_taints
+            .read()
+            .unwrap()
+            .get(&art_key)
+            .cloned()
+            .unwrap_or_else(DlpBaggage::public_clean);
+
+        if is_untrusted_child && art_baggage.non_egressable {
+            let kind = art_baggage
+                .non_egressable_kind
+                .as_deref()
+                .unwrap_or("non_egressable_crown_jewel");
+            return (
+                false,
+                format!(
+                    "DLP_CHILD_READ_DENIED: Untrusted child process {} denied read of non-egressable {} artifact {}",
+                    child_proc, kind, art_key
+                ),
+            );
+        }
+
+        let _ = self.propagate_read(child_proc, art_key);
+        (true, "DLP_CHILD_READ_PERMIT".to_string())
+    }
+
+    /// Evaluates network egress with upload byte-size enforcement against non-egressable
+    /// model-weight/key tags and large outbound upload caps.
+    pub fn check_egress_with_size(
+        &self,
+        proc_key: ProcessInstanceKey,
+        destination: &str,
+        upload_bytes: u64,
+        max_allowed_bytes: u64,
+    ) -> (bool, Option<PolicyLattice>, String) {
+        let (base_ok, base_pol, base_reason) = self.check_egress(proc_key, destination);
+        if !base_ok {
+            return (false, base_pol, base_reason);
+        }
+        let cap = if max_allowed_bytes == 0 {
+            crate::security::file_lineage::DEFAULT_MAX_AGENT_UPLOAD_BYTES
+        } else {
+            max_allowed_bytes
+        };
+        if upload_bytes > cap {
+            return (
+                false,
+                Some(PolicyLattice::Block),
+                format!(
+                    "DLP_LARGE_UPLOAD_BLOCKED: Process {} upload to '{}' ({} bytes) exceeds cap ({} bytes)",
+                    proc_key, destination, upload_bytes, cap
+                ),
+            );
+        }
+        (true, base_pol, base_reason)
+    }
+
     /// Evaluates network egress against the process's active DLP lattice state.
     pub fn check_egress(
         &self,
@@ -354,7 +470,20 @@ impl DlpLineageEngine {
             .cloned()
             .unwrap_or_else(DlpBaggage::public_clean);
 
-        if baggage.classification.is_crown_jewel() && baggage.policy.is_enforced() {
+        if baggage.non_egressable {
+            let kind = baggage
+                .non_egressable_kind
+                .as_deref()
+                .unwrap_or("non_egressable_artifact");
+            (
+                false,
+                Some(PolicyLattice::Quarantine),
+                format!(
+                    "DLP_NON_EGRESSABLE_BLOCK: Blocked egress of non-egressable {} lineage (source: {})",
+                    kind, baggage.source_sha256
+                ),
+            )
+        } else if baggage.classification.is_crown_jewel() && baggage.policy.is_enforced() {
             (
                 false,
                 Some(baggage.policy),

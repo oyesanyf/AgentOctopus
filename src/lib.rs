@@ -438,3 +438,22 @@ pub use security::{
     open_and_lock_executable_for_cli, BinaryFormat, BinaryIntegrityVerdict, ByteCursor,
     PreSpawnReaPolicy, PreSpawnReaVerdict, ReaBinaryFact, ReteEngine,
 };
+pub use security::{
+    build_firecracker_config_json, build_gvisor_oci_spec, build_hyperv_isolation_spec,
+    build_windows_sandbox_wsb, classify_non_egressable_artifact,
+    collect_all_host_persistence_entries, ensure_exec_guard_subscribed, eval_replication,
+    global_exec_guard, global_lateral_movement_blocker, is_blocked_lateral_pivot_or_discovery_port,
+    is_cloud_metadata_or_link_local_ip, is_mdns_upnp_ssdp_multicast_ip, is_rfc1918_ip,
+    parse_ssh_authorized_keys_entries, probe_microvm_capabilities,
+    scan_sockets_for_lateral_movement, validate_microvm_l7_proxy_endpoint,
+    AgentEgressBudgetSummary, AntiReplicatorExecGuard, EgressBudgetVerdict, EphemeralScratchDisk,
+    ExecGuardSnapshot, ExecPolicyAction, ExecRuleVerdict, ExecThreatCategory,
+    LateralMovementBlocker, LateralMovementPolicy, LateralMovementStatusSnapshot,
+    LateralMovementVerdict, LateralProbeEvent, ListenSocketAlert, ListenSocketWatchdog,
+    ListenSocketWatchdogSnapshot, MicroVmBackend, MicroVmExecutionReport, MicroVmHostCapabilities,
+    MicroVmRunner, MicroVmSpec, MultiDayEgressBudgetConfig, MultiDayEgressBudgetSnapshot,
+    MultiDayEgressBudgetTracker, NonEgressableArtifactKind, NonEgressableVerdict,
+    OsLateralFirewallPlan, OutboundChannelKind, OutboundPromptWormVerdict, PersistenceDriftAlert,
+    PersistenceDriftKind, PersistenceDriftReport, PersistenceEntry, PersistenceSurfaceKind,
+    PersistenceWatchdog, PersistenceWatchdogSnapshot,
+};

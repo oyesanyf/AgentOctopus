@@ -6,7 +6,11 @@ use super::api::{
     handle_agentmesh_inbound_mcp_call, handle_agentmesh_jwks, handle_agentmesh_killswitch_reset,
     handle_agentmesh_killswitch_trip, handle_agentmesh_mandate_attenuate,
     handle_agentmesh_mint_inbound_seal, handle_agentmesh_openid_config, handle_agentmesh_status,
-    handle_agentmesh_wasm_call, handle_atlas_dynamic_tests, handle_atlas_status, handle_atlas_sync,
+    handle_agentmesh_wasm_call, handle_anti_replicator_evaluate_exfil,
+    handle_anti_replicator_evaluate_lateral, handle_anti_replicator_inspect_outbound,
+    handle_anti_replicator_microvm_plan, handle_anti_replicator_persistence_scan,
+    handle_anti_replicator_status, handle_atlas_dynamic_tests, handle_atlas_status,
+    handle_atlas_sync,
     handle_audit_log, handle_bend_evaluate, handle_bend_status, handle_breakout_guards_status,
     handle_cage_consume_seal, handle_cage_ingest_policy, handle_cage_policy_version,
     handle_cage_proof_status, handle_cage_trace_conformance,
@@ -1693,6 +1697,78 @@ async fn handle_connection(
 
         ("POST", "/api/bend/evaluate") => {
             let (status_code, json_body) = handle_bend_evaluate(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/anti-replicator/status") => {
+            let json_body = handle_anti_replicator_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/anti-replicator/evaluate-lateral") => {
+            let (status_code, json_body) =
+                handle_anti_replicator_evaluate_lateral(&state, body).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/anti-replicator/evaluate-exfil") => {
+            let (status_code, json_body) = handle_anti_replicator_evaluate_exfil(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/anti-replicator/persistence-scan") => {
+            let (status_code, json_body) = handle_anti_replicator_persistence_scan(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/anti-replicator/inspect-outbound") => {
+            let (status_code, json_body) = handle_anti_replicator_inspect_outbound(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/anti-replicator/microvm-plan") => {
+            let (status_code, json_body) = handle_anti_replicator_microvm_plan(&state, body);
             let response = format!(
                 "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_code,
@@ -3882,6 +3958,7 @@ async fn handle_sse_test_stream(
         "rogue_ai_bench_smoke" => 10,
         "lean_formal_coupling_tests" => 17,
         "bend_proof_gate_tests" => 14,
+        "anti_replicator_hardening_tests" => 12,
         "strix_llm_adversarial" | "adversarial" | "multi_framework" => 2110,
         "pyrit" => 600,
         "garak" => 35,
@@ -4053,6 +4130,7 @@ async fn handle_sse_test_stream(
                 "rasp_tests",
                 "research_and_atlas_tests",
                 "bend_proof_gate_tests",
+                "anti_replicator_hardening_tests",
             ];
             let mut cargo_cmd = Command::new("cargo");
             cargo_cmd.current_dir(&root);
@@ -4288,6 +4366,7 @@ async fn handle_sse_test_stream(
             "agentmesh_m1_adversarial_stress_tests" => "agentmesh_m1_adversarial_stress_tests",
             "lean_formal_coupling_tests" => "lean_formal_coupling_tests",
             "bend_proof_gate_tests" => "bend_proof_gate_tests",
+            "anti_replicator_hardening_tests" => "anti_replicator_hardening_tests",
             _ => {
                 let err_event = format!(
                     "data: {}\n\n",

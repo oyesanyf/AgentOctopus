@@ -10454,6 +10454,83 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
         .as_ref()
         .map(|g| Arc::new(LiveRuntimeMonitor::new(Arc::clone(g))));
 
+    // Optional Micro-VM Isolation Tier (`--sandbox microvm`): closes host-kernel 0-day risk
+    // with read-only rootfs, zero direct NIC, ephemeral scratch wiped on exit, and mandatory
+    // AgentOctopus L7 loopback proxy bridge.
+    if args.sandbox == SandboxMode::MicroVm {
+        let proxy = match start_loopback_proxy_with_monitor(
+            &policy,
+            args.json_output,
+            None,
+            runtime_monitor.clone(),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return emit_preflight_denial(&args, start, "microvm-proxy", e);
+            }
+        };
+        let mut spec = crate::security::microvm_runner::MicroVmSpec::default();
+        spec.l7_proxy_endpoint = format!("http://127.0.0.1:{}", proxy.port);
+        spec.command = args.command.clone();
+        spec.timeout_secs = args.timeout_secs.unwrap_or(120).clamp(1, 3600);
+        let dry_run = std::env::var("OCTOPUS_MICROVM_DRY_RUN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let res = crate::security::microvm_runner::MicroVmRunner::run(&spec, dry_run);
+        let events = proxy.events_snapshot();
+        proxy.shutdown().await;
+        return match res {
+            Ok(report) => {
+                if args.json_output {
+                    emit_json_summary(&JsonRunSummary {
+                        status: "ok".to_string(),
+                        exit_code: 0,
+                        timed_out: false,
+                        sandbox: args.sandbox.as_str().to_string(),
+                        backend: format!("microvm-{}", report.backend.as_str()),
+                        pid: None,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        stdout: report.generated_config_preview,
+                        stderr: String::new(),
+                        egress_events: events,
+                        diagnostic: Some(report.reason),
+                        virtual_patch_shield: Some(shield_active),
+                        sbom_guard: sbom_summary,
+                        runtime_guard: None,
+                    });
+                } else {
+                    println!("[octopus] MICROVM OK: {}", report.reason);
+                }
+                0
+            }
+            Err(msg) => {
+                if args.json_output {
+                    emit_json_summary(&JsonRunSummary {
+                        status: "microvm_error".to_string(),
+                        exit_code: EXIT_SANDBOX_FAILURE,
+                        timed_out: false,
+                        sandbox: args.sandbox.as_str().to_string(),
+                        backend: format!("microvm-{}", spec.backend.as_str()),
+                        pid: None,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        stdout: String::new(),
+                        stderr: msg.clone(),
+                        egress_events: events,
+                        diagnostic: Some(msg),
+                        virtual_patch_shield: Some(shield_active),
+                        sbom_guard: sbom_summary,
+                        runtime_guard: None,
+                    });
+                } else {
+                    eprintln!("[octopus] DENY microvm: {}", msg);
+                }
+                EXIT_SANDBOX_FAILURE
+            }
+        };
+    }
+
     #[cfg(windows)]
     let mut ac_profile: Option<crate::security::windows_sandbox::PreparedAppContainerProfile> =
         if args.sandbox.is_strict() {

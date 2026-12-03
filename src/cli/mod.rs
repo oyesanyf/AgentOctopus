@@ -19,6 +19,8 @@ pub enum SandboxMode {
     Strict,
     #[serde(rename = "wasm-strict")]
     WasmStrict,
+    #[serde(rename = "microvm")]
+    MicroVm,
 }
 
 impl SandboxMode {
@@ -27,11 +29,15 @@ impl SandboxMode {
             SandboxMode::Standard => "standard",
             SandboxMode::Strict => "strict",
             SandboxMode::WasmStrict => "wasm-strict",
+            SandboxMode::MicroVm => "microvm",
         }
     }
 
     pub fn is_strict(&self) -> bool {
-        matches!(self, SandboxMode::Strict | SandboxMode::WasmStrict)
+        matches!(
+            self,
+            SandboxMode::Strict | SandboxMode::WasmStrict | SandboxMode::MicroVm
+        )
     }
 }
 
@@ -341,8 +347,9 @@ fn parse_sandbox_mode(val: &str) -> Result<SandboxMode, String> {
         "standard" => Ok(SandboxMode::Standard),
         "strict" => Ok(SandboxMode::Strict),
         "wasm-strict" => Ok(SandboxMode::WasmStrict),
+        "microvm" | "micro-vm" => Ok(SandboxMode::MicroVm),
         other => Err(format!(
-            "invalid '--sandbox' value '{}': expected 'strict', 'standard', or 'wasm-strict'",
+            "invalid '--sandbox' value '{}': expected 'strict', 'standard', 'wasm-strict', or 'microvm'",
             other
         )),
     }

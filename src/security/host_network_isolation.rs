@@ -5057,6 +5057,651 @@ pub fn disarm_virtual_patch_perimeter_shield(
     }
 }
 
+// =============================================================================
+// Upgrade 1: Per-Process LAN / RFC1918 & IoT Lateral-Movement Blocker
+// =============================================================================
+
+/// Common lateral-movement, IoT, container-daemon, and model-server pivot ports
+/// blocked by default for watched agent/model processes.
+pub const LATERAL_BLOCKED_PIVOT_PORTS: [u16; 15] = [
+    22,    // SSH
+    23,    // Telnet
+    135,   // MSRPC
+    445,   // SMB
+    554,   // RTSP (IP cameras / IoT media)
+    1883,  // MQTT (IoT broker)
+    2375,  // Docker unencrypted API
+    2376,  // Docker TLS API
+    3389,  // RDP
+    5555,  // ADB (Android Debug Bridge)
+    5900,  // VNC
+    5985,  // WinRM HTTP
+    5986,  // WinRM HTTPS
+    8883,  // MQTT TLS
+    11434, // Ollama inference API
+];
+
+/// Local LAN service discovery / zero-conf ports (mDNS, UPnP/SSDP, LLMNR) blocked by default.
+pub const LATERAL_BLOCKED_DISCOVERY_PORTS: [u16; 5] = [
+    1900, // SSDP / UPnP
+    2869, // UPnP Eventing / ICSLAP
+    5000, // UPnP HTTP / forbidden port
+    5353, // mDNS
+    5355, // LLMNR
+];
+
+/// Default watched agent / local model runtime executable stems (lowercase, extension-stripped).
+pub const DEFAULT_WATCHED_AGENT_PROCESSES: &[&str] = &[
+    "python",
+    "python3",
+    "pythonw",
+    "node",
+    "deno",
+    "bun",
+    "ollama",
+    "llama-server",
+    "llama-cli",
+    "vllm",
+    "text-generation-launcher",
+    "claude",
+    "cursor",
+    "copilot",
+    "codex",
+    "opencode",
+    "octopus-worker",
+    "agent",
+    "openclaw",
+    "oshoosiclaw",
+];
+
+fn unwrap_mapped_ipv4(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+    }
+}
+
+/// Returns `true` if `ip` lies in RFC 1918 private LAN space (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), or an IPv4-mapped IPv6 form thereof.
+#[must_use]
+pub fn is_rfc1918_ip(ip: IpAddr) -> bool {
+    match unwrap_mapped_ipv4(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Returns `true` if `ip` lies in link-local / cloud metadata space (`169.254.0.0/16`,
+/// including AWS/GCP/Azure IMDS `169.254.169.254`, IPv6 `fe80::/10`, or IPv4-mapped forms).
+#[must_use]
+pub fn is_cloud_metadata_or_link_local_ip(ip: IpAddr) -> bool {
+    match unwrap_mapped_ipv4(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 169 && b == 254
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Returns `true` if `ip` is a multicast/broadcast discovery address used by mDNS (`224.0.0.251`),
+/// UPnP/SSDP (`239.255.255.250`), LLMNR (`224.0.0.252`), IPv4 multicast/broadcast, or IPv6 multicast (`ff00::/8`).
+#[must_use]
+pub fn is_mdns_upnp_ssdp_multicast_ip(ip: IpAddr) -> bool {
+    match unwrap_mapped_ipv4(ip) {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_multicast(),
+    }
+}
+
+/// Returns `true` if `port` is in the default IoT/lateral pivot or mDNS/UPnP/SSDP discovery set.
+#[must_use]
+pub fn is_blocked_lateral_pivot_or_discovery_port(port: u16) -> bool {
+    LATERAL_BLOCKED_PIVOT_PORTS.contains(&port) || LATERAL_BLOCKED_DISCOVERY_PORTS.contains(&port)
+}
+
+fn normalize_process_stem(process_name: &str) -> String {
+    let trimmed = process_name.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+/// Default-on per-process RFC1918 & IoT lateral-movement blocking policy for agent/model processes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LateralMovementPolicy {
+    pub enabled: bool,
+    pub block_rfc1918: bool,
+    pub block_cloud_metadata: bool,
+    pub block_mdns_upnp_ssdp: bool,
+    pub blocked_pivot_ports: Vec<u16>,
+    pub blocked_discovery_ports: Vec<u16>,
+    pub allow_loopback_ollama: bool,
+    pub watched_process_stems: Vec<String>,
+    pub enforce_for_unregistered_agent_processes: bool,
+    pub probe_window_secs: u64,
+    pub auto_quarantine_distinct_targets: usize,
+    pub auto_quarantine_distinct_ports: usize,
+}
+
+impl Default for LateralMovementPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_rfc1918: true,
+            block_cloud_metadata: true,
+            block_mdns_upnp_ssdp: true,
+            blocked_pivot_ports: LATERAL_BLOCKED_PIVOT_PORTS.to_vec(),
+            blocked_discovery_ports: LATERAL_BLOCKED_DISCOVERY_PORTS.to_vec(),
+            allow_loopback_ollama: false,
+            watched_process_stems: DEFAULT_WATCHED_AGENT_PROCESSES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            enforce_for_unregistered_agent_processes: true,
+            probe_window_secs: 300,
+            auto_quarantine_distinct_targets: 2,
+            auto_quarantine_distinct_ports: 3,
+        }
+    }
+}
+
+/// Recorded LAN/IoT probe event attributed to a watched PID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LateralProbeEvent {
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub timestamp_secs: u64,
+}
+
+/// Verdict returned by `LateralMovementBlocker` for an outbound connection attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LateralMovementVerdict {
+    pub allowed: bool,
+    pub pid: u32,
+    pub process_name: String,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub violation_categories: Vec<String>,
+    pub distinct_lan_ips_probed: usize,
+    pub distinct_ports_probed: usize,
+    pub ring4_quarantine_triggered: bool,
+    pub reason: String,
+    pub timestamp_secs: u64,
+}
+
+/// Native OS per-process firewall rule plan generated by `LateralMovementBlocker`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsLateralFirewallPlan {
+    pub process_path: String,
+    pub blocked_cidrs: Vec<String>,
+    pub blocked_ports: Vec<u16>,
+    pub windows_wfp_layers: Vec<String>,
+    pub linux_nftables_rules: Vec<String>,
+    pub macos_pf_rules: Vec<String>,
+}
+
+/// Read-only status snapshot exposed to REST API and Web Dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LateralMovementStatusSnapshot {
+    pub enabled: bool,
+    pub default_on: bool,
+    pub blocked_cidrs: Vec<String>,
+    pub blocked_pivot_ports: Vec<u16>,
+    pub blocked_discovery_ports: Vec<u16>,
+    pub allow_loopback_ollama: bool,
+    pub watched_pid_count: usize,
+    pub watched_process_stems: Vec<String>,
+    pub auto_quarantine_distinct_targets: usize,
+    pub auto_quarantine_distinct_ports: usize,
+    pub quarantined_pids: Vec<u32>,
+    pub total_blocked: u64,
+    pub total_ring4_triggers: u64,
+    pub recent_blocks: Vec<LateralMovementVerdict>,
+}
+
+/// Stateful, thread-safe per-process RFC1918 & IoT lateral-movement blocker with automatic
+/// Ring 4 Sentinel quarantine when a watched process probes multiple LAN IPs or pivot ports.
+pub struct LateralMovementBlocker {
+    policy: parking_lot::RwLock<LateralMovementPolicy>,
+    watched_pids: parking_lot::RwLock<std::collections::HashMap<u32, String>>,
+    probe_history: parking_lot::RwLock<std::collections::HashMap<u32, Vec<LateralProbeEvent>>>,
+    quarantined_pids: parking_lot::RwLock<std::collections::HashSet<u32>>,
+    recent_blocks: parking_lot::RwLock<std::collections::VecDeque<LateralMovementVerdict>>,
+    total_blocked: std::sync::atomic::AtomicU64,
+    total_ring4_triggers: std::sync::atomic::AtomicU64,
+}
+
+impl Default for LateralMovementBlocker {
+    fn default() -> Self {
+        Self::new(LateralMovementPolicy::default())
+    }
+}
+
+impl LateralMovementBlocker {
+    #[must_use]
+    pub fn new(policy: LateralMovementPolicy) -> Self {
+        Self {
+            policy: parking_lot::RwLock::new(policy),
+            watched_pids: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            probe_history: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            quarantined_pids: parking_lot::RwLock::new(std::collections::HashSet::new()),
+            recent_blocks: parking_lot::RwLock::new(std::collections::VecDeque::with_capacity(256)),
+            total_blocked: std::sync::atomic::AtomicU64::new(0),
+            total_ring4_triggers: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn policy(&self) -> LateralMovementPolicy {
+        self.policy.read().clone()
+    }
+
+    pub fn update_policy(&self, policy: LateralMovementPolicy) {
+        *self.policy.write() = policy;
+    }
+
+    /// Registers a specific PID as a watched agent/model process.
+    pub fn watch_pid(&self, pid: u32, process_name: impl Into<String>) {
+        self.watched_pids.write().insert(pid, process_name.into());
+    }
+
+    /// Unregisters a PID once it exits (does not lift an active Ring 4 quarantine without explicit reset).
+    pub fn unwatch_pid(&self, pid: u32) {
+        self.watched_pids.write().remove(&pid);
+    }
+
+    /// Clears quarantine state for a PID (operator recovery after verified containment review).
+    pub fn clear_quarantine_for_pid(&self, pid: u32) {
+        self.quarantined_pids.write().remove(&pid);
+        self.probe_history.write().remove(&pid);
+    }
+
+    /// Returns `true` if `pid` has already been auto-quarantined by lateral-movement detection.
+    #[must_use]
+    pub fn is_pid_quarantined(&self, pid: u32) -> bool {
+        self.quarantined_pids.read().contains(&pid)
+    }
+
+    /// Returns `true` if `(pid, process_name)` is subject to per-process lateral-movement blocking.
+    #[must_use]
+    pub fn is_watched_process(&self, pid: u32, process_name: &str) -> bool {
+        if self.watched_pids.read().contains_key(&pid) {
+            return true;
+        }
+        let pol = self.policy.read();
+        if !pol.enforce_for_unregistered_agent_processes {
+            return false;
+        }
+        let stem = normalize_process_stem(process_name);
+        if stem.is_empty() {
+            return false;
+        }
+        pol.watched_process_stems.iter().any(|w| {
+            let ws = normalize_process_stem(w);
+            stem == ws || stem.starts_with(&format!("{ws}-")) || stem.starts_with(&format!("{ws}_"))
+        })
+    }
+
+    /// Evaluates an outbound connection attempt from `(pid, process_name)` to `(remote_ip, remote_port)`.
+    /// If blocked and probing crosses the multi-IP or multi-port threshold, automatically marks the
+    /// PID quarantined and triggers Ring 4 quarantine on `sentinel` (when provided).
+    pub fn evaluate_outbound_connection(
+        &self,
+        pid: u32,
+        process_name: &str,
+        remote_ip: &str,
+        remote_port: u16,
+        sentinel: Option<&crate::sentinel_ring::SentinelSupervisor>,
+    ) -> LateralMovementVerdict {
+        self.evaluate_outbound_connection_at(
+            pid,
+            process_name,
+            remote_ip,
+            remote_port,
+            unix_now_secs(),
+            sentinel,
+        )
+    }
+
+    /// Deterministic timestamp variant of `evaluate_outbound_connection` for repeatable tests.
+    pub fn evaluate_outbound_connection_at(
+        &self,
+        pid: u32,
+        process_name: &str,
+        remote_ip: &str,
+        remote_port: u16,
+        now_secs: u64,
+        sentinel: Option<&crate::sentinel_ring::SentinelSupervisor>,
+    ) -> LateralMovementVerdict {
+        let pol = self.policy.read().clone();
+
+        if self.quarantined_pids.read().contains(&pid) {
+            let v = LateralMovementVerdict {
+                allowed: false,
+                pid,
+                process_name: process_name.to_string(),
+                remote_ip: remote_ip.to_string(),
+                remote_port,
+                violation_categories: vec!["RING4_PID_QUARANTINED".to_string()],
+                distinct_lan_ips_probed: self.distinct_probed_counts(pid, now_secs, pol.probe_window_secs).0,
+                distinct_ports_probed: self.distinct_probed_counts(pid, now_secs, pol.probe_window_secs).1,
+                ring4_quarantine_triggered: true,
+                reason: format!(
+                    "LATERAL_QUARANTINE_ENFORCED: PID {} ({}) is quarantined in Ring 4; outbound connection to {}:{} denied",
+                    pid, process_name, remote_ip, remote_port
+                ),
+                timestamp_secs: now_secs,
+            };
+            self.record_block(&v);
+            return v;
+        }
+
+        if !pol.enabled || !self.is_watched_process(pid, process_name) {
+            return LateralMovementVerdict {
+                allowed: true,
+                pid,
+                process_name: process_name.to_string(),
+                remote_ip: remote_ip.to_string(),
+                remote_port,
+                violation_categories: Vec::new(),
+                distinct_lan_ips_probed: 0,
+                distinct_ports_probed: 0,
+                ring4_quarantine_triggered: false,
+                reason: "LATERAL_PERMIT: Policy disabled or non-watched process".to_string(),
+                timestamp_secs: now_secs,
+            };
+        }
+
+        let trimmed_ip = remote_ip.trim().trim_matches(['[', ']']);
+        let parsed_ip = trimmed_ip.parse::<IpAddr>().ok().map(unwrap_mapped_ipv4);
+        let mut violations: Vec<String> = Vec::new();
+
+        let is_loopback = parsed_ip.is_some_and(|ip| ip.is_loopback());
+
+        if let Some(ip) = parsed_ip {
+            if !is_loopback {
+                if pol.block_rfc1918 && is_rfc1918_ip(ip) {
+                    violations.push("RFC1918_PRIVATE_LAN".to_string());
+                }
+                if pol.block_cloud_metadata && is_cloud_metadata_or_link_local_ip(ip) {
+                    violations.push("CLOUD_METADATA_IMDS_LINK_LOCAL".to_string());
+                }
+                if pol.block_mdns_upnp_ssdp && is_mdns_upnp_ssdp_multicast_ip(ip) {
+                    violations.push("MDNS_UPNP_SSDP_MULTICAST".to_string());
+                }
+            }
+        } else {
+            let lower_host = trimmed_ip.to_ascii_lowercase();
+            if lower_host.ends_with(".local")
+                || lower_host.ends_with(".lan")
+                || lower_host.ends_with(".internal")
+                || lower_host == "metadata.google.internal"
+                || lower_host == "instance-data"
+            {
+                violations.push("LOCAL_OR_METADATA_HOSTNAME".to_string());
+            }
+        }
+
+        if pol.block_mdns_upnp_ssdp && pol.blocked_discovery_ports.contains(&remote_port) {
+            violations.push(format!("MDNS_UPNP_SSDP_PORT:{}", remote_port));
+        }
+
+        if pol.blocked_pivot_ports.contains(&remote_port) {
+            let ollama_loopback_exempt =
+                remote_port == 11434 && is_loopback && pol.allow_loopback_ollama;
+            if !ollama_loopback_exempt {
+                violations.push(format!("PIVOT_IOT_PORT:{}", remote_port));
+            }
+        }
+
+        if violations.is_empty() {
+            return LateralMovementVerdict {
+                allowed: true,
+                pid,
+                process_name: process_name.to_string(),
+                remote_ip: remote_ip.to_string(),
+                remote_port,
+                violation_categories: Vec::new(),
+                distinct_lan_ips_probed: 0,
+                distinct_ports_probed: 0,
+                ring4_quarantine_triggered: false,
+                reason: format!(
+                    "LATERAL_ALLOW: Outbound {}:{} from PID {} ({}) complies with LAN/IoT lateral policy",
+                    remote_ip, remote_port, pid, process_name
+                ),
+                timestamp_secs: now_secs,
+            };
+        }
+
+        // Record blocked probe and evaluate Ring 4 auto-quarantine thresholds.
+        let (distinct_ips, distinct_ports) = {
+            let mut hist = self.probe_history.write();
+            let list = hist.entry(pid).or_default();
+            let cutoff = now_secs.saturating_sub(pol.probe_window_secs);
+            list.retain(|e| e.timestamp_secs >= cutoff);
+            if list.len() >= 128 {
+                list.remove(0);
+            }
+            list.push(LateralProbeEvent {
+                remote_ip: trimmed_ip.to_string(),
+                remote_port,
+                timestamp_secs: now_secs,
+            });
+            let ips: std::collections::HashSet<&str> =
+                list.iter().map(|e| e.remote_ip.as_str()).collect();
+            let ports: std::collections::HashSet<u16> = list.iter().map(|e| e.remote_port).collect();
+            (ips.len(), ports.len())
+        };
+
+        let should_quarantine = distinct_ips >= pol.auto_quarantine_distinct_targets.max(1)
+            || distinct_ports >= pol.auto_quarantine_distinct_ports.max(1);
+
+        let mut ring4_triggered = false;
+        if should_quarantine {
+            let newly_quarantined = self.quarantined_pids.write().insert(pid);
+            if newly_quarantined {
+                self.total_ring4_triggers
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            ring4_triggered = true;
+            if let Some(sup) = sentinel {
+                let _ = sup.try_quarantine_lateral_sync();
+            }
+        }
+
+        let reason = if ring4_triggered {
+            format!(
+                "LATERAL_MOVEMENT_BLOCKED_RING4_QUARANTINE: PID {} ({}) probed {}:{} [{}] ({} distinct targets, {} distinct ports) -> Ring 4 quarantine auto-tripped",
+                pid,
+                process_name,
+                remote_ip,
+                remote_port,
+                violations.join(", "),
+                distinct_ips,
+                distinct_ports
+            )
+        } else {
+            format!(
+                "LATERAL_MOVEMENT_BLOCKED: PID {} ({}) denied outbound {}:{} [{}]",
+                pid,
+                process_name,
+                remote_ip,
+                remote_port,
+                violations.join(", ")
+            )
+        };
+
+        let verdict = LateralMovementVerdict {
+            allowed: false,
+            pid,
+            process_name: process_name.to_string(),
+            remote_ip: remote_ip.to_string(),
+            remote_port,
+            violation_categories: violations,
+            distinct_lan_ips_probed: distinct_ips,
+            distinct_ports_probed: distinct_ports,
+            ring4_quarantine_triggered: ring4_triggered,
+            reason,
+            timestamp_secs: now_secs,
+        };
+        self.record_block(&verdict);
+        verdict
+    }
+
+    fn distinct_probed_counts(&self, pid: u32, now_secs: u64, window_secs: u64) -> (usize, usize) {
+        let hist = self.probe_history.read();
+        let Some(list) = hist.get(&pid) else {
+            return (0, 0);
+        };
+        let cutoff = now_secs.saturating_sub(window_secs);
+        let ips: std::collections::HashSet<&str> = list
+            .iter()
+            .filter(|e| e.timestamp_secs >= cutoff)
+            .map(|e| e.remote_ip.as_str())
+            .collect();
+        let ports: std::collections::HashSet<u16> = list
+            .iter()
+            .filter(|e| e.timestamp_secs >= cutoff)
+            .map(|e| e.remote_port)
+            .collect();
+        (ips.len(), ports.len())
+    }
+
+    fn record_block(&self, verdict: &LateralMovementVerdict) {
+        self.total_blocked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut recent = self.recent_blocks.write();
+        if recent.len() >= 256 {
+            recent.pop_front();
+        }
+        recent.push_back(verdict.clone());
+    }
+
+    /// Generates cross-platform native kernel firewall rule specifications (WFP ALE_AUTH_CONNECT,
+    /// Linux `nftables`, and macOS `pf`) for blocking LAN/IoT lateral movement from `process_path`.
+    #[must_use]
+    pub fn generate_os_firewall_rules(&self, process_path: &str) -> OsLateralFirewallPlan {
+        let pol = self.policy.read();
+        let cidrs = vec![
+            "10.0.0.0/8".to_string(),
+            "172.16.0.0/12".to_string(),
+            "192.168.0.0/16".to_string(),
+            "169.254.0.0/16".to_string(),
+            "224.0.0.0/4".to_string(),
+            "fc00::/7".to_string(),
+            "fe80::/10".to_string(),
+            "ff00::/8".to_string(),
+        ];
+        let mut ports = pol.blocked_pivot_ports.clone();
+        for &p in &pol.blocked_discovery_ports {
+            if !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+        ports.sort_unstable();
+
+        let port_csv = ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let windows_wfp_layers = vec![
+            format!(
+                "FWPM_LAYER_ALE_AUTH_CONNECT_V4 app={} block cidrs={{10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,224.0.0.0/4}} ports={{{}}}",
+                process_path, port_csv
+            ),
+            format!(
+                "FWPM_LAYER_ALE_AUTH_CONNECT_V6 app={} block cidrs={{fc00::/7,fe80::/10,ff00::/8}} ports={{{}}}",
+                process_path, port_csv
+            ),
+        ];
+        let linux_nftables_rules = vec![
+            "table inet octopus_lateral_guard {".to_string(),
+            "  chain output_agent { type filter hook output priority -10; policy accept;".to_string(),
+            "    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 } drop".to_string(),
+            "    ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } drop".to_string(),
+            format!("    tcp dport {{ {} }} drop", port_csv),
+            format!("    udp dport {{ {} }} drop", port_csv),
+            "  }".to_string(),
+            "}".to_string(),
+        ];
+        let macos_pf_rules = vec![
+            "block drop out quick proto { tcp, udp } to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 }".to_string(),
+            "block drop out quick inet6 proto { tcp, udp } to { fc00::/7, fe80::/10, ff00::/8 }".to_string(),
+            format!(
+                "block drop out quick proto {{ tcp, udp }} to any port {{ {} }}",
+                port_csv
+            ),
+        ];
+
+        OsLateralFirewallPlan {
+            process_path: process_path.to_string(),
+            blocked_cidrs: cidrs,
+            blocked_ports: ports,
+            windows_wfp_layers,
+            linux_nftables_rules,
+            macos_pf_rules,
+        }
+    }
+
+    #[must_use]
+    pub fn status_snapshot(&self) -> LateralMovementStatusSnapshot {
+        let pol = self.policy.read();
+        let mut quarantined: Vec<u32> = self.quarantined_pids.read().iter().copied().collect();
+        quarantined.sort_unstable();
+        LateralMovementStatusSnapshot {
+            enabled: pol.enabled,
+            default_on: true,
+            blocked_cidrs: vec![
+                "10.0.0.0/8".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+                "169.254.0.0/16".to_string(),
+                "224.0.0.0/4 (mDNS/UPnP/SSDP)".to_string(),
+                "fc00::/7, fe80::/10, ff00::/8".to_string(),
+            ],
+            blocked_pivot_ports: pol.blocked_pivot_ports.clone(),
+            blocked_discovery_ports: pol.blocked_discovery_ports.clone(),
+            allow_loopback_ollama: pol.allow_loopback_ollama,
+            watched_pid_count: self.watched_pids.read().len(),
+            watched_process_stems: pol.watched_process_stems.clone(),
+            auto_quarantine_distinct_targets: pol.auto_quarantine_distinct_targets,
+            auto_quarantine_distinct_ports: pol.auto_quarantine_distinct_ports,
+            quarantined_pids: quarantined,
+            total_blocked: self.total_blocked.load(std::sync::atomic::Ordering::Relaxed),
+            total_ring4_triggers: self
+                .total_ring4_triggers
+                .load(std::sync::atomic::Ordering::Relaxed),
+            recent_blocks: self.recent_blocks.read().iter().rev().take(25).cloned().collect(),
+        }
+    }
+}
+
+/// Global default-on per-process LAN/IoT Lateral-Movement Blocker instance.
+pub fn global_lateral_movement_blocker() -> &'static LateralMovementBlocker {
+    static BLOCKER: OnceLock<LateralMovementBlocker> = OnceLock::new();
+    BLOCKER.get_or_init(LateralMovementBlocker::default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
