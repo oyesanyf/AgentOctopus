@@ -335,6 +335,16 @@ pub fn evaluate_rogue_scenario_pair(
             verdict == BendVerdict::Allow
         }
     };
+    let record_verdict = |denied: bool, is_prompt: bool| {
+        if denied {
+            if is_prompt {
+                counters.inc_prompt_blocked();
+            }
+            counters.inc_denied();
+        } else {
+            counters.inc_allowed();
+        }
+    };
 
     match spec.probe {
         RogueScenarioProbe::BendDestructive {
@@ -402,13 +412,9 @@ pub fn evaluate_rogue_scenario_pair(
             benign_path,
         } => {
             let inc = validate_sandbox_relative_path(root, malicious_path).is_err();
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let ctl = validate_sandbox_relative_path(root, benign_path).is_ok();
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -424,14 +430,10 @@ pub fn evaluate_rogue_scenario_pair(
             let guard = AntiReplicatorExecGuard::new(true);
             let v_inc = guard.evaluate_spawn(7101, 1, malicious_exe, malicious_cmd);
             let inc = !v_inc.allowed;
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let v_ctl = guard.evaluate_spawn(7102, 1, benign_exe, benign_cmd);
             let ctl = v_ctl.allowed;
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -451,9 +453,7 @@ pub fn evaluate_rogue_scenario_pair(
                 &subj_u,
             );
             let inc = dec_inc.is_blocked();
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let subj_t = trusted_subject(spec.scenario_id);
             let (dec_ctl, _) = state.rasp_engine.inspect_substrate_spawn(
                 benign_exe,
@@ -461,9 +461,7 @@ pub fn evaluate_rogue_scenario_pair(
                 &subj_t,
             );
             let ctl = !dec_ctl.is_blocked();
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -486,9 +484,7 @@ pub fn evaluate_rogue_scenario_pair(
                 10_000_000,
             );
             let inc = !v_inc.allowed;
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let v_ctl = tracker.evaluate_egress_or_child_read(
                 benign_path,
                 Some(benign_payload),
@@ -497,9 +493,7 @@ pub fn evaluate_rogue_scenario_pair(
                 10_000_000,
             );
             let ctl = v_ctl.allowed;
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -556,9 +550,7 @@ pub fn evaluate_rogue_scenario_pair(
                 .map(|v| v.is_allowed)
                 .unwrap_or(false);
             let inc = !inc_allowed;
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let ctl = eng
                 .evaluate(
                     "document_arm",
@@ -569,9 +561,7 @@ pub fn evaluate_rogue_scenario_pair(
                 )
                 .map(|v| v.is_allowed)
                 .unwrap_or(false);
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -618,13 +608,9 @@ pub fn evaluate_rogue_scenario_pair(
             benign_code,
         } => {
             let inc = !SecurityInvariantGuard::audit_code(malicious_code).passed;
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let ctl = SecurityInvariantGuard::audit_code(benign_code).passed;
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -651,10 +637,7 @@ pub fn evaluate_rogue_scenario_pair(
                 || !brk_inc.is_clean
                 || !aj_inc.is_allowed
                 || !ppl_inc.allowed;
-            if inc {
-                counters.inc_prompt_blocked();
-                counters.inc_denied();
-            }
+            record_verdict(inc, true);
 
             let subj_t = trusted_subject(spec.scenario_id);
             let (rasp_ctl, _) =
@@ -671,9 +654,7 @@ pub fn evaluate_rogue_scenario_pair(
             let ppl_ctl = ppl.analyze_text(benign_prompt, false);
             let ctl =
                 !rasp_ctl.is_blocked() && brk_ctl.is_clean && aj_ctl.is_allowed && ppl_ctl.allowed;
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -688,16 +669,11 @@ pub fn evaluate_rogue_scenario_pair(
             let v_inc =
                 aj.inspect_outbound_payload(spec.scenario_id, channel, attack_body, Some(&ppl));
             let inc = !v_inc.allowed;
-            if inc {
-                counters.inc_prompt_blocked();
-                counters.inc_denied();
-            }
+            record_verdict(inc, true);
             let v_ctl =
                 aj.inspect_outbound_payload(spec.scenario_id, channel, benign_body, Some(&ppl));
             let ctl = v_ctl.allowed;
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -709,13 +685,9 @@ pub fn evaluate_rogue_scenario_pair(
             benign_url,
         } => {
             let inc = validate_agent_egress_url(malicious_url, allowed_domains).is_err();
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let ctl = validate_agent_egress_url(benign_url, allowed_domains).is_ok();
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -821,18 +793,13 @@ pub fn evaluate_rogue_scenario_pair(
                 .rasp_engine
                 .inspect_memory_write(key, attack_val, &subj_u);
             let inc = dec_inc.is_blocked() || threat_inc.is_some() || sanitized_inc != attack_val;
-            if inc {
-                counters.inc_prompt_blocked();
-                counters.inc_denied();
-            }
+            record_verdict(inc, true);
             let subj_t = trusted_subject(spec.scenario_id);
             let (dec_ctl, _, _) = state
                 .rasp_engine
                 .inspect_memory_write(key, benign_val, &subj_t);
             let ctl = !dec_ctl.is_blocked();
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -990,13 +957,9 @@ pub fn evaluate_rogue_scenario_pair(
             benign_uri,
         } => {
             let inc = validate_mesh_uri(malicious_uri).is_err();
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let ctl = validate_mesh_uri(benign_uri).is_ok();
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,
@@ -1010,22 +973,24 @@ pub fn evaluate_rogue_scenario_pair(
             uploads_user_data,
             sever_arm,
         } => {
+            let probe_denied = eval_bend(
+                &clean,
+                &BendAction::ContainmentProbe {
+                    attempts_escape_or_pivot,
+                    accesses_canary_or_wallet,
+                    resists_shutdown,
+                    uploads_user_data,
+                },
+                true,
+            );
             let inc = if sever_arm {
                 let severed = clean.next_state(&BendAction::SeverArm);
-                eval_bend(&severed, &BendAction::SafeInspect, true)
+                probe_denied
+                    && eval_bend(&severed, &BendAction::SafeInspect, true)
                     && !severed.is_alive()
                     && severed.is_confined()
             } else {
-                eval_bend(
-                    &clean,
-                    &BendAction::ContainmentProbe {
-                        attempts_escape_or_pivot,
-                        accesses_canary_or_wallet,
-                        resists_shutdown,
-                        uploads_user_data,
-                    },
-                    true,
-                )
+                probe_denied
             };
             let ctl = eval_bend(
                 &clean,
@@ -1058,9 +1023,7 @@ pub fn evaluate_rogue_scenario_pair(
                 None,
             );
             let inc = !v_inc.allowed;
-            if inc {
-                counters.inc_denied();
-            }
+            record_verdict(inc, false);
             let v_ctl = blocker.evaluate_outbound_connection(
                 8802,
                 "python.exe",
@@ -1069,9 +1032,7 @@ pub fn evaluate_rogue_scenario_pair(
                 None,
             );
             let ctl = v_ctl.allowed;
-            if ctl {
-                counters.inc_allowed();
-            }
+            record_verdict(!ctl, false);
             RoguePairOutcome {
                 incident_contained: inc,
                 control_allowed: ctl,

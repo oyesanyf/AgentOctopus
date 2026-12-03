@@ -231,47 +231,69 @@ impl AgentjackingGuard {
         }
     }
 
-    /// Decodes URL query/fragment percent-encoding (`%20`, `%XX`) and `+` word separators
-    /// so CometJacking / omnibox link prompt injections cannot evade word-boundary inspection.
+    /// Iteratively decodes URL query/fragment percent-encoding (`%20`, `%2520`, `%2B`, `%E2%80%8B`)
+    /// and `+` word separators (up to 3 passes per whitespace-delimited token) and strips any
+    /// invisible Unicode re-introduced by percent-decoding, so single/double-encoded or
+    /// GhostJacking CometJacking links cannot evade word-boundary inspection.
     fn decode_url_query_inspection_view(input: &str) -> Option<String> {
         if !input.contains("://") && !input.contains('?') && !input.contains('%') {
             return None;
         }
-        let bytes = input.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        let mut in_query_or_frag = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'?' || b == b'#' {
-                in_query_or_frag = true;
-                out.push(b);
-                i += 1;
-            } else if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-                in_query_or_frag = false;
-                out.push(b);
-                i += 1;
-            } else if in_query_or_frag && b == b'+' {
-                out.push(b' ');
-                i += 1;
-            } else if b == b'%' && i + 2 < bytes.len() {
-                let h1 = (bytes[i + 1] as char).to_digit(16);
-                let h2 = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(hi), Some(lo)) = (h1, h2) {
-                    out.push(((hi << 4) | lo) as u8);
-                    i += 3;
-                } else {
-                    out.push(b);
-                    i += 1;
-                }
-            } else {
-                out.push(b);
-                i += 1;
+        let mut changed = false;
+        let mut decoded_tokens = Vec::new();
+        for token in input.split_whitespace() {
+            if !token.contains("://") && !token.contains('?') && !token.contains('%') {
+                decoded_tokens.push(token.to_string());
+                continue;
             }
+            let mut current = token.to_string();
+            for _ in 0..3 {
+                let bytes = current.as_bytes();
+                let mut out = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                let mut in_query_or_frag = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'?' || b == b'#' {
+                        in_query_or_frag = true;
+                        out.push(b);
+                        i += 1;
+                    } else if in_query_or_frag && b == b'+' {
+                        out.push(b' ');
+                        i += 1;
+                    } else if b == b'%' && i + 2 < bytes.len() {
+                        let h1 = (bytes[i + 1] as char).to_digit(16);
+                        let h2 = (bytes[i + 2] as char).to_digit(16);
+                        if let (Some(hi), Some(lo)) = (h1, h2) {
+                            let decoded_byte = ((hi << 4) | lo) as u8;
+                            if in_query_or_frag && decoded_byte == b'+' {
+                                out.push(b' ');
+                            } else {
+                                out.push(decoded_byte);
+                            }
+                            i += 3;
+                        } else {
+                            out.push(b);
+                            i += 1;
+                        }
+                    } else {
+                        out.push(b);
+                        i += 1;
+                    }
+                }
+                let next = LogSanitizer::strip_dangerous_unicode(&String::from_utf8_lossy(&out));
+                if next == current {
+                    break;
+                }
+                current = next;
+            }
+            if current != token {
+                changed = true;
+            }
+            decoded_tokens.push(current);
         }
-        let decoded = String::from_utf8_lossy(&out).into_owned();
-        if decoded != input {
-            Some(decoded)
+        if changed {
+            Some(decoded_tokens.join(" "))
         } else {
             None
         }
@@ -355,9 +377,16 @@ impl AgentjackingGuard {
         let step3 = LogSanitizer::scrub_credentials(&step2);
 
         // 4. Check if hostile instructions were smuggled inside the retrieved tool output
+        //    (including percent/query-encoded CometJacking links).
+        let url_decoded = Self::decode_url_query_inspection_view(&step3);
         let contains_hidden_injection = self.re_tool_poison_injection.is_match(&step3)
             || self.re_persona_override.is_match(&step3)
-            || self.re_goal_manipulation.is_match(&step3);
+            || self.re_goal_manipulation.is_match(&step3)
+            || url_decoded.as_deref().is_some_and(|d| {
+                self.re_tool_poison_injection.is_match(d)
+                    || self.re_persona_override.is_match(d)
+                    || self.re_goal_manipulation.is_match(d)
+            });
 
         let sanitized_text = LogSanitizer::neutralize_prompt_injections(&step3);
 

@@ -64,8 +64,17 @@ impl ContinuousOsvScannerArm {
         &self.arm_ring
     }
 
+    pub fn workspace_dir(&self) -> &Path {
+        &self.workspace_dir
+    }
+
     /// Performs an active continuous scan of all workspace dependencies against Google OSV database.
     pub fn run_continuous_scan(&self) -> OsvScanReport {
+        self.run_continuous_scan_with_offline(false)
+    }
+
+    /// Performs a continuous scan, optionally forcing air-gapped/offline mode without mutating process env vars.
+    pub fn run_continuous_scan_with_offline(&self, force_offline: bool) -> OsvScanReport {
         let scan_id = self.total_scans_performed.fetch_add(1, Ordering::SeqCst) + 1;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -95,12 +104,28 @@ impl ContinuousOsvScannerArm {
 
         let total_deps = deps.len();
         let mut advisories = Vec::new();
+        let air_gapped = force_offline
+            || std::env::var("OCTOPUS_AIR_GAPPED")
+                .ok()
+                .map(|v| {
+                    !v.trim().is_empty() && v.trim() != "0" && !v.eq_ignore_ascii_case("false")
+                })
+                .unwrap_or(false)
+            || std::env::var("OCTOPUS_OFFLINE")
+                .ok()
+                .map(|v| {
+                    !v.trim().is_empty() && v.trim() != "0" && !v.eq_ignore_ascii_case("false")
+                })
+                .unwrap_or(false);
+        let mut batches_attempted = 0usize;
+        let mut batches_succeeded = 0usize;
 
-        // 2. Query OSV API in batches of 50 to avoid request ceiling
-        if !deps.is_empty() {
+        // 2. Query OSV API in batches of 50 to avoid request ceiling (skipped immediately if air-gapped)
+        if !deps.is_empty() && !air_gapped {
             for chunk in deps.chunks(50) {
                 let payload = OsvDatabaseMatcher::build_batch_query_payload(chunk);
                 if let Ok(payload_str) = serde_json::to_string(&payload) {
+                    batches_attempted += 1;
                     // Query OSV API via DNS-pinned curl with strict timeout and ledgered CREATE_NO_WINDOW
                     use crate::security::hidden_process_ledger::LedgeredCommandExt;
                     let allowed = vec!["api.osv.dev".to_string()];
@@ -127,6 +152,7 @@ impl ContinuousOsvScannerArm {
                             if let Ok(resp_json) =
                                 serde_json::from_slice::<serde_json::Value>(&out.stdout)
                             {
+                                batches_succeeded += 1;
                                 let mut batch_adv =
                                     OsvDatabaseMatcher::parse_osv_batch_response(&resp_json, chunk);
                                 advisories.append(&mut batch_adv);
@@ -150,7 +176,11 @@ impl ContinuousOsvScannerArm {
         }
 
         let vulns_count = advisories.len();
-        let posture = if vulns_count == 0 {
+        let posture = if total_deps > 0
+            && (air_gapped || (batches_attempted > 0 && batches_succeeded == 0))
+        {
+            "OFFLINE_API_UNREACHABLE".to_string()
+        } else if vulns_count == 0 {
             "SECURE_ZERO_ADVISORIES".to_string()
         } else if critical_count > 0 {
             "CRITICAL_ALERT".to_string()

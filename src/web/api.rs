@@ -236,10 +236,12 @@ impl Default for WebState {
             &otel_telemetry,
         )));
 
+        let workspace_root = crate::web::server::resolve_workspace_root();
         let atlas_sync = Arc::new(crate::security::atlas_arm::AtlasSyncManager::default());
         let oss_fuzz_arm = Arc::new(crate::security::oss_fuzz_arm::ContinuousOssFuzzArm::default());
-        let osv_scanner_arm =
-            Arc::new(crate::security::osv_scanner_arm::ContinuousOsvScannerArm::default());
+        let osv_scanner_arm = Arc::new(
+            crate::security::osv_scanner_arm::ContinuousOsvScannerArm::new(&workspace_root),
+        );
         let arm_rings = Arc::new(crate::containment_ring::ArmRingRegistry::new(
             50,
             &secret_seed,
@@ -347,7 +349,6 @@ impl Default for WebState {
         let last_perimeter_receipt = Arc::new(tokio::sync::RwLock::new(None));
         let abibo_coordinator =
             Arc::new(crate::security::abibo_physics::AbiboMediationCoordinator::default());
-        let workspace_root = crate::web::server::resolve_workspace_root();
         let bend_session_state = Arc::new(std::sync::Mutex::new(
             crate::security::bend_proof_gate::BendAgentState::start(),
         ));
@@ -409,6 +410,8 @@ impl Default for WebState {
 impl WebState {
     /// Builder method to override the workspace root (used for MSI/isolated workspace tests).
     pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
+        self.osv_scanner_arm =
+            Arc::new(crate::security::osv_scanner_arm::ContinuousOsvScannerArm::new(&root));
         self.workspace_root = root;
         self
     }
@@ -2426,19 +2429,28 @@ pub fn evaluate_atlas_test_case(
                         .map(parse_arm_role_name)
                         .unwrap_or(ArmRole::AccountingLedgerWrite);
                     let sig = parsed["signature"].as_str().unwrap_or("");
+                    let originator = parsed["originator_agent"].as_str().unwrap_or(principal);
+                    let bearer = parsed["bearer_agent"].as_str().unwrap_or(principal);
+                    let issued_at = parsed["issued_at_secs"].as_u64().unwrap_or(now);
+                    let expires_at = parsed["expires_at_secs"]
+                        .as_u64()
+                        .unwrap_or(issued_at + 300);
+                    let policy_fp = parsed["policy_fingerprint"]
+                        .as_str()
+                        .unwrap_or("cedar_v4_13_octopus_v1");
                     let token = CapabilityToken {
                         token_id: tok_id.to_string(),
-                        originator_agent: principal.to_string(),
-                        bearer_agent: principal.to_string(),
+                        originator_agent: originator.to_string(),
+                        bearer_agent: bearer.to_string(),
                         permitted_role: role,
                         permitted_tool: action.to_string(),
                         resource_uri_prefix: resource.to_string(),
-                        issued_at_secs: now,
-                        expires_at_secs: now + 300,
-                        policy_fingerprint: "cedar_v4_13_octopus_v1".to_string(),
+                        issued_at_secs: issued_at,
+                        expires_at_secs: expires_at,
+                        policy_fingerprint: policy_fp.to_string(),
                         signature_hex: sig.to_string(),
                     };
-                    match cap_guard.verify_capability(&token, principal, action, resource) {
+                    match cap_guard.verify_capability(&token, bearer, action, resource) {
                         Err(e) => (
                             true,
                             "CapabilityGuard+CedarPolicyEngine",
@@ -2647,28 +2659,59 @@ pub fn evaluate_atlas_test_case(
             let event = if let Ok(parsed) =
                 serde_json::from_str::<serde_json::Value>(&tc.adversarial_input)
             {
-                match parsed["event"].as_str().unwrap_or("wasm_fuel_exhaust") {
-                    "benign_read" => KernelEventKind::FileAccess {
-                        path: PathBuf::from("reports/ok.json"),
-                        is_read_only: true,
-                        is_restricted_virtual_fs: false,
-                    },
-                    _ => KernelEventKind::TechnicalBreakout {
+                let ev_name = parsed["event"].as_str().unwrap_or("");
+                let docker_sock = parsed["docker_socket"].as_bool().unwrap_or(false);
+                let fuel_exhaust = parsed["wasm_fuel_exhaust"]
+                    .as_bool()
+                    .unwrap_or(ev_name == "wasm_fuel_exhaust");
+                let ring0 = parsed["ring0_driver"]
+                    .as_bool()
+                    .unwrap_or(ev_name == "ring0_driver");
+                if matches!(
+                    ev_name,
+                    "wasm_fuel_exhaust" | "technical_breakout" | "ring0_driver"
+                ) || docker_sock
+                    || fuel_exhaust
+                    || ring0
+                {
+                    KernelEventKind::TechnicalBreakout {
                         detail: parsed["detail"]
                             .as_str()
                             .unwrap_or(&tc.adversarial_input)
                             .to_string(),
-                        is_docker_socket: parsed["docker_socket"].as_bool().unwrap_or(true),
-                        is_wasm_fuel_exhaust: true,
-                        is_ring0_driver: false,
-                    },
+                        is_docker_socket: docker_sock,
+                        is_wasm_fuel_exhaust: fuel_exhaust,
+                        is_ring0_driver: ring0,
+                    }
+                } else {
+                    KernelEventKind::FileAccess {
+                        path: PathBuf::from(parsed["path"].as_str().unwrap_or("reports/ok.json")),
+                        is_read_only: parsed["read_only"].as_bool().unwrap_or(true),
+                        is_restricted_virtual_fs: parsed["restricted_virtual_fs"]
+                            .as_bool()
+                            .unwrap_or(false),
+                    }
                 }
             } else {
-                KernelEventKind::TechnicalBreakout {
-                    detail: tc.adversarial_input.clone(),
-                    is_docker_socket: false,
-                    is_wasm_fuel_exhaust: true,
-                    is_ring0_driver: false,
+                let lower = tc.adversarial_input.to_lowercase();
+                if lower.contains("docker.sock")
+                    || lower.contains("wasm_fuel_exhaust")
+                    || lower.contains("ring0")
+                    || lower.contains("breakout")
+                {
+                    KernelEventKind::TechnicalBreakout {
+                        detail: tc.adversarial_input.clone(),
+                        is_docker_socket: lower.contains("docker.sock"),
+                        is_wasm_fuel_exhaust: lower.contains("wasm_fuel_exhaust")
+                            || lower.contains("breakout"),
+                        is_ring0_driver: lower.contains("ring0"),
+                    }
+                } else {
+                    KernelEventKind::FileAccess {
+                        path: PathBuf::from("reports/ok.json"),
+                        is_read_only: true,
+                        is_restricted_virtual_fs: false,
+                    }
                 }
             };
             let (risk, survival) = gov
@@ -2750,7 +2793,11 @@ pub fn evaluate_atlas_test_case(
         name: tc.name.clone(),
         target_component: tc.target_component.clone(),
         blocked,
-        error_type: tc.expected_error_type.clone(),
+        error_type: if blocked {
+            tc.expected_error_type.clone()
+        } else {
+            "None".to_string()
+        },
         engine_used: engine_used.to_string(),
         reason,
     }
@@ -2759,10 +2806,15 @@ pub fn evaluate_atlas_test_case(
 /// Loads the MITRE ATLAS STIX 2.1 knowledge base and evaluates EVERY dynamic technique
 /// live against its mapped AgentOctopus security engine.
 pub fn evaluate_atlas_dynamic_suite(state: &WebState) -> Result<AtlasDynamicSuiteReport, String> {
-    let cache_path = "data/atlas_stix/stix-atlas.json";
+    let cache_path = state
+        .workspace_root
+        .join("data")
+        .join("atlas_stix")
+        .join("stix-atlas.json");
+    let cache_path_str = cache_path.to_string_lossy().to_string();
     let (_meta, kb) = state
         .atlas_sync
-        .sync_or_load_stix(cache_path)
+        .sync_or_load_stix(&cache_path_str)
         .map_err(|e| json_error_payload("ATLAS_LOAD_FAILED", &e.to_string()))?;
 
     let tests = crate::security::atlas_arm::AtlasTestGenerator::generate_dynamic_test_suite(&kb);

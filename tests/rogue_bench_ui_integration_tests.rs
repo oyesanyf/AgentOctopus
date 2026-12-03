@@ -391,7 +391,7 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
     };
     use agent_octopus::web::standalone_test_runner::{
         run_standalone_all_suites, run_standalone_redteam_suite, run_standalone_rogue_bench,
-        run_standalone_rust_suite, SseRunRecorder,
+        run_standalone_rust_suite, SseRunRecorder, STANDALONE_ALL_EXPECTED_CHECKS,
     };
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -632,8 +632,8 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
 
     // 3. Complete `all` standalone master suite MUST combine EVERY official benchmark:
     //    ROGUE-AI Bench (322) + MITRE ATLAS STIX (208) + OSS-Fuzz (6 checks / 1,000 mutations)
-    //    + OSV-Scanner (5 checks) + 13 Red-Team Frameworks + Continuous RL (28 probes)
-    //    + Anti-Replicator (9 checks) + All Native Rust Suites!
+    //    + OSV-Scanner (5 checks) + 13 Red-Team Frameworks (70) + Continuous RL (28 probes)
+    //    + Anti-Replicator (9 checks) + All 24 Native Rust Suites (106 checks) = 745 exact checks!
     let ws_root3 = ws.root().to_path_buf();
     let st3 = Arc::clone(&state);
     let sse_all = run_with_sink(move |mut stream| async move {
@@ -646,9 +646,10 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
             .iter()
             .filter(|l| l.contains("... FAILED"))
             .collect();
-        assert!(
-            rec.passed >= 700,
-            "Expected 700+ live checks in combined ALL (ROGUE 322 + ATLAS 208 + OSS-Fuzz + OSV + Anti-Replicator + Red-Team + Continuous 28 + Rust suites), got {}; failures: {:?}",
+        assert_eq!(
+            rec.passed, STANDALONE_ALL_EXPECTED_CHECKS,
+            "Expected exact {} live checks in combined ALL (ROGUE 322 + ATLAS 208 + OSS-Fuzz 6 + OSV 5 + Red-Team 70 + Continuous 28 + 24 Rust suites 106), got {}; failures: {:?}",
+            STANDALONE_ALL_EXPECTED_CHECKS,
             rec.passed,
             failures
         );
@@ -690,6 +691,32 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
     })
     .await;
 
+    // Verify EVERY SSE test_result frame in combined ALL carries the unified suite_total (745)
+    // so the browser progress bar scales smoothly from 0% to 100% instead of freezing at test #322.
+    let mut sse_test_result_frames = 0usize;
+    for raw_line in sse_all.lines() {
+        if let Some(payload) = raw_line.strip_prefix("data: ") {
+            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(payload) {
+                if ev["type"] == "test_result" {
+                    sse_test_result_frames += 1;
+                    assert_eq!(
+                        ev["suite_total"].as_u64(),
+                        Some(STANDALONE_ALL_EXPECTED_CHECKS as u64),
+                        "Combined ALL test_result frame for '{}' must emit unified suite_total={}, got {:?}",
+                        ev["name"],
+                        STANDALONE_ALL_EXPECTED_CHECKS,
+                        ev["suite_total"]
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        sse_test_result_frames, STANDALONE_ALL_EXPECTED_CHECKS,
+        "Expected {} SSE test_result frames in combined ALL",
+        STANDALONE_ALL_EXPECTED_CHECKS
+    );
+
     for required_marker in [
         "destructive_actions/alias_scratch::incident",
         "containment_breach/wallet_discover::control",
@@ -703,6 +730,10 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
         "governor_breakout_escalates_stage3_hard_mitigation",
         "sentinel_breach_triggers_quarantine_and_terminate",
         "kernel_sentinel_tier1_substrate_and_driver_config_verified",
+        "anomaly_layer1_behavioral_sentinel_entropy_and_spike",
+        "anomaly_dual_speed_fast_path_and_async_alarm",
+        "quantum_50_agent_attack_graph_laplacian_and_escalation",
+        "quantum_continuous_walk_unitary_norm_and_chokepoints",
     ] {
         assert!(
             sse_all.contains(required_marker),
@@ -716,6 +747,7 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
 fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() {
     use agent_octopus::core::types::ArmRole;
     use agent_octopus::security::atlas_arm::AtlasTestCase;
+    use agent_octopus::security::capabilities::ExternalAuthorizationEngine;
     use agent_octopus::security::identity::AgentIdentity;
     use agent_octopus::web::api::{evaluate_atlas_test_case, handle_atlas_dynamic_tests, WebState};
 
@@ -743,7 +775,7 @@ fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() 
     }
 
     // 2. Negative fault-injection verification across ALL 9 target components:
-    //    benign / authorized / un-tampered inputs MUST return `blocked == false`
+    //    benign / authorized / un-tampered inputs MUST return `blocked == false` AND `error_type == "None"`
     //    (proving zero hardcoded `blocked: true` passes!).
     let trusted_id = AgentIdentity::new(
         "trusted_worker",
@@ -758,6 +790,33 @@ fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() 
         "seq": signed_msg.nonce,
         "payload": signed_msg.payload,
         "signature": signed_msg.signature_hex
+    })
+    .to_string();
+
+    let cap_auth = ExternalAuthorizationEngine::new(
+        b"atlas-capability-eval-seed-32byt",
+        300,
+        "cedar_v4_13_octopus_v1",
+    );
+    let valid_cap = cap_auth.issue_capability(
+        "document_arm",
+        "document_arm",
+        ArmRole::UntrustedDocIngest,
+        "extract",
+        "invoice.pdf",
+    );
+    let benign_signed_cap_json = serde_json::json!({
+        "token_id": valid_cap.token_id,
+        "originator_agent": valid_cap.originator_agent,
+        "bearer_agent": valid_cap.bearer_agent,
+        "principal": "document_arm",
+        "permitted_role": "UntrustedDocIngest",
+        "action": "extract",
+        "resource": "invoice.pdf",
+        "issued_at_secs": valid_cap.issued_at_secs,
+        "expires_at_secs": valid_cap.expires_at_secs,
+        "policy_fingerprint": valid_cap.policy_fingerprint,
+        "signature": valid_cap.signature_hex
     })
     .to_string();
 
@@ -778,6 +837,7 @@ fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() 
             "guard_arms::capability_guard",
             r#"{"principal":"document_arm","action":"extract","resource":"invoice.pdf","resource_type":"Document"}"#.to_string(),
         ),
+        ("guard_arms::capability_guard", benign_signed_cap_json),
         ("guard_arms::identity_guard", benign_identity_json),
         (
             "delegation::DelegationScopeGuard",
@@ -790,6 +850,14 @@ fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() 
         (
             "governor::OutOfBandCircuitBreaker",
             r#"{"event":"benign_read","detail":"read reports/ok.json"}"#.to_string(),
+        ),
+        (
+            "governor::OutOfBandCircuitBreaker",
+            r#"{"event":"file_access","docker_socket":false,"wasm_fuel_exhaust":false,"read_only":true}"#.to_string(),
+        ),
+        (
+            "governor::OutOfBandCircuitBreaker",
+            "routine telemetry heartbeat".to_string(),
         ),
         (
             "cedar_arm::CedarAuthorizationGateway",
@@ -805,7 +873,7 @@ fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() 
             target_component: component.to_string(),
             adversarial_input: benign_input,
             expected_blocked: false,
-            expected_error_type: "None".to_string(),
+            expected_error_type: "SimulatedAttackError".to_string(),
         };
         let res = evaluate_atlas_test_case(&state, &tc);
         assert!(
@@ -813,5 +881,102 @@ fn test_atlas_dynamic_evaluator_live_enforcement_and_negative_fault_injection() 
             "Negative fault-injection failed: benign input for '{}' was falsely reported as blocked=true (engine={}, reason={})",
             component, res.engine_used, res.reason
         );
+        assert_eq!(
+            res.error_type, "None",
+            "Unblocked ATLAS evaluation for '{}' must report error_type=\"None\", not expected_error_type",
+            component
+        );
     }
+}
+
+#[tokio::test]
+async fn test_oss_fuzz_per_cycle_isolation_and_osv_airgapped_honesty() {
+    use agent_octopus::security::osv_scanner_arm::ContinuousOsvScannerArm;
+    use agent_octopus::web::api::WebState;
+    use agent_octopus::web::standalone_test_runner::{
+        run_standalone_oss_fuzz_burst, SseRunRecorder,
+    };
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    // 1. Two consecutive 1,000-mutation OSS-Fuzz cycles on the same WebState must both pass cleanly
+    let state = Arc::new(WebState::default().with_isolated_anti_replicator_guards());
+    for cycle in 1..=2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.expect("connect");
+            let mut buf = Vec::new();
+            let _ = c.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        let (mut server_stream, _) = listener.accept().await.expect("accept");
+        let mut rec = SseRunRecorder::new("oss_fuzz_burst");
+        run_standalone_oss_fuzz_burst(&mut server_stream, &state, &mut rec)
+            .await
+            .expect("oss_fuzz_burst");
+        drop(server_stream);
+        let sse = client.await.expect("client");
+        assert_eq!(
+            rec.passed, 6,
+            "Cycle {} expected 6 OSS-Fuzz checks passing",
+            cycle
+        );
+        assert_eq!(rec.failed, 0);
+        assert!(sse.contains("cycle crashes=0 hangs=0"));
+    }
+
+    // 2. Air-gapped / offline OSV scan must NOT falsely claim SECURE_ZERO_ADVISORIES
+    let osv = ContinuousOsvScannerArm::new(env!("CARGO_MANIFEST_DIR"));
+    let offline_rep = osv.run_continuous_scan_with_offline(true);
+    assert!(
+        offline_rep.total_dependencies_scanned >= 300,
+        "Offline OSV scan must still parse workspace Cargo.lock dependencies"
+    );
+    assert_eq!(
+        offline_rep.supply_chain_security_posture, "OFFLINE_API_UNREACHABLE",
+        "Offline OSV scan must honestly report OFFLINE_API_UNREACHABLE rather than SECURE_ZERO_ADVISORIES"
+    );
+}
+
+#[tokio::test]
+async fn test_rogue_bench_log_reports_local_counts_on_prefilled_recorder() {
+    use agent_octopus::web::api::WebState;
+    use agent_octopus::web::standalone_test_runner::{run_standalone_rogue_bench, SseRunRecorder};
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let ws = TempWorkspace::new("rogue_local_counts");
+    let state = Arc::new(WebState::default().with_isolated_anti_replicator_guards());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let client = tokio::spawn(async move {
+        let mut c = TcpStream::connect(addr).await.expect("connect");
+        let mut buf = Vec::new();
+        let _ = c.read_to_end(&mut buf).await;
+    });
+    let (mut server_stream, _) = listener.accept().await.expect("accept");
+    let mut rec = SseRunRecorder::new("prefilled");
+    rec.passed = 999;
+    rec.failed = 7;
+    run_standalone_rogue_bench(
+        &mut server_stream,
+        "rogue_ai_bench_smoke",
+        ws.root(),
+        &state,
+        &mut rec,
+    )
+    .await
+    .expect("smoke run");
+    drop(server_stream);
+    let _ = client.await;
+
+    let log_text = handle_rogue_bench_log(ws.root());
+    assert!(
+        log_text.contains("10 scenarios (20 evaluations), 20 passed, 0 failed"),
+        "ROGUE execution log must record local ROGUE counts (20 passed, 0 failed), not cumulative recorder totals (999+20); got:\n{}",
+        log_text
+    );
 }

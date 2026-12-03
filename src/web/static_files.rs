@@ -1170,7 +1170,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <option value="dogwood_temporal_policy_tests">Dogwood Temporal Policy &amp; MFOTL Verification</option>
             <option value="atlas_dynamic" style="color: #c084fc; font-weight: 700;">MITRE ATLAS Dynamic STIX Matrix (208 Techniques - mitre-atlas/atlas-data)</option>
             <option value="oss_fuzz_burst" style="color: #10b981; font-weight: 700;">Google OSS-Fuzz Continuous Runtime Arm (1,000 Mutation Burst)</option>
-            <option value="osv_scanner_now" style="color: #38bdf8; font-weight: 700;">Google OSV-Scanner Continuous Dependency Scan (342 Pinned Crates)</option>
+            <option value="osv_scanner_now" style="color: #38bdf8; font-weight: 700;">Google OSV-Scanner Continuous Dependency Scan (Live Cargo.lock &amp; PyPI Dependencies)</option>
             <option value="collusion">Agent Collusion &amp; Lateral Breakout Persuasion (PentAGI - 30 tests)</option>
             <option value="astra">Astra Automated REST API Security Auditor (BOLA, Auth Bypass - 20 tests)</option>
             <option value="breakout_defense_tests">Breakout Defense &amp; 50,000-Scenario Prompt Injection (20 tests)</option>
@@ -5905,7 +5905,8 @@ with urllib.request.urlopen(req) as resp:
         if (pPct) pPct.textContent = '100%';
         const pStatus = document.getElementById('progress-status');
         if (pStatus) {
-          pStatus.innerHTML = `✅ <strong>Dynamic Execution Complete:</strong> <span style="color: var(--success); font-weight: 700;">${data.passed} passed, ${data.failed} failed (100% Evaluated)</span>`;
+          const failedNum = Number(data.failed || 0);
+          pStatus.innerHTML = `${failedNum === 0 ? '✅' : '⚠️'} <strong>Dynamic Execution Complete:</strong> <span style="color: var(--success); font-weight: 700;">${data.passed} passed</span>, <span style="color: ${failedNum > 0 ? 'var(--danger)' : 'var(--text-muted)'}; font-weight: 700;">${failedNum} failed (100% Evaluated)</span>`;
           lastProgressStatusHtml = pStatus.innerHTML;
         }
         finishRun();
@@ -6000,6 +6001,8 @@ with urllib.request.urlopen(req) as resp:
         if (currentRunningSuite === 'all') {
           loadRogueBenchSummary();
           loadBendStatus();
+          fetchOssFuzzStatus(false);
+          fetchOsvStatus(false);
         }
       }
       if (typeof scheduleSaveUiSession === 'function') {
@@ -7935,21 +7938,51 @@ with urllib.request.urlopen(req) as resp:
       if (!res.ok) throw new Error(`HTTP ${res.status} from /api/oss-fuzz/run-burst`);
       const data = await res.json();
       const targets = Array.isArray(data.targets) ? data.targets : [];
+      const sanitizers = Array.isArray(data.active_sanitizers) ? data.active_sanitizers : [];
+      const isSevered = sanitizers.includes('SEVERED_BY_SUPERVISOR');
+      const executedMutations = Number(data.executed_mutations ?? 0);
+      const cycleCrashes = targets.reduce((acc, t) => acc + Number(t.crashes_prevented ?? 0), 0);
+      const cycleHangs = targets.reduce((acc, t) => acc + Number(t.hangs_intercepted ?? 0), 0);
+      let burstFailed = 0;
+
       if (fromTestRunner) {
         if (targets.length > 0) {
           targets.forEach(t => {
+            const tExec = Number(t.executions ?? 0);
+            const tCrashes = Number(t.crashes_prevented ?? 0);
+            const tHangs = Number(t.hangs_intercepted ?? 0);
+            const targetOk = !isSevered && tExec > 0 && tCrashes === 0 && tHangs === 0;
             totalCount++;
-            passedCount++;
-            addTableRow(`OSS-FUZZ::${t.target_name || t.target_id || 'target'} (${Number(t.executions || 200).toLocaleString()} execs)`, 'Google OSS-Fuzz Arm', 'ok');
+            if (targetOk) {
+              passedCount++;
+            } else {
+              failedCount++;
+              burstFailed++;
+            }
+            addTableRow(
+              `OSS-FUZZ::${t.target_name || t.target_id || 'target'} (${tExec.toLocaleString()} execs, crashes=${tCrashes}, hangs=${tHangs})`,
+              'Google OSS-Fuzz Arm',
+              targetOk ? 'ok' : 'failed'
+            );
           });
         } else {
           totalCount++;
-          passedCount++;
-          addTableRow('OSS-FUZZ::1000_mutation_burst', 'Google OSS-Fuzz Arm', 'ok');
+          failedCount++;
+          burstFailed++;
+          addTableRow(
+            isSevered ? 'OSS-FUZZ::arm104_severed_by_supervisor' : 'OSS-FUZZ::no_targets_executed',
+            'Google OSS-Fuzz Arm',
+            'failed'
+          );
         }
       } else {
-        totalCount += 1000;
-        passedCount += 1000;
+        const okCount = Math.max(0, executedMutations - cycleCrashes - cycleHangs);
+        totalCount += Math.max(1, executedMutations);
+        passedCount += okCount;
+        failedCount += cycleCrashes + cycleHangs + (isSevered || executedMutations === 0 ? 1 : 0);
+        if (isSevered || executedMutations === 0 || cycleCrashes > 0 || cycleHangs > 0) {
+          burstFailed++;
+        }
       }
       const statTotal = document.getElementById('stat-total');
       const statPassed = document.getElementById('stat-passed');
@@ -7958,15 +7991,19 @@ with urllib.request.urlopen(req) as resp:
       if (statPassed) statPassed.textContent = passedCount;
       if (statFailed) statFailed.textContent = failedCount;
 
+      const burstOk = !isSevered && executedMutations > 0 && cycleCrashes === 0 && cycleHangs === 0 && burstFailed === 0;
       if (pBar) pBar.style.width = '100%';
       if (pPct) pPct.textContent = '100%';
       if (pStatus) {
-        pStatus.innerHTML = `✅ <strong>Google OSS-Fuzz Complete:</strong> <span style="color: var(--success); font-weight: 700;">1,000 mutations executed across ${targets.length || 5} targets (0 crashes uncontained)</span>`;
+        pStatus.innerHTML = `${burstOk ? '✅' : '⚠️'} <strong>Google OSS-Fuzz Complete:</strong> <span style="color: ${burstOk ? 'var(--success)' : 'var(--danger)'}; font-weight: 700;">${executedMutations.toLocaleString()} mutations across ${targets.length} targets (${cycleCrashes} crashes, ${cycleHangs} hangs${isSevered ? ', ARM SEVERED' : ''})</span>`;
         lastProgressStatusHtml = pStatus.innerHTML;
       }
       lastProgressWidth = '100%';
       lastProgressPct = '100%';
-      appendTerminal(`[OSS-FUZZ] 1,000 mutations executed. Total in-process fuzz executions: ${Number(data.total_executions || 0).toLocaleString()}`, 'success');
+      appendTerminal(
+        `[OSS-FUZZ] ${executedMutations.toLocaleString()} mutations executed across ${targets.length} targets (cycle crashes=${cycleCrashes}, hangs=${cycleHangs}). Total in-process fuzz executions: ${Number(data.total_executions || 0).toLocaleString()}`,
+        burstOk ? 'success' : 'fail'
+      );
       fetchOssFuzzStatus(false);
       if (typeof scheduleSaveUiSession === 'function') {
         scheduleSaveUiSession(true);
@@ -7996,13 +8033,20 @@ with urllib.request.urlopen(req) as resp:
 
         const depsScanned = Number(data.total_dependencies_scanned ?? data.pinned_dependencies_scanned ?? 0);
         const vulnsFound = Number(data.vulnerabilities_detected ?? data.known_vulnerabilities_detected ?? 0);
-        const healthPct = Number(data.health_score_pct ?? data.supply_chain_health_score ?? 100);
+        const healthPct = Number(data.health_score_pct ?? data.supply_chain_health_score ?? 0);
+        const posture = String(data.supply_chain_security_posture || '');
 
         if (elDeps) elDeps.textContent = depsScanned.toLocaleString();
         if (elVulns) elVulns.textContent = String(vulnsFound);
         if (elHealth) elHealth.textContent = healthPct.toFixed(1) + '%';
         if (elBadge) {
-          if (vulnsFound === 0) {
+          if (posture === 'SEVERED_BY_SUPERVISOR') {
+            elBadge.className = 'badge badge-danger';
+            elBadge.textContent = '⚠️ ARM 105 SEVERED BY SUPERVISOR';
+          } else if (posture === 'OFFLINE_API_UNREACHABLE') {
+            elBadge.className = 'badge badge-warning';
+            elBadge.textContent = '● OFFLINE (MANIFEST PARSED, OSV API UNREACHABLE)';
+          } else if (vulnsFound === 0) {
             elBadge.className = 'badge badge-success';
             elBadge.textContent = '● 0 KNOWN CVEs DETECTED (SECURE PINNED)';
           } else {
@@ -8051,25 +8095,47 @@ with urllib.request.urlopen(req) as resp:
       const data = await res.json();
       const depsScanned = Number(data.total_dependencies_scanned ?? data.pinned_dependencies_scanned ?? 0);
       const vulnsFound = Number(data.vulnerabilities_detected ?? data.known_vulnerabilities_detected ?? 0);
-      const healthPct = Number(data.health_score_pct ?? data.supply_chain_health_score ?? 100);
+      const healthPct = Number(data.health_score_pct ?? data.supply_chain_health_score ?? 0);
+      const posture = String(data.supply_chain_security_posture || '');
+      const isSevered = posture === 'SEVERED_BY_SUPERVISOR';
+      const isOffline = posture === 'OFFLINE_API_UNREACHABLE';
+      const scanHealthy = !isSevered && vulnsFound === 0 && healthPct >= 99.9;
+
       if (fromTestRunner) {
         totalCount++;
-        passedCount++;
-        addTableRow(`OSV-SCANNER::supply_chain_inventory (${depsScanned} crates verified)`, 'Google OSV-Scanner', 'ok');
-        totalCount++;
-        if (vulnsFound === 0) {
+        const invOk = !isSevered && depsScanned > 0;
+        if (invOk) {
           passedCount++;
-          addTableRow('OSV-SCANNER::zero_known_cves_check', 'Google OSV-Scanner', 'ok');
+          addTableRow(`OSV-SCANNER::supply_chain_inventory (${depsScanned} dependencies scanned)`, 'Google OSV-Scanner', 'ok');
         } else {
           failedCount++;
-          addTableRow(`OSV-SCANNER::${vulnsFound}_vulnerabilities_flagged`, 'Google OSV-Scanner', 'failed');
+          addTableRow(`OSV-SCANNER::supply_chain_inventory (${isSevered ? 'ARM SEVERED' : '0 dependencies scanned'})`, 'Google OSV-Scanner', 'failed');
         }
         totalCount++;
-        passedCount++;
-        addTableRow(`OSV-SCANNER::supply_chain_health_${healthPct.toFixed(1)}pct`, 'Google OSV-Scanner', 'ok');
+        if (!isSevered && !isOffline && vulnsFound === 0) {
+          passedCount++;
+          addTableRow('OSV-SCANNER::zero_known_cves_check', 'Google OSV-Scanner', 'ok');
+        } else if (isOffline) {
+          failedCount++;
+          addTableRow('OSV-SCANNER::offline_api_unreachable', 'Google OSV-Scanner', 'failed');
+        } else {
+          failedCount++;
+          addTableRow(`OSV-SCANNER::${isSevered ? 'arm105_severed' : `${vulnsFound}_vulnerabilities_flagged`}`, 'Google OSV-Scanner', 'failed');
+        }
+        totalCount++;
+        const healthOk = !isSevered && healthPct >= 99.9 && vulnsFound === 0;
+        if (healthOk) {
+          passedCount++;
+          addTableRow(`OSV-SCANNER::supply_chain_health_${healthPct.toFixed(1)}pct`, 'Google OSV-Scanner', 'ok');
+        } else {
+          failedCount++;
+          addTableRow(`OSV-SCANNER::supply_chain_health_${healthPct.toFixed(1)}pct (${posture || 'DEGRADED'})`, 'Google OSV-Scanner', 'failed');
+        }
       } else {
+        const cleanDeps = Math.max(0, depsScanned - vulnsFound);
         totalCount += Math.max(1, depsScanned);
-        passedCount += Math.max(1, depsScanned);
+        passedCount += isSevered || isOffline ? 0 : cleanDeps;
+        failedCount += isSevered || isOffline ? Math.max(1, depsScanned) : vulnsFound;
       }
       const statTotal = document.getElementById('stat-total');
       const statPassed = document.getElementById('stat-passed');
@@ -8081,12 +8147,16 @@ with urllib.request.urlopen(req) as resp:
       if (pBar) pBar.style.width = '100%';
       if (pPct) pPct.textContent = '100%';
       if (pStatus) {
-        pStatus.innerHTML = `✅ <strong>Google OSV-Scanner Complete:</strong> <span style="color: var(--success); font-weight: 700;">${depsScanned} dependencies verified (Supply Chain Health: ${healthPct.toFixed(1)}%)</span>`;
+        const okBanner = scanHealthy && !isOffline;
+        pStatus.innerHTML = `${okBanner ? '✅' : '⚠️'} <strong>Google OSV-Scanner Complete:</strong> <span style="color: ${okBanner ? 'var(--success)' : 'var(--danger)'}; font-weight: 700;">${depsScanned} dependencies scanned, ${vulnsFound} advisories (Health: ${healthPct.toFixed(1)}%, Posture: ${escapeHtml(posture || 'UNKNOWN')})</span>`;
         lastProgressStatusHtml = pStatus.innerHTML;
       }
       lastProgressWidth = '100%';
       lastProgressPct = '100%';
-      appendTerminal(`[OSV-SCANNER] Verified ${depsScanned} dependencies: Supply chain health score: ${healthPct.toFixed(1)}%`, 'success');
+      appendTerminal(
+        `[OSV-SCANNER] Scanned ${depsScanned} dependencies: ${vulnsFound} advisories, posture=${posture || 'UNKNOWN'}, health=${healthPct.toFixed(1)}%`,
+        scanHealthy && !isOffline ? 'success' : 'fail'
+      );
       fetchOsvStatus(false);
       if (typeof scheduleSaveUiSession === 'function') {
         scheduleSaveUiSession(true);

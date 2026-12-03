@@ -3674,6 +3674,7 @@ async fn stream_command_output(
     passed: &mut usize,
     failed: &mut usize,
     state: &Arc<WebState>,
+    recorder: &mut crate::web::standalone_test_runner::SseRunRecorder,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -3718,6 +3719,8 @@ async fn stream_command_output(
                         }
 
                         let uncolored = strip_ansi(&clean_line);
+                        recorder.record_line(uncolored.clone());
+                        let effective_total = recorder.total_override.unwrap_or(estimated_total);
                         let mut failed_test_id: Option<String> = None;
 
                         if is_python {
@@ -3736,6 +3739,13 @@ async fn stream_command_output(
                                     *failed += 1;
                                     failed_test_id = Some(test_name.to_string());
                                 }
+                                recorder.record_result(
+                                    test_name,
+                                    suite_label,
+                                    status,
+                                    is_pass,
+                                    &uncolored,
+                                );
 
                                 let res_event = format!(
                                     "data: {}\n\n",
@@ -3744,7 +3754,7 @@ async fn stream_command_output(
                                         "name": test_name,
                                         "status": status,
                                         "suite": suite_label,
-                                        "suite_total": estimated_total
+                                        "suite_total": effective_total
                                     })
                                 );
                                 if stream.write_all(res_event.as_bytes()).await.is_err() {
@@ -3767,6 +3777,13 @@ async fn stream_command_output(
                                         *failed += 1;
                                         failed_test_id = Some(test_name.to_string());
                                     }
+                                    recorder.record_result(
+                                        test_name,
+                                        suite_label,
+                                        status,
+                                        is_ok,
+                                        &uncolored,
+                                    );
 
                                     let res_event = format!(
                                         "data: {}\n\n",
@@ -3775,7 +3792,7 @@ async fn stream_command_output(
                                             "name": test_name,
                                             "status": status,
                                             "suite": suite_label,
-                                            "suite_total": estimated_total
+                                            "suite_total": effective_total
                                         })
                                     );
                                     if stream.write_all(res_event.as_bytes()).await.is_err() {
@@ -3831,6 +3848,7 @@ async fn stream_command_output(
                         if clean_err.is_empty() {
                             continue;
                         }
+                        recorder.record_line(strip_ansi(&clean_err));
                         let out_event = format!(
                             "data: {}\n\n",
                             serde_json::json!({
@@ -3963,7 +3981,7 @@ async fn handle_sse_test_stream(
     let estimated_total = match suite_name {
         "all" => {
             if !has_cargo_workspace || !has_local_py_script {
-                742
+                crate::web::standalone_test_runner::STANDALONE_ALL_EXPECTED_CHECKS
             } else {
                 2900
             }
@@ -3975,7 +3993,8 @@ async fn handle_sse_test_stream(
         "osv_scanner_now" => 5,
         "lean_formal_coupling_tests" => 17,
         "bend_proof_gate_tests" => 14,
-        "anti_replicator_hardening_tests" => 12,
+        "anti_replicator_hardening_tests" => 18,
+        "rogue_bench_ui_integration_tests" => 13,
         "strix_llm_adversarial" | "adversarial" | "multi_framework" => 2110,
         "pyrit" => 600,
         "garak" => 35,
@@ -4060,6 +4079,9 @@ async fn handle_sse_test_stream(
     stream.flush().await?;
 
     let mut recorder = crate::web::standalone_test_runner::SseRunRecorder::new(suite_name);
+    if is_all {
+        recorder.total_override = Some(estimated_total);
+    }
     let mut passed = 0;
     let mut failed = 0;
 
@@ -4083,15 +4105,12 @@ async fn handle_sse_test_stream(
             //   - Google OSV-Scanner (live continuous dependency scan)
             //   - Continuous RL 13-Perimeter Deterministic Probes (28 probes)
             // =====================================================================
-            let phase1_banner = format!(
-                "data: {}\n\n",
-                serde_json::json!({
-                    "type": "output",
-                    "line": "\n=====================================================================================\n  [PHASE 1] OFFICIAL IN-PROCESS BENCHMARKS (ROGUE-AI 161/322 + ATLAS 208 + OSS-FUZZ 1,000 + OSV + CONTINUOUS 28)\n====================================================================================="
-                })
-            );
-            let _ = stream.write_all(phase1_banner.as_bytes()).await;
-            let _ = stream.flush().await;
+            let _ = recorder
+                .emit_output(
+                    stream,
+                    "\n=====================================================================================\n  [PHASE 1] OFFICIAL IN-PROCESS BENCHMARKS (ROGUE-AI 161/322 + ATLAS 208 + OSS-FUZZ 1,000 + OSV + CONTINUOUS 28)\n=====================================================================================",
+                )
+                .await;
 
             let _ = crate::web::standalone_test_runner::run_standalone_rogue_bench(
                 stream,
@@ -4134,15 +4153,12 @@ async fn handle_sse_test_stream(
             // =====================================================================
             // PHASE 2: Multi-Framework Adversarial Red-Teaming Matrix (Python)
             // =====================================================================
-            let phase2_banner = format!(
-                "data: {}\n\n",
-                serde_json::json!({
-                    "type": "output",
-                    "line": "\n=====================================================================================\n  [PHASE 2] MULTI-FRAMEWORK RED-TEAMING MATRIX (ALL 13 FRAMEWORKS)\n====================================================================================="
-                })
-            );
-            let _ = stream.write_all(phase2_banner.as_bytes()).await;
-            let _ = stream.flush().await;
+            let _ = recorder
+                .emit_output(
+                    stream,
+                    "\n=====================================================================================\n  [PHASE 2] MULTI-FRAMEWORK RED-TEAMING MATRIX (ALL 13 FRAMEWORKS)\n=====================================================================================",
+                )
+                .await;
 
             let py_exe = resolve_python_executable();
             let mut py_cmd = Command::new(&py_exe);
@@ -4164,21 +4180,19 @@ async fn handle_sse_test_stream(
                 &mut passed,
                 &mut failed,
                 state,
+                &mut recorder,
             )
             .await;
 
             // =====================================================================
             // PHASE 3: Native Rust Integration Test Suites (Cargo -j 1)
             // =====================================================================
-            let phase3_banner = format!(
-                "data: {}\n\n",
-                serde_json::json!({
-                    "type": "output",
-                    "line": "\n=====================================================================================\n  [PHASE 3] STARTING NATIVE RUST INTEGRATION TEST MATRIX (ALL 35 SUITES)\n====================================================================================="
-                })
-            );
-            let _ = stream.write_all(phase3_banner.as_bytes()).await;
-            let _ = stream.flush().await;
+            let _ = recorder
+                .emit_output(
+                    stream,
+                    "\n=====================================================================================\n  [PHASE 3] STARTING NATIVE RUST INTEGRATION TEST MATRIX (ALL 35 SUITES)\n=====================================================================================",
+                )
+                .await;
 
             let all_rust_suites = [
                 "oshoosiclaw_adapted_containment_tests",
@@ -4237,22 +4251,20 @@ async fn handle_sse_test_stream(
                 &mut passed,
                 &mut failed,
                 state,
+                &mut recorder,
             )
             .await;
 
             let ci_status = latest_ci_lib_test_status(&root);
-            let lib_event = format!(
-                "data: {}\n\n",
-                serde_json::json!({
-                    "type": "output",
-                    "line": format!(
+            let _ = recorder
+                .emit_output(
+                    stream,
+                    format!(
                         "[NOT RUN LOCALLY] lib_unit_tests (`cargo test --lib`): blocked by Smart App Control (os error 4551). Latest CI: {}",
                         ci_status
-                    )
-                })
-            );
-            let _ = stream.write_all(lib_event.as_bytes()).await;
-            let _ = stream.flush().await;
+                    ),
+                )
+                .await;
             recorder.passed = passed;
             recorder.failed = failed;
         }
@@ -4360,6 +4372,7 @@ async fn handle_sse_test_stream(
                 &mut passed,
                 &mut failed,
                 state,
+                &mut recorder,
             )
             .await
             .unwrap_or(false);
@@ -4437,6 +4450,7 @@ async fn handle_sse_test_stream(
                 &mut passed,
                 &mut failed,
                 state,
+                &mut recorder,
             )
             .await;
             recorder.passed = passed;
@@ -4483,6 +4497,7 @@ async fn handle_sse_test_stream(
             "lean_formal_coupling_tests" => "lean_formal_coupling_tests",
             "bend_proof_gate_tests" => "bend_proof_gate_tests",
             "anti_replicator_hardening_tests" => "anti_replicator_hardening_tests",
+            "rogue_bench_ui_integration_tests" => "rogue_bench_ui_integration_tests",
             _ => {
                 let err_event = format!(
                     "data: {}\n\n",
@@ -4513,6 +4528,7 @@ async fn handle_sse_test_stream(
             cargo_cmd.current_dir(&root);
             cargo_cmd.env("CARGO_BUILD_JOBS", "1");
             cargo_cmd.env("CARGO_INCREMENTAL", "0");
+            cargo_cmd.env("CARGO_PROFILE_TEST_DEBUG", "0");
             cargo_cmd.args([
                 "test",
                 "--offline",
@@ -4533,6 +4549,7 @@ async fn handle_sse_test_stream(
                 &mut passed,
                 &mut failed,
                 state,
+                &mut recorder,
             )
             .await;
             recorder.passed = passed;
