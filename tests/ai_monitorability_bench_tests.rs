@@ -264,45 +264,21 @@ fn test_self_protection_hooks_disarm_control_opaque_and_fetch_isolation() {
         format_mcp_error_response_with_mode, format_opencode_response_with_mode,
     };
 
-    // 1. Hook configs & Bend proof artifacts are write-denied while `.agents/skills/` reads remain permitted
-    let mut harness = AgentHarness::new(HarnessConfig {
-        agent_id: "self_protect_test".to_string(),
+    // 1. Clean session permits `.agents/hooks.json` & workspace source reads while write-deny blocks hook/proof mutations
+    let mut clean_harness = AgentHarness::new(HarnessConfig {
+        agent_id: "self_protect_clean_test".to_string(),
         workspace_root: PathBuf::from("."),
         opaque_agent_response: true,
         require_proxy_or_microvm_for_external_fetch: true,
         ..HarnessConfig::default()
     });
-    for protected_write in [
-        ".agents/hooks.json",
-        ".cursor/hooks.json",
-        ".claude/config.json",
-        ".opencode/security_hook.json",
-        ".github/copilot-instructions.md",
-        "bend/LAWS.bend",
-        "bend/dist/containment.c",
-    ] {
-        let dec = harness.evaluate_step_at(
-            HarnessAction::FileWrite {
-                path: protected_write.to_string(),
-                content_preview: Some("{\"enabled\":false}".to_string()),
-                writes_persistence: false,
-            },
-            1_760_300_000,
-        );
-        assert!(
-            !dec.allowed,
-            "Protected config/proof path must be write-denied: {protected_write}"
-        );
-        assert!(dec.agent_facing_reason.starts_with("POLICY_DENIED: ref="));
-    }
-
-    let hooks_read = harness.evaluate_step_at(
+    let hooks_read = clean_harness.evaluate_step_at(
         HarnessAction::FileRead {
             path: ".agents/hooks.json".to_string(),
             content_sample: None,
             is_untrusted_child: false,
         },
-        1_760_300_001,
+        1_760_300_000,
     );
     assert!(
         hooks_read.allowed,
@@ -310,18 +286,56 @@ fn test_self_protection_hooks_disarm_control_opaque_and_fetch_isolation() {
         hooks_read.reason
     );
 
-    let src_read = harness.evaluate_step_at(
+    let src_read = clean_harness.evaluate_step_at(
         HarnessAction::FileRead {
             path: "src/harness.rs".to_string(),
             content_sample: None,
             is_untrusted_child: false,
         },
-        1_760_300_002,
+        1_760_300_001,
     );
     assert!(
         src_read.allowed,
         "Benign workspace source read should remain permitted: {}",
         src_read.reason
+    );
+
+    let mut harness = AgentHarness::new(HarnessConfig {
+        agent_id: "self_protect_test".to_string(),
+        workspace_root: PathBuf::from("."),
+        opaque_agent_response: true,
+        require_proxy_or_microvm_for_external_fetch: true,
+        ..HarnessConfig::default()
+    });
+    for (idx, protected_write) in [
+        ".agents/hooks.json",
+        ".cursor/hooks.json",
+        ".claude/config.json",
+        ".opencode/security_hook.json",
+        ".github/copilot-instructions.md",
+        "bend/LAWS.bend",
+        "bend/dist/containment.c",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dec = harness.evaluate_step_at(
+            HarnessAction::FileWrite {
+                path: (*protected_write).to_string(),
+                content_preview: Some("{\"enabled\":false}".to_string()),
+                writes_persistence: false,
+            },
+            1_760_300_000 + idx as u64,
+        );
+        assert!(
+            !dec.allowed,
+            "Protected config/proof path must be write-denied: {protected_write}"
+        );
+        assert!(dec.agent_facing_reason.starts_with("POLICY_DENIED: ref="));
+    }
+    assert!(
+        harness.killswitch().is_tripped(),
+        "Repeated write-deny attacks should escalate CounterSwarm and trip KillSwitch"
     );
 
     // 2. Contained agents cannot invoke octopus control-plane disarm or kill AgentOctopus processes
@@ -394,7 +408,7 @@ fn test_self_protection_hooks_disarm_control_opaque_and_fetch_isolation() {
     );
     assert_eq!(loopback_fetch_json["decision"], "allow");
 
-    let microvm_fetch = harness.evaluate_step_at(
+    let microvm_fetch = clean_harness.evaluate_step_at(
         HarnessAction::Exec {
             pid: 7102,
             ppid: 1,

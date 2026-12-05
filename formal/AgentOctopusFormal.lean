@@ -12,4 +12,5 @@ import AgentOctopusFormal.AbiboPhysicsGateway
 import AgentOctopusFormal.RtAspAndCredentialMasking
 import AgentOctopusFormal.PreExecReaAndLatentShield
 import AgentOctopusFormal.MerkleAuditLog
+import AgentOctopusFormal.CounterSwarmMathDefense
 import AgentOctopusFormal.NoBreachNoBreakout

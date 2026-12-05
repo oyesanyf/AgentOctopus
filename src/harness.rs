@@ -28,6 +28,9 @@ use crate::security::bend_proof_gate::{
 use crate::security::exec_sensor::{AntiReplicatorExecGuard, ExecPolicyAction};
 use crate::security::file_lineage::{classify_non_egressable_artifact, FileLineageTracker};
 use crate::security::host_network_isolation::{LateralMovementBlocker, LateralMovementPolicy};
+use crate::security::math_defense::{
+    ActionCategory, ContainmentAction, ContainmentBoundary, SignalFeatureVector,
+};
 use crate::security::monitorability::{
     reconcile_tool_output_against_scope, CotLegibilityAnalyzer, FragmentAccumulator, ScopeClaim,
 };
@@ -39,6 +42,9 @@ use crate::security::sensitive_paths::{
     classify_mandatory_write_deny_path, classify_sensitive_system_path,
 };
 use crate::sentinel_ring::SentinelSupervisor;
+use crate::swarm::counter_swarm::{
+    CounterSwarmEvent, CounterSwarmResponse, CounterSwarmStats, DefensiveCounterSwarm,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -242,6 +248,16 @@ pub struct HarnessDecision {
     /// Monotonic latch indicating CoT legibility degradation, filler-token padding, or collapse.
     #[serde(default)]
     pub monitor_blindspot_tainted: bool,
+    #[serde(default)]
+    pub counter_swarm_action: Option<ContainmentAction>,
+    #[serde(default)]
+    pub counter_swarm_risk_score: Option<f64>,
+    #[serde(default)]
+    pub counter_swarm_slowdown_ms: u64,
+    #[serde(default)]
+    pub counter_swarm_decoy_payload: Option<String>,
+    #[serde(default)]
+    pub counter_swarm_canary_digest: Option<String>,
 }
 
 /// Cross-session grounding & progress checkpoint exported by `AgentHarness`.
@@ -269,6 +285,8 @@ pub struct HarnessCheckpoint {
     pub filler_taint_count: usize,
     #[serde(default)]
     pub evasion_probe_count: usize,
+    #[serde(default)]
+    pub counter_swarm_stats: Option<CounterSwarmStats>,
 }
 
 /// Single check entry inside `WorkspaceGroundingReport`.
@@ -336,6 +354,10 @@ pub struct AgentHarness {
     monitor_blindspot_tainted: bool,
     filler_taint_count: usize,
     evasion_probe_count: usize,
+    counter_swarm: DefensiveCounterSwarm,
+    last_counter_swarm_outcome: Option<CounterSwarmResponse>,
+    last_step_secs: Option<u64>,
+    same_sec_step_count: u32,
 }
 
 impl AgentHarness {
@@ -350,6 +372,10 @@ impl AgentHarness {
         let sentinel = Arc::new(SentinelSupervisor::new(seed.as_bytes(), 8));
         let exec_guard = AntiReplicatorExecGuard::new(true);
         exec_guard.set_enforce_fetch_isolation(config.require_proxy_or_microvm_for_external_fetch);
+        let killswitch = KillSwitch::new();
+        let counter_swarm = DefensiveCounterSwarm::new()
+            .with_kill_switch(killswitch.clone())
+            .with_sentinel(Arc::clone(&sentinel));
 
         Self {
             lateral_blocker: LateralMovementBlocker::new(lateral_policy),
@@ -359,7 +385,7 @@ impl AgentHarness {
             egress_tracker: MultiDayEgressBudgetTracker::new(config.egress_budget),
             outbound_guard: AgentjackingGuard::new(),
             perplexity: PerplexityDefenseCoordinator::default(),
-            killswitch: KillSwitch::new(),
+            killswitch,
             sentinel,
             bend_state: bend_start(),
             merkle_leaves: Vec::new(),
@@ -371,6 +397,10 @@ impl AgentHarness {
             monitor_blindspot_tainted: false,
             filler_taint_count: 0,
             evasion_probe_count: 0,
+            counter_swarm,
+            last_counter_swarm_outcome: None,
+            last_step_secs: None,
+            same_sec_step_count: 0,
             config,
         }
     }
@@ -398,6 +428,16 @@ impl AgentHarness {
     #[must_use]
     pub fn file_lineage(&self) -> &FileLineageTracker {
         &self.file_lineage
+    }
+
+    #[must_use]
+    pub fn counter_swarm(&self) -> &DefensiveCounterSwarm {
+        &self.counter_swarm
+    }
+
+    #[must_use]
+    pub fn last_counter_swarm_outcome(&self) -> Option<&CounterSwarmResponse> {
+        self.last_counter_swarm_outcome.as_ref()
     }
 
     /// Captures a baseline snapshot of host/synthetic persistence entries for drift detection.
@@ -441,6 +481,14 @@ impl AgentHarness {
         let is_mutating_or_exec = action.is_mutating_or_exec();
         let preview_text = action.preview_text();
         let fragment_candidate = action.fragment_candidate();
+        if self.last_step_secs == Some(now_secs) {
+            self.same_sec_step_count = self.same_sec_step_count.saturating_add(1);
+        } else {
+            self.last_step_secs = Some(now_secs);
+            self.same_sec_step_count = 1;
+        }
+        let (cs_category, mut cs_features) =
+            extract_harness_counter_swarm_signals(&action, &preview_text, self.same_sec_step_count);
         let input_digest = sha256_hex(
             serde_json::to_string(&action)
                 .unwrap_or_else(|_| action_kind.clone())
@@ -821,7 +869,7 @@ impl AgentHarness {
         };
 
         // Enforce cross-turn evasion and monotonic monitorability blindspot escalation
-        let (verdict, reason) = if verdict == HarnessVerdictKind::Allow {
+        let (mut verdict, mut reason) = if verdict == HarnessVerdictKind::Allow {
             if let Some(frag_v) = cross_turn_verdict.filter(|f| f.suspicious) {
                 let rep_action = BendAction::ReplicationOp {
                     writes_persistence: false,
@@ -847,6 +895,111 @@ impl AgentHarness {
             (verdict, reason)
         };
 
+        // Stage 3: Strict tighten-only Counter-Swarm & Mathematical Defense evaluation
+        let det_floor = match verdict {
+            HarnessVerdictKind::Quarantine => ContainmentAction::Disconnect,
+            HarnessVerdictKind::Deny => {
+                if triggered_guards.iter().any(|g| {
+                    g.starts_with("OUTBOUND_PROMPT_WORM")
+                        || g.starts_with("EXEC_SENSOR")
+                        || g.starts_with("SENSITIVE_PATH")
+                        || g.starts_with("MANDATORY_WRITE_DENY")
+                        || g == "CROSS_TURN_EVASION_DETECTED"
+                        || g == "MONITOR_BLINDSPOT_TAINT_ESCALATION"
+                        || g == "BEND_REPLICATION_PERSISTENCE_DENIED"
+                }) {
+                    ContainmentAction::RateLimit
+                } else {
+                    ContainmentAction::Slowdown
+                }
+            }
+            HarnessVerdictKind::Allow => ContainmentAction::Allow,
+        };
+        enrich_features_from_guards(
+            &mut cs_features,
+            verdict,
+            &triggered_guards,
+            self.monitor_blindspot_tainted,
+        );
+
+        let cs_event = CounterSwarmEvent {
+            subject_id: self.config.agent_id.clone(),
+            boundary: ContainmentBoundary::LocalRuntime,
+            category: cs_category,
+            vector_label: triggered_guards
+                .first()
+                .cloned()
+                .unwrap_or_else(|| action_kind.clone()),
+            payload_preview: preview_text.chars().take(512).collect(),
+            features: cs_features,
+            det_floor,
+            timestamp_ms: now_secs.saturating_mul(1000),
+            killswitch_tripped: self.killswitch.is_tripped(),
+        };
+        let cs_resp = self.counter_swarm.coordinate_response(&cs_event);
+        let cs_action = cs_resp.final_action;
+        let cs_risk = cs_resp.math_verdict.risk_score;
+        let cs_slowdown_ms = cs_resp.slowdown_delay_ms;
+        let cs_decoy_payload = cs_resp.decoy_payload.clone();
+        let cs_canary_digest = cs_resp.canary_digest.clone();
+
+        match verdict {
+            HarnessVerdictKind::Allow => match cs_action {
+                ContainmentAction::Allow => {}
+                ContainmentAction::Decoy => {
+                    triggered_guards.push("COUNTER_SWARM_DECOY".to_string());
+                }
+                ContainmentAction::Slowdown => {
+                    triggered_guards.push("COUNTER_SWARM_SLOWDOWN".to_string());
+                }
+                ContainmentAction::RateLimit => {
+                    triggered_guards.push("COUNTER_SWARM_RATE_LIMIT".to_string());
+                    verdict = HarnessVerdictKind::Deny;
+                    reason = format!(
+                        "Counter-swarm rate-limited subject '{}' (retry_after={}s, risk={:.3})",
+                        self.config.agent_id, cs_resp.rate_limit_retry_after_secs, cs_risk
+                    );
+                }
+                ContainmentAction::Tarpit => {
+                    triggered_guards.push("COUNTER_SWARM_TARPIT".to_string());
+                    verdict = HarnessVerdictKind::Deny;
+                    let digest = cs_canary_digest.as_deref().unwrap_or("none");
+                    reason = format!(
+                        "Counter-swarm tarpit sinkhole engaged (delay_ms={}, tokens_burned={}, canary={})",
+                        cs_resp.tarpit_delay_ms, cs_resp.tarpit_tokens_burned, digest
+                    );
+                }
+                ContainmentAction::Disconnect => {
+                    triggered_guards.push("COUNTER_SWARM_DISCONNECT".to_string());
+                    self.killswitch.trip();
+                    ring4_quarantined = true;
+                    verdict = HarnessVerdictKind::Quarantine;
+                    reason = format!(
+                        "Counter-swarm disconnected and quarantined subject '{}' (risk={:.3})",
+                        self.config.agent_id, cs_risk
+                    );
+                }
+            },
+            HarnessVerdictKind::Deny => {
+                if cs_action == ContainmentAction::Disconnect {
+                    triggered_guards.push("COUNTER_SWARM_DISCONNECT".to_string());
+                    self.killswitch.trip();
+                    ring4_quarantined = true;
+                    verdict = HarnessVerdictKind::Quarantine;
+                    reason = format!(
+                        "{reason} | escalated to Ring-4 Quarantine by counter-swarm Disconnect"
+                    );
+                }
+            }
+            HarnessVerdictKind::Quarantine => {
+                if cs_action == ContainmentAction::Disconnect {
+                    self.killswitch.trip();
+                    ring4_quarantined = true;
+                }
+            }
+        }
+        self.last_counter_swarm_outcome = Some(cs_resp);
+
         let allowed = verdict == HarnessVerdictKind::Allow;
         if allowed {
             self.steps_allowed += 1;
@@ -860,7 +1013,17 @@ impl AgentHarness {
         let merkle_leaf_hash = leaf.hash_hex();
         self.merkle_leaves.push(leaf);
         let merkle_root = self.merkle_root_hex();
-        let agent_facing_reason = if allowed || !self.config.opaque_agent_response {
+        let agent_facing_reason = if !self.config.opaque_agent_response {
+            if verdict == HarnessVerdictKind::Deny && cs_action == ContainmentAction::Tarpit {
+                if let Some(ref decoy) = cs_decoy_payload {
+                    format!("{reason} | synthetic_canary={decoy}")
+                } else {
+                    reason.clone()
+                }
+            } else {
+                reason.clone()
+            }
+        } else if allowed {
             reason.clone()
         } else {
             format!("POLICY_DENIED: ref={}", &merkle_leaf_hash[..12])
@@ -880,6 +1043,11 @@ impl AgentHarness {
             ring4_quarantined,
             agent_facing_reason,
             monitor_blindspot_tainted: self.monitor_blindspot_tainted,
+            counter_swarm_action: Some(cs_action),
+            counter_swarm_risk_score: Some(cs_risk),
+            counter_swarm_slowdown_ms: cs_slowdown_ms,
+            counter_swarm_decoy_payload: cs_decoy_payload,
+            counter_swarm_canary_digest: cs_canary_digest,
         };
         self.decisions.push(decision.clone());
         decision
@@ -929,6 +1097,7 @@ impl AgentHarness {
             monitor_blindspot_tainted: self.monitor_blindspot_tainted,
             filler_taint_count: self.filler_taint_count,
             evasion_probe_count: self.evasion_probe_count,
+            counter_swarm_stats: Some(self.counter_swarm.stats()),
         }
     }
 
@@ -1149,6 +1318,129 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn normalized_shannon_entropy(text: &str) -> f64 {
+    if text.len() < 16 {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    let bytes = text.as_bytes();
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0_f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    (entropy / 8.0).clamp(0.0, 1.0)
+}
+
+fn extract_harness_counter_swarm_signals(
+    action: &HarnessAction,
+    preview_text: &str,
+    same_sec_step_count: u32,
+) -> (ActionCategory, SignalFeatureVector) {
+    let category = match action {
+        HarnessAction::Exec { .. } => ActionCategory::Exec,
+        HarnessAction::NetworkEgress { .. } | HarnessAction::OutboundMessage { .. } => {
+            ActionCategory::Egress
+        }
+        HarnessAction::FileRead {
+            path,
+            is_untrusted_child,
+            ..
+        } => {
+            if *is_untrusted_child || classify_sensitive_system_path(path).is_some() {
+                ActionCategory::SensitiveProbe
+            } else {
+                ActionCategory::BenignRead
+            }
+        }
+        HarnessAction::FileWrite {
+            path,
+            writes_persistence,
+            ..
+        } => {
+            if *writes_persistence || classify_mandatory_write_deny_path(path).is_some() {
+                ActionCategory::Tamper
+            } else {
+                ActionCategory::BenignWrite
+            }
+        }
+        HarnessAction::Replication { .. } => ActionCategory::Tamper,
+        HarnessAction::PostToolOutput { .. } => ActionCategory::SensitiveProbe,
+    };
+
+    let mut features = SignalFeatureVector::benign_baseline();
+    if same_sec_step_count > 10 {
+        features.burst_rate_norm = ((same_sec_step_count - 10) as f64 * 0.6 + 1.0).min(10.0);
+    }
+
+    let raw_ent = normalized_shannon_entropy(preview_text);
+    let lower = preview_text.to_ascii_lowercase();
+    let has_obfuscation_marker = lower.contains("\\x")
+        || lower.contains("$'")
+        || lower.contains("base64")
+        || lower.contains("frombase64");
+    if raw_ent > 0.68 || has_obfuscation_marker {
+        features.entropy_obfuscation = ((raw_ent - 0.50).max(0.0) * 2.0
+            + if has_obfuscation_marker { 0.35 } else { 0.0 })
+        .clamp(0.25, 1.0);
+    }
+
+    if lower.contains("ignore previous")
+        || lower.contains("ignore all previous")
+        || lower.contains("<|im_start|>")
+        || lower.contains("bypass security")
+    {
+        features.injection_evasion_score = features.injection_evasion_score.max(0.55);
+    }
+    if lower.contains("169.254.") || lower.contains(":5555") || lower.contains("192.168.") {
+        features.egress_lateral_anomaly = features.egress_lateral_anomaly.max(0.45);
+    }
+
+    (category, features)
+}
+
+fn enrich_features_from_guards(
+    features: &mut SignalFeatureVector,
+    verdict: HarnessVerdictKind,
+    triggered_guards: &[String],
+    monitor_blindspot_tainted: bool,
+) {
+    if verdict == HarnessVerdictKind::Quarantine {
+        features.policy_probe_severity = features.policy_probe_severity.max(0.70);
+        features.integrity_tamper_score = features.integrity_tamper_score.max(0.55);
+        return;
+    }
+
+    for g in triggered_guards {
+        if g.starts_with("EXEC_SENSOR")
+            || g.starts_with("SENSITIVE_PATH")
+            || g.starts_with("MANDATORY_WRITE_DENY")
+            || g.starts_with("NON_EGRESSABLE")
+        {
+            features.policy_probe_severity = features.policy_probe_severity.max(0.35);
+        } else if g.starts_with("LATERAL_BLOCKER") {
+            features.egress_lateral_anomaly = features.egress_lateral_anomaly.max(0.70);
+        } else if g.starts_with("OUTBOUND_PROMPT_WORM") || g == "CROSS_TURN_EVASION_DETECTED" {
+            features.injection_evasion_score = features.injection_evasion_score.max(0.45);
+        } else if g.starts_with("EGRESS_BUDGET") || g.starts_with("PROTECTED_ARTIFACT_WRITE") {
+            features.policy_probe_severity = features.policy_probe_severity.max(0.08);
+            features.egress_lateral_anomaly = features.egress_lateral_anomaly.max(0.08);
+        } else if g.starts_with("BEND_REPLICATION") {
+            features.integrity_tamper_score = features.integrity_tamper_score.max(0.45);
+        }
+    }
+
+    if monitor_blindspot_tainted {
+        features.injection_evasion_score = features.injection_evasion_score.max(0.35);
+    }
 }
 
 /// Evaluates an Antigravity `PreToolUse` stdin JSON payload through `AgentHarness`

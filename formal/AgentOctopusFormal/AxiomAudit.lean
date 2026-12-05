@@ -1,4 +1,5 @@
 import AgentOctopusFormal.NoBreachNoBreakout
+import AgentOctopusFormal.CounterSwarmMathDefense
 
 -- M4 Master Theorems & Cross-Ring Halting
 #print axioms AgentOctopusFormal.no_breakout
@@ -93,3 +94,12 @@ import AgentOctopusFormal.NoBreachNoBreakout
 #print axioms AgentOctopusFormal.merkle_rfc6962_domain_separation
 #print axioms AgentOctopusFormal.merkle_proof_completeness
 #print axioms AgentOctopusFormal.merkle_proof_soundness
+
+-- Defensive Counter-Swarm & Complex Mathematical Defense
+#print axioms AgentOctopusFormal.thresholds_strictly_ordered
+#print axioms AgentOctopusFormal.containment_action_total_order
+#print axioms AgentOctopusFormal.counter_swarm_roles_complete
+#print axioms AgentOctopusFormal.math_defense_strict_tighten_only
+#print axioms AgentOctopusFormal.math_defense_fail_closed_non_finite_and_bounds
+#print axioms AgentOctopusFormal.sprt_hawkes_benign_decay_bounded
+#print axioms AgentOctopusFormal.counter_swarm_boundary_strictly_confined

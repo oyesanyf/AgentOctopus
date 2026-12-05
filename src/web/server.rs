@@ -15,8 +15,9 @@ use super::api::{
     handle_cage_policy_version, handle_cage_proof_status, handle_cage_trace_conformance,
     handle_cage_validate_action_with_version, handle_containment_ring_regenerate,
     handle_containment_ring_sever, handle_containment_ring_stale_replay, handle_containment_rings,
-    handle_dogwood_evaluate, handle_dogwood_presets, handle_dogwood_simulate_trace,
-    handle_dogwood_trace, handle_dream_rsi_feed_trajectories, handle_dream_rsi_policy,
+    handle_counter_swarm_evaluate, handle_counter_swarm_status, handle_dogwood_evaluate,
+    handle_dogwood_presets, handle_dogwood_simulate_trace, handle_dogwood_trace,
+    handle_dream_rsi_feed_trajectories, handle_dream_rsi_policy,
     handle_dream_rsi_recommend_priorities, handle_dream_rsi_rollout, handle_dream_rsi_status,
     handle_dream_rsi_train, handle_evaluate_cedar, handle_evolution_approve,
     handle_evolution_auto_fix, handle_evolution_candidates, handle_evolution_evaluate,
@@ -1768,6 +1769,29 @@ async fn handle_connection(
 
         ("POST", "/api/anti-replicator/microvm-plan") => {
             let (status_code, json_body) = handle_anti_replicator_microvm_plan(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/counter-swarm/status") => {
+            let json_body = handle_counter_swarm_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/counter-swarm/evaluate") => {
+            let (status_code, json_body) = handle_counter_swarm_evaluate(&state, body).await;
             let response = format!(
                 "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_code,

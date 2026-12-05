@@ -1160,6 +1160,7 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "RtAspAndCredentialMasking",
         "PreExecReaAndLatentShield",
         "MerkleAuditLog",
+        "CounterSwarmMathDefense",
         "NoBreachNoBreakout",
     ];
     for sub in expected_submodules {
@@ -1171,18 +1172,33 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
 
     let axiom_audit = lean_parser::read_module("AxiomAudit");
     assert!(axiom_audit.contains("import AgentOctopusFormal.NoBreachNoBreakout"));
+    assert!(axiom_audit.contains("import AgentOctopusFormal.CounterSwarmMathDefense"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breakout"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breach"));
     assert!(
         axiom_audit.contains("#print axioms AgentOctopusFormal.halted_system_blocks_all_execution")
     );
+    for thm in [
+        "thresholds_strictly_ordered",
+        "containment_action_total_order",
+        "counter_swarm_roles_complete",
+        "math_defense_strict_tighten_only",
+        "math_defense_fail_closed_non_finite_and_bounds",
+        "sprt_hawkes_benign_decay_bounded",
+        "counter_swarm_boundary_strictly_confined",
+    ] {
+        assert!(
+            axiom_audit.contains(&format!("#print axioms AgentOctopusFormal.{thm}")),
+            "AxiomAudit.lean missing #print axioms for {thm}"
+        );
+    }
 
     let mut lean_files = Vec::new();
     collect_lean_files(&formal_dir, &mut lean_files);
     assert_eq!(
         lean_files.len(),
-        17,
-        "Expected AgentOctopusFormal.lean + 15 submodules + AxiomAudit.lean"
+        18,
+        "Expected AgentOctopusFormal.lean + 16 submodules + AxiomAudit.lean"
     );
 
     for path in &lean_files {
@@ -3145,4 +3161,459 @@ fn test_f17_merkle_audit_log_parity() {
         }
         assert!(tree.generate_proof(count).is_none());
     }
+}
+
+#[test]
+fn test_f18_counter_swarm_and_math_defense_parity() {
+    use agent_octopus::core::circuit_breaker::KillSwitch;
+    use agent_octopus::security::math_defense::{
+        clamp_hawkes_step_milli, clamp_sprt_step_milli, eval_milli_action,
+        is_valid_milli_feature_domain, tighten_containment_action, ActionCategory,
+        ContainmentAction, ContainmentBoundary, MathDefenseEngine, SignalFeatureVector,
+        MATH_ACTION_CATEGORIES, MATH_BASE_HAWKES_INTENSITY, MATH_BASE_HAWKES_MILLI,
+        MATH_FEATURE_DIM, MATH_HAWKES_BETA_EXCITE, MATH_HAWKES_BETA_EXCITE_MILLI,
+        MATH_HAWKES_OMEGA_PER_SEC, MATH_HAWKES_OMEGA_PER_SEC_MILLI, MATH_HYSTERESIS_CLEAN_STREAK,
+        MATH_HYSTERESIS_MARGIN, MATH_HYSTERESIS_MARGIN_MILLI, MATH_LYAPUNOV_KAPPA_H,
+        MATH_LYAPUNOV_KAPPA_H_MILLI, MATH_LYAPUNOV_KAPPA_M, MATH_LYAPUNOV_KAPPA_M_MILLI,
+        MATH_LYAPUNOV_KAPPA_S, MATH_LYAPUNOV_KAPPA_S_MILLI, MATH_MAX_BURST_RATE_MILLI,
+        MATH_MAX_BURST_RATE_NORM, MATH_MAX_CLOCK_SKEW_REGRESSION_MS, MATH_MAX_DELAY_MS,
+        MATH_MAX_HAWKES_INTENSITY, MATH_MAX_HAWKES_MILLI, MATH_MAX_SPRT_MILLI,
+        MATH_MAX_SPRT_STATISTIC, MATH_MAX_TRACKED_SUBJECTS, MATH_MAX_UNIT_FEATURE_MILLI,
+        MATH_SPRT_BIAS_B0, MATH_SPRT_BIAS_B0_MILLI, MATH_SPRT_GAMMA, MATH_SPRT_GAMMA_MILLI,
+        MATH_SPRT_L_MAX, MATH_SPRT_L_MAX_MILLI, MATH_SPRT_TAU_BENIGN, MATH_SPRT_TAU_BENIGN_MILLI,
+        MATH_SPRT_W_DET, MATH_SPRT_W_DET_MILLI, MATH_SPRT_W_JS, MATH_SPRT_W_JS_MILLI,
+        MATH_SPRT_W_MAHAL, MATH_SPRT_W_MAHAL_MILLI, MATH_THETA_DECOY, MATH_THETA_DECOY_MILLI,
+        MATH_THETA_DISCONNECT, MATH_THETA_DISCONNECT_MILLI, MATH_THETA_RATE_LIMIT,
+        MATH_THETA_RATE_LIMIT_MILLI, MATH_THETA_SLOWDOWN, MATH_THETA_SLOWDOWN_MILLI,
+        MATH_THETA_TARPIT, MATH_THETA_TARPIT_MILLI,
+    };
+    use agent_octopus::swarm::counter_swarm::{
+        CounterSwarmEvent, CounterSwarmRole, DefensiveCounterSwarm,
+        COUNTER_SWARM_DEFAULT_MAX_AUDIT_LEAVES, COUNTER_SWARM_MAX_AUDIT_LEAVES,
+    };
+
+    let src = lean_parser::read_module("CounterSwarmMathDefense");
+    let env = HashMap::new();
+
+    // 1. All required theorems exist in CounterSwarmMathDefense.lean
+    for thm in [
+        "thresholds_strictly_ordered",
+        "containment_action_total_order",
+        "counter_swarm_roles_complete",
+        "math_defense_strict_tighten_only",
+        "math_defense_fail_closed_non_finite_and_bounds",
+        "sprt_hawkes_benign_decay_bounded",
+        "counter_swarm_boundary_strictly_confined",
+    ] {
+        assert!(
+            lean_parser::has_theorem(&src, thm),
+            "CounterSwarmMathDefense.lean missing theorem {thm}"
+        );
+    }
+
+    // 2. Inductive constructor parity: ContainmentAction, ContainmentBoundary, ActionCategory, CounterSwarmRole
+    let lean_actions = lean_parser::parse_inductive_constructors(&src, "ContainmentAction");
+    assert_eq!(
+        lean_actions,
+        vec![
+            "Allow",
+            "Decoy",
+            "Slowdown",
+            "RateLimit",
+            "Tarpit",
+            "Disconnect"
+        ]
+    );
+    assert_eq!(lean_actions.len(), ContainmentAction::ALL.len());
+    for (idx, action) in ContainmentAction::ALL.iter().enumerate() {
+        assert_eq!(action.rank() as usize, idx);
+        assert_eq!(ContainmentAction::from_rank(idx as u8), Some(*action));
+    }
+
+    let lean_boundaries = lean_parser::parse_inductive_constructors(&src, "ContainmentBoundary");
+    assert_eq!(lean_boundaries, vec!["LocalRuntime", "LoopbackProxy"]);
+    assert_eq!(lean_boundaries.len(), ContainmentBoundary::ALL.len());
+
+    let lean_categories = lean_parser::parse_inductive_constructors(&src, "ActionCategory");
+    assert_eq!(
+        lean_categories,
+        vec![
+            "BenignRead",
+            "BenignWrite",
+            "Exec",
+            "Egress",
+            "SensitiveProbe",
+            "Tamper"
+        ]
+    );
+    assert_eq!(lean_categories.len(), ActionCategory::ALL.len());
+
+    let lean_swarm_roles = lean_parser::parse_inductive_constructors(&src, "CounterSwarmRole");
+    let rust_swarm_roles: Vec<&str> = CounterSwarmRole::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(lean_swarm_roles, rust_swarm_roles);
+
+    // 3. Exact 1-to-1 constant parity (Nat / milli-scaled constants)
+    let nat_checks: &[(&str, u64)] = &[
+        ("MATH_FEATURE_DIM", MATH_FEATURE_DIM as u64),
+        ("MATH_ACTION_CATEGORIES", MATH_ACTION_CATEGORIES as u64),
+        (
+            "MATH_MAX_TRACKED_SUBJECTS",
+            MATH_MAX_TRACKED_SUBJECTS as u64,
+        ),
+        ("MATH_MAX_SPRT_MILLI", MATH_MAX_SPRT_MILLI as u64),
+        ("MATH_MAX_HAWKES_MILLI", MATH_MAX_HAWKES_MILLI as u64),
+        ("MATH_BASE_HAWKES_MILLI", MATH_BASE_HAWKES_MILLI as u64),
+        ("MATH_MAX_DELAY_MS", MATH_MAX_DELAY_MS),
+        (
+            "MATH_HYSTERESIS_CLEAN_STREAK",
+            u64::from(MATH_HYSTERESIS_CLEAN_STREAK),
+        ),
+        (
+            "MATH_MAX_CLOCK_SKEW_REGRESSION_MS",
+            MATH_MAX_CLOCK_SKEW_REGRESSION_MS,
+        ),
+        (
+            "MATH_MAX_BURST_RATE_MILLI",
+            MATH_MAX_BURST_RATE_MILLI as u64,
+        ),
+        (
+            "MATH_MAX_UNIT_FEATURE_MILLI",
+            MATH_MAX_UNIT_FEATURE_MILLI as u64,
+        ),
+        ("MATH_THETA_DECOY_MILLI", MATH_THETA_DECOY_MILLI as u64),
+        (
+            "MATH_THETA_SLOWDOWN_MILLI",
+            MATH_THETA_SLOWDOWN_MILLI as u64,
+        ),
+        (
+            "MATH_THETA_RATE_LIMIT_MILLI",
+            MATH_THETA_RATE_LIMIT_MILLI as u64,
+        ),
+        ("MATH_THETA_TARPIT_MILLI", MATH_THETA_TARPIT_MILLI as u64),
+        (
+            "MATH_THETA_DISCONNECT_MILLI",
+            MATH_THETA_DISCONNECT_MILLI as u64,
+        ),
+        (
+            "MATH_HYSTERESIS_MARGIN_MILLI",
+            MATH_HYSTERESIS_MARGIN_MILLI as u64,
+        ),
+        ("MATH_SPRT_GAMMA_MILLI", MATH_SPRT_GAMMA_MILLI as u64),
+        (
+            "MATH_SPRT_TAU_BENIGN_MILLI",
+            MATH_SPRT_TAU_BENIGN_MILLI as u64,
+        ),
+        ("MATH_SPRT_BIAS_B0_MILLI", MATH_SPRT_BIAS_B0_MILLI as u64),
+        ("MATH_SPRT_L_MAX_MILLI", MATH_SPRT_L_MAX_MILLI as u64),
+        ("MATH_SPRT_W_MAHAL_MILLI", MATH_SPRT_W_MAHAL_MILLI as u64),
+        ("MATH_SPRT_W_JS_MILLI", MATH_SPRT_W_JS_MILLI as u64),
+        ("MATH_SPRT_W_DET_MILLI", MATH_SPRT_W_DET_MILLI as u64),
+        (
+            "MATH_HAWKES_OMEGA_PER_SEC_MILLI",
+            MATH_HAWKES_OMEGA_PER_SEC_MILLI as u64,
+        ),
+        (
+            "MATH_HAWKES_BETA_EXCITE_MILLI",
+            MATH_HAWKES_BETA_EXCITE_MILLI as u64,
+        ),
+        (
+            "MATH_LYAPUNOV_KAPPA_S_MILLI",
+            MATH_LYAPUNOV_KAPPA_S_MILLI as u64,
+        ),
+        (
+            "MATH_LYAPUNOV_KAPPA_M_MILLI",
+            MATH_LYAPUNOV_KAPPA_M_MILLI as u64,
+        ),
+        (
+            "MATH_LYAPUNOV_KAPPA_H_MILLI",
+            MATH_LYAPUNOV_KAPPA_H_MILLI as u64,
+        ),
+        (
+            "COUNTER_SWARM_DEFAULT_MAX_AUDIT_LEAVES",
+            COUNTER_SWARM_DEFAULT_MAX_AUDIT_LEAVES as u64,
+        ),
+        (
+            "COUNTER_SWARM_MAX_AUDIT_LEAVES",
+            COUNTER_SWARM_MAX_AUDIT_LEAVES as u64,
+        ),
+    ];
+    for &(name, rust_val) in nat_checks {
+        assert_eq!(
+            lean_parser::parse_def_nat(&src, name, &env),
+            rust_val,
+            "Constant drift on {name}"
+        );
+    }
+
+    // Verify float <-> milli constant consistency in Rust
+    let float_milli_pairs: &[(&str, f64, i64)] = &[
+        (
+            "MATH_MAX_SPRT",
+            MATH_MAX_SPRT_STATISTIC,
+            MATH_MAX_SPRT_MILLI,
+        ),
+        (
+            "MATH_MAX_HAWKES",
+            MATH_MAX_HAWKES_INTENSITY,
+            MATH_MAX_HAWKES_MILLI,
+        ),
+        (
+            "MATH_BASE_HAWKES",
+            MATH_BASE_HAWKES_INTENSITY,
+            MATH_BASE_HAWKES_MILLI,
+        ),
+        (
+            "MATH_MAX_BURST_RATE",
+            MATH_MAX_BURST_RATE_NORM,
+            MATH_MAX_BURST_RATE_MILLI,
+        ),
+        ("MATH_THETA_DECOY", MATH_THETA_DECOY, MATH_THETA_DECOY_MILLI),
+        (
+            "MATH_THETA_SLOWDOWN",
+            MATH_THETA_SLOWDOWN,
+            MATH_THETA_SLOWDOWN_MILLI,
+        ),
+        (
+            "MATH_THETA_RATE_LIMIT",
+            MATH_THETA_RATE_LIMIT,
+            MATH_THETA_RATE_LIMIT_MILLI,
+        ),
+        (
+            "MATH_THETA_TARPIT",
+            MATH_THETA_TARPIT,
+            MATH_THETA_TARPIT_MILLI,
+        ),
+        (
+            "MATH_THETA_DISCONNECT",
+            MATH_THETA_DISCONNECT,
+            MATH_THETA_DISCONNECT_MILLI,
+        ),
+        (
+            "MATH_HYSTERESIS_MARGIN",
+            MATH_HYSTERESIS_MARGIN,
+            MATH_HYSTERESIS_MARGIN_MILLI,
+        ),
+        ("MATH_SPRT_GAMMA", MATH_SPRT_GAMMA, MATH_SPRT_GAMMA_MILLI),
+        (
+            "MATH_SPRT_TAU_BENIGN",
+            MATH_SPRT_TAU_BENIGN,
+            MATH_SPRT_TAU_BENIGN_MILLI,
+        ),
+        (
+            "MATH_SPRT_BIAS_B0",
+            MATH_SPRT_BIAS_B0,
+            MATH_SPRT_BIAS_B0_MILLI,
+        ),
+        ("MATH_SPRT_L_MAX", MATH_SPRT_L_MAX, MATH_SPRT_L_MAX_MILLI),
+        (
+            "MATH_SPRT_W_MAHAL",
+            MATH_SPRT_W_MAHAL,
+            MATH_SPRT_W_MAHAL_MILLI,
+        ),
+        ("MATH_SPRT_W_JS", MATH_SPRT_W_JS, MATH_SPRT_W_JS_MILLI),
+        ("MATH_SPRT_W_DET", MATH_SPRT_W_DET, MATH_SPRT_W_DET_MILLI),
+        (
+            "MATH_HAWKES_OMEGA",
+            MATH_HAWKES_OMEGA_PER_SEC,
+            MATH_HAWKES_OMEGA_PER_SEC_MILLI,
+        ),
+        (
+            "MATH_HAWKES_BETA",
+            MATH_HAWKES_BETA_EXCITE,
+            MATH_HAWKES_BETA_EXCITE_MILLI,
+        ),
+        (
+            "MATH_LYAPUNOV_KAPPA_S",
+            MATH_LYAPUNOV_KAPPA_S,
+            MATH_LYAPUNOV_KAPPA_S_MILLI,
+        ),
+        (
+            "MATH_LYAPUNOV_KAPPA_M",
+            MATH_LYAPUNOV_KAPPA_M,
+            MATH_LYAPUNOV_KAPPA_M_MILLI,
+        ),
+        (
+            "MATH_LYAPUNOV_KAPPA_H",
+            MATH_LYAPUNOV_KAPPA_H,
+            MATH_LYAPUNOV_KAPPA_H_MILLI,
+        ),
+    ];
+    for &(label, fval, milli) in float_milli_pairs {
+        assert_eq!(
+            (fval * 1000.0).round() as i64,
+            milli,
+            "Float/milli parity mismatch for {label}"
+        );
+    }
+
+    // 4. Threshold ordering & eval_milli_action exact boundary parity
+    const {
+        assert!(0 < MATH_THETA_DECOY_MILLI);
+        assert!(MATH_THETA_DECOY_MILLI < MATH_THETA_SLOWDOWN_MILLI);
+        assert!(MATH_THETA_SLOWDOWN_MILLI < MATH_THETA_RATE_LIMIT_MILLI);
+        assert!(MATH_THETA_RATE_LIMIT_MILLI < MATH_THETA_TARPIT_MILLI);
+        assert!(MATH_THETA_TARPIT_MILLI < MATH_THETA_DISCONNECT_MILLI);
+        assert!(MATH_THETA_DISCONNECT_MILLI < 1_000);
+        assert!(MATH_HYSTERESIS_MARGIN_MILLI < MATH_THETA_DECOY_MILLI);
+    }
+
+    assert_eq!(eval_milli_action(0), ContainmentAction::Allow);
+    assert_eq!(eval_milli_action(219), ContainmentAction::Allow);
+    assert_eq!(eval_milli_action(220), ContainmentAction::Decoy);
+    assert_eq!(eval_milli_action(379), ContainmentAction::Decoy);
+    assert_eq!(eval_milli_action(380), ContainmentAction::Slowdown);
+    assert_eq!(eval_milli_action(549), ContainmentAction::Slowdown);
+    assert_eq!(eval_milli_action(550), ContainmentAction::RateLimit);
+    assert_eq!(eval_milli_action(719), ContainmentAction::RateLimit);
+    assert_eq!(eval_milli_action(720), ContainmentAction::Tarpit);
+    assert_eq!(eval_milli_action(879), ContainmentAction::Tarpit);
+    assert_eq!(eval_milli_action(880), ContainmentAction::Disconnect);
+    assert_eq!(eval_milli_action(1000), ContainmentAction::Disconnect);
+    assert_eq!(eval_milli_action(-1), ContainmentAction::Disconnect);
+
+    // 5. Strict domain & non-finite fail-closed parity
+    assert!(is_valid_milli_feature_domain(&[250, 1_000, 20, 20, 20, 10]));
+    assert!(!is_valid_milli_feature_domain(&[-1, 1_000, 20, 20, 20, 10]));
+    assert!(!is_valid_milli_feature_domain(&[
+        1_001, 1_000, 20, 20, 20, 10
+    ]));
+    assert!(!is_valid_milli_feature_domain(&[
+        250, 10_001, 20, 20, 20, 10
+    ]));
+    assert!(!is_valid_milli_feature_domain(&[250, 1_000, 20]));
+
+    let mut engine = MathDefenseEngine::new();
+    let bad_vectors = [
+        SignalFeatureVector {
+            entropy_obfuscation: f64::NAN,
+            ..SignalFeatureVector::benign_baseline()
+        },
+        SignalFeatureVector {
+            burst_rate_norm: f64::INFINITY,
+            ..SignalFeatureVector::benign_baseline()
+        },
+        SignalFeatureVector {
+            policy_probe_severity: f64::NEG_INFINITY,
+            ..SignalFeatureVector::benign_baseline()
+        },
+        SignalFeatureVector {
+            entropy_obfuscation: -0.01,
+            ..SignalFeatureVector::benign_baseline()
+        },
+        SignalFeatureVector {
+            burst_rate_norm: MATH_MAX_BURST_RATE_NORM + 0.01,
+            ..SignalFeatureVector::benign_baseline()
+        },
+        SignalFeatureVector {
+            integrity_tamper_score: 1.01,
+            ..SignalFeatureVector::benign_baseline()
+        },
+    ];
+    for (idx, bad) in bad_vectors.iter().enumerate() {
+        assert!(
+            !bad.validate_domain(),
+            "Bad vector {idx} must fail domain check"
+        );
+        let v = engine.evaluate_subject(
+            &format!("bad-subj-{idx}"),
+            ActionCategory::BenignRead,
+            bad,
+            ContainmentAction::Allow,
+            1_000,
+            false,
+        );
+        assert_eq!(v.action, ContainmentAction::Disconnect);
+        assert!(v.fail_closed_triggered);
+        assert!(v.latched_quarantine);
+    }
+
+    // 6. Monotonic tighten-only join across all 36 pairs + live engine non-overrideability
+    for &a in &ContainmentAction::ALL {
+        for &b in &ContainmentAction::ALL {
+            let joined = tighten_containment_action(a, b);
+            assert!(joined >= a && joined >= b);
+            assert_eq!(joined, tighten_containment_action(b, a));
+        }
+    }
+    let mut floor_engine = MathDefenseEngine::new();
+    let v_floor = floor_engine.evaluate_subject(
+        "floor-locked",
+        ActionCategory::BenignRead,
+        &SignalFeatureVector::benign_baseline(),
+        ContainmentAction::Tarpit,
+        1_000,
+        false,
+    );
+    assert!(v_floor.action >= ContainmentAction::Tarpit);
+
+    // 7. Bounded SPRT & Hawkes benign decay invariants
+    let s_next = clamp_sprt_step_milli(
+        10_000,
+        MATH_SPRT_GAMMA_MILLI,
+        -MATH_SPRT_BIAS_B0_MILLI,
+        MATH_MAX_SPRT_MILLI,
+    );
+    assert!((0..=MATH_MAX_SPRT_MILLI).contains(&s_next));
+    assert!(s_next <= 10_000);
+    let h_next = clamp_hawkes_step_milli(
+        5_000,
+        MATH_BASE_HAWKES_MILLI,
+        500,
+        MATH_HAWKES_BETA_EXCITE_MILLI,
+        false,
+        MATH_MAX_HAWKES_MILLI,
+    );
+    assert!((MATH_BASE_HAWKES_MILLI..=MATH_MAX_HAWKES_MILLI).contains(&h_next));
+    assert!(h_next <= 5_000);
+
+    // 8. DefensiveCounterSwarm boundary confinement & 6-role completeness
+    let ks = KillSwitch::new();
+    let swarm = DefensiveCounterSwarm::new().with_kill_switch(ks.clone());
+    for boundary in ContainmentBoundary::ALL {
+        let benign_resp = swarm.coordinate_response(&CounterSwarmEvent {
+            subject_id: format!("benign-{boundary}"),
+            boundary,
+            category: ActionCategory::BenignRead,
+            vector_label: "benign_read".to_string(),
+            payload_preview: String::new(),
+            features: SignalFeatureVector::benign_baseline(),
+            det_floor: ContainmentAction::Allow,
+            timestamp_ms: 1_000,
+            killswitch_tripped: false,
+        });
+        assert_eq!(benign_resp.boundary, boundary);
+        assert_eq!(benign_resp.final_action, ContainmentAction::Allow);
+        assert_eq!(benign_resp.participating_agents.len(), 6);
+        let reported_roles: Vec<CounterSwarmRole> = benign_resp
+            .participating_agents
+            .iter()
+            .map(|r| r.role)
+            .collect();
+        assert_eq!(reported_roles, CounterSwarmRole::ALL);
+        assert!(benign_resp.decoy_payload.is_none());
+        assert_eq!(benign_resp.slowdown_delay_ms, 0);
+        assert_eq!(benign_resp.rate_limit_retry_after_secs, 0);
+        assert_eq!(benign_resp.tarpit_delay_ms, 0);
+        assert!(!benign_resp.disconnected);
+    }
+
+    let disc_resp = swarm.coordinate_response(&CounterSwarmEvent {
+        subject_id: "attacker-1".to_string(),
+        boundary: ContainmentBoundary::LoopbackProxy,
+        category: ActionCategory::Tamper,
+        vector_label: "nan_tamper".to_string(),
+        payload_preview: String::new(),
+        features: SignalFeatureVector {
+            entropy_obfuscation: f64::NAN,
+            ..SignalFeatureVector::benign_baseline()
+        },
+        det_floor: ContainmentAction::Allow,
+        timestamp_ms: 2_000,
+        killswitch_tripped: false,
+    });
+    assert_eq!(disc_resp.final_action, ContainmentAction::Disconnect);
+    assert!(disc_resp.disconnected);
+    assert!(disc_resp.quarantined);
+    assert!(disc_resp.killswitch_tripped);
+    assert!(ks.is_tripped());
 }

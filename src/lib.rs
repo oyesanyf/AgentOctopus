@@ -300,6 +300,32 @@ pub use research_ingest::{
     RuleAccuracyReport, VectorCoverageVerdict, ALREADY_IMPLEMENTED_ARXIV_IDS,
     CANARY_BENIGN_TELEMETRY_CORPUS, CODE_REPO_PRIORITY_BOOST, MIN_CURRENT_RESEARCH_ARXIV_YY,
 };
+pub use security::math_defense::{
+    clamp_hawkes_step_milli, clamp_sprt_step_milli, compute_laplace_js_divergence,
+    compute_one_sided_mahalanobis_sq, det_floor_signal, eval_milli_action, is_valid_feature_domain,
+    is_valid_milli_feature_domain, tighten_containment_action, ActionCategory, ContainmentAction,
+    ContainmentBoundary, MathDefenseConfig, MathDefenseEngine, MathDefenseVerdict,
+    MathSubjectState, SignalFeatureVector, MATH_ACTION_CATEGORIES, MATH_BASE_HAWKES_INTENSITY,
+    MATH_BASE_HAWKES_MILLI, MATH_BENIGN_CATEGORY_REF, MATH_BENIGN_FEATURE_MEAN,
+    MATH_BENIGN_FEATURE_VARIANCE, MATH_DEFAULT_BASE_SLOWDOWN_MS, MATH_DEFAULT_PACE_KH,
+    MATH_DEFAULT_PACE_KS, MATH_DEFAULT_RATE_ALPHA, MATH_DEFAULT_TOKEN_BUCKET_CAPACITY,
+    MATH_DEFAULT_TOKEN_BUCKET_REFILL_PER_SEC, MATH_FEATURE_DIM, MATH_FEATURE_MAX_BOUNDS,
+    MATH_HAWKES_BETA_EXCITE, MATH_HAWKES_BETA_EXCITE_MILLI, MATH_HAWKES_OMEGA_PER_SEC,
+    MATH_HAWKES_OMEGA_PER_SEC_MILLI, MATH_HYSTERESIS_CLEAN_STREAK, MATH_HYSTERESIS_MARGIN,
+    MATH_HYSTERESIS_MARGIN_MILLI, MATH_LAPLACE_ALPHA, MATH_LYAPUNOV_KAPPA_H,
+    MATH_LYAPUNOV_KAPPA_H_MILLI, MATH_LYAPUNOV_KAPPA_M, MATH_LYAPUNOV_KAPPA_M_MILLI,
+    MATH_LYAPUNOV_KAPPA_S, MATH_LYAPUNOV_KAPPA_S_MILLI, MATH_MAX_BURST_RATE_MILLI,
+    MATH_MAX_BURST_RATE_NORM, MATH_MAX_CLOCK_SKEW_REGRESSION_MS, MATH_MAX_DELAY_MS,
+    MATH_MAX_HAWKES_INTENSITY, MATH_MAX_HAWKES_MILLI, MATH_MAX_SPRT_MILLI, MATH_MAX_SPRT_STATISTIC,
+    MATH_MAX_TRACKED_SUBJECTS, MATH_MAX_UNIT_FEATURE_MILLI, MATH_MIN_VARIANCE_EPS,
+    MATH_SPRT_BIAS_B0, MATH_SPRT_BIAS_B0_MILLI, MATH_SPRT_GAMMA, MATH_SPRT_GAMMA_MILLI,
+    MATH_SPRT_L_MAX, MATH_SPRT_L_MAX_MILLI, MATH_SPRT_TAU_BENIGN, MATH_SPRT_TAU_BENIGN_MILLI,
+    MATH_SPRT_W_DET, MATH_SPRT_W_DET_MILLI, MATH_SPRT_W_JS, MATH_SPRT_W_JS_MILLI,
+    MATH_SPRT_W_MAHAL, MATH_SPRT_W_MAHAL_MILLI, MATH_THETA_DECOY, MATH_THETA_DECOY_MILLI,
+    MATH_THETA_DISCONNECT, MATH_THETA_DISCONNECT_MILLI, MATH_THETA_RATE_LIMIT,
+    MATH_THETA_RATE_LIMIT_MILLI, MATH_THETA_SLOWDOWN, MATH_THETA_SLOWDOWN_MILLI, MATH_THETA_TARPIT,
+    MATH_THETA_TARPIT_MILLI,
+};
 pub use security::{
     hmac_sha256, AdaptiveMitigationTier, AgentIdentity, AgentRaspEngine, AgentSecuritySubject,
     AuditRecord, CapabilityToken, CedarAuthorizationGateway, CedarPolicyEngine, CedarSchema,
@@ -307,7 +333,11 @@ pub use security::{
     RaspDecision, RaspThreatCategory, SandboxConfinementPolicy, SecurityAuditLog,
     SignedAgentMessage, WasmArmSandbox,
 };
-pub use swarm::{SwarmBatchSummary, SwarmManager};
+pub use swarm::{
+    CounterSwarmAgentReport, CounterSwarmConfig, CounterSwarmEvent, CounterSwarmResponse,
+    CounterSwarmRole, CounterSwarmStats, DefensiveCounterSwarm, SwarmBatchSummary, SwarmManager,
+    COUNTER_SWARM_DEFAULT_MAX_AUDIT_LEAVES, COUNTER_SWARM_MAX_AUDIT_LEAVES,
+};
 pub use telemetry::{AnomalyDetector, WatchdogSupervisor};
 pub use web::{start_web_server, static_files::INDEX_HTML};
 

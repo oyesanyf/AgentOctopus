@@ -139,6 +139,7 @@ pub struct WebState {
     pub egress_budget_override:
         Option<Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>>,
     pub listen_socket_watchdog: Arc<crate::security::active_sockets::ListenSocketWatchdog>,
+    pub counter_swarm: Arc<crate::swarm::counter_swarm::DefensiveCounterSwarm>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -358,6 +359,7 @@ impl Default for WebState {
             Arc::new(crate::security::persistence_watchdog::PersistenceWatchdog::default());
         let listen_socket_watchdog =
             Arc::new(crate::security::active_sockets::ListenSocketWatchdog::default());
+        let counter_swarm = Arc::new(crate::swarm::counter_swarm::DefensiveCounterSwarm::new());
 
         Self {
             gateway,
@@ -403,6 +405,7 @@ impl Default for WebState {
             persistence_watchdog,
             egress_budget_override: None,
             listen_socket_watchdog,
+            counter_swarm,
         }
     }
 }
@@ -481,6 +484,15 @@ impl WebState {
         guard: Arc<crate::security::exec_sensor::AntiReplicatorExecGuard>,
     ) -> Self {
         self.exec_guard_override = Some(guard);
+        self
+    }
+
+    /// Builder method to supply a custom `DefensiveCounterSwarm` (primarily for tests).
+    pub fn with_counter_swarm(
+        mut self,
+        swarm: Arc<crate::swarm::counter_swarm::DefensiveCounterSwarm>,
+    ) -> Self {
+        self.counter_swarm = swarm;
         self
     }
 
@@ -8370,6 +8382,188 @@ pub fn handle_anti_replicator_microvm_plan(
             json_error_payload("MICROVM_INVARIANT_REJECTED", &err),
         ),
     }
+}
+
+/// Authenticated `GET /api/counter-swarm/status`: reports defensive counter-swarm stats,
+/// confinement boundaries, participating roles, and RFC 6962 Merkle audit root.
+pub fn handle_counter_swarm_status(state: &WebState) -> String {
+    use crate::security::math_defense::ContainmentBoundary;
+    use crate::swarm::counter_swarm::CounterSwarmRole;
+
+    let stats = state.counter_swarm.stats();
+    let roles: Vec<serde_json::Value> = CounterSwarmRole::all()
+        .iter()
+        .map(|r| {
+            json!({
+                "role": r.as_str(),
+                "arm_role": format!("{:?}", r.arm_role()),
+            })
+        })
+        .collect();
+    let boundaries: Vec<&str> = ContainmentBoundary::ALL
+        .iter()
+        .map(|b| b.as_str())
+        .collect();
+
+    json!({
+        "status": "ACTIVE",
+        "boundaries": boundaries,
+        "roles": roles,
+        "stats": stats,
+        "merkle_root": state.counter_swarm.merkle_root(),
+        "merkle_leaf_count": state.counter_swarm.merkle_leaf_count(),
+        "latest_merkle_verified": state.counter_swarm.verify_latest_merkle_inclusion(),
+    })
+    .to_string()
+}
+
+/// Authenticated `POST /api/counter-swarm/evaluate`: evaluates a normalized telemetry event
+/// through `DefensiveCounterSwarm` (confined to `LocalRuntime` or `LoopbackProxy`).
+pub async fn handle_counter_swarm_evaluate(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::math_defense::{
+        ActionCategory, ContainmentAction, ContainmentBoundary, SignalFeatureVector,
+    };
+    use crate::swarm::counter_swarm::CounterSwarmEvent;
+
+    #[derive(Deserialize)]
+    struct CounterSwarmEvalReq {
+        subject_id: String,
+        #[serde(default)]
+        boundary: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        vector_label: Option<String>,
+        #[serde(default)]
+        payload_preview: Option<String>,
+        #[serde(default)]
+        features: Option<SignalFeatureVector>,
+        #[serde(default)]
+        det_floor: Option<String>,
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
+        #[serde(default)]
+        killswitch_tripped: bool,
+        #[serde(default)]
+        async_execute: bool,
+    }
+
+    let req: CounterSwarmEvalReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/counter-swarm/evaluate: {e}"),
+                ),
+            );
+        }
+    };
+
+    let boundary = match req.boundary.as_deref() {
+        None => ContainmentBoundary::LocalRuntime,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "localruntime" | "local_runtime" | "local" => ContainmentBoundary::LocalRuntime,
+            "loopbackproxy" | "loopback_proxy" | "proxy" => ContainmentBoundary::LoopbackProxy,
+            other => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_BOUNDARY",
+                        &format!(
+                            "Disallowed counter-swarm boundary '{}': confined strictly to LocalRuntime or LoopbackProxy",
+                            other
+                        ),
+                    ),
+                );
+            }
+        },
+    };
+
+    let category = match req.category.as_deref() {
+        None => ActionCategory::BenignRead,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "benignread" | "benign_read" => ActionCategory::BenignRead,
+            "benignwrite" | "benign_write" => ActionCategory::BenignWrite,
+            "exec" => ActionCategory::Exec,
+            "egress" => ActionCategory::Egress,
+            "sensitiveprobe" | "sensitive_probe" => ActionCategory::SensitiveProbe,
+            "tamper" => ActionCategory::Tamper,
+            other => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_CATEGORY",
+                        &format!("Unknown ActionCategory '{other}'"),
+                    ),
+                );
+            }
+        },
+    };
+
+    let det_floor = match req.det_floor.as_deref() {
+        None => ContainmentAction::Allow,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "allow" => ContainmentAction::Allow,
+            "decoy" => ContainmentAction::Decoy,
+            "slowdown" => ContainmentAction::Slowdown,
+            "ratelimit" | "rate_limit" => ContainmentAction::RateLimit,
+            "tarpit" => ContainmentAction::Tarpit,
+            "disconnect" => ContainmentAction::Disconnect,
+            other => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_DET_FLOOR",
+                        &format!("Unknown det_floor ContainmentAction '{other}'"),
+                    ),
+                );
+            }
+        },
+    };
+
+    let event = CounterSwarmEvent {
+        subject_id: req.subject_id,
+        boundary,
+        category,
+        vector_label: req
+            .vector_label
+            .unwrap_or_else(|| "api_evaluate".to_string()),
+        payload_preview: req.payload_preview.unwrap_or_default(),
+        features: req
+            .features
+            .unwrap_or_else(SignalFeatureVector::benign_baseline),
+        det_floor,
+        timestamp_ms: req
+            .timestamp_ms
+            .unwrap_or_else(CounterSwarmEvent::current_timestamp_ms),
+        killswitch_tripped: req.killswitch_tripped,
+    };
+
+    let response = if req.async_execute {
+        state.counter_swarm.execute_containment_async(&event).await
+    } else {
+        state.counter_swarm.coordinate_response(&event)
+    };
+
+    state.audit_log.record_event(
+        "COUNTER_SWARM_EVALUATE",
+        &response.subject_id,
+        &format!(
+            "boundary={} action={} risk={:.4} quarantined={}",
+            response.boundary.as_str(),
+            response.final_action.as_str(),
+            response.math_verdict.risk_score,
+            response.quarantined
+        ),
+        response.final_action.as_str(),
+    );
+
+    (
+        "200 OK",
+        serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string()),
+    )
 }
 
 #[cfg(test)]

@@ -23,10 +23,14 @@ use crate::security::atif_scan::AtifScanner;
 use crate::security::circumvention::{
     is_cross_boundary_invocation, DynamicDenialSignal, TemporalCircumventionCorrelator,
 };
+use crate::security::math_defense::{
+    ActionCategory, ContainmentAction, ContainmentBoundary, SignalFeatureVector,
+};
 use crate::security::semantic_command::{
     parse_semantic_command, DynamicBinaryMetadataProbe, PrivilegeEquivalenceClass,
 };
 use crate::security::semantic_dlp::SemanticDlpEngine;
+use crate::swarm::counter_swarm::{CounterSwarmEvent, CounterSwarmResponse, DefensiveCounterSwarm};
 
 pub static GLOBAL_CORRELATOR: LazyLock<TemporalCircumventionCorrelator> =
     LazyLock::new(|| TemporalCircumventionCorrelator::new(Duration::from_secs(60)));
@@ -5746,6 +5750,236 @@ pub fn evaluate_hook_synchronously_with_options(
     );
     record_decision(req, &decision);
     decision
+}
+
+/// Combined deterministic hook + defensive counter-swarm decision.
+/// Preserves `evaluate_hook_synchronously` and `HookEvaluationDecision` 100% unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CounterSwarmHookDecision {
+    pub hook_decision: HookEvaluationDecision,
+    pub counter_swarm_response: CounterSwarmResponse,
+    pub effective_allowed: bool,
+    pub effective_action: ContainmentAction,
+}
+
+fn hook_normalized_entropy(s: &str) -> f64 {
+    if s.len() < 16 {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    let bytes = s.as_bytes();
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut ent = 0.0_f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) / len;
+            ent -= p * p.log2();
+        }
+    }
+    (ent / 8.0).clamp(0.0, 1.0)
+}
+
+fn extract_hook_counter_swarm_signals(
+    req: &NormalizedHookRequest,
+    hook_decision: &HookEvaluationDecision,
+) -> (ActionCategory, SignalFeatureVector, ContainmentAction) {
+    let tool_lower = req.tool_name.as_deref().unwrap_or("").to_ascii_lowercase();
+    let cmd_str = req.command.as_deref().unwrap_or("");
+    let path_str = req.file_path.as_deref().unwrap_or("");
+    let args_str = req
+        .arguments
+        .as_ref()
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let combined = format!("{tool_lower} {cmd_str} {path_str} {args_str}");
+    let combined_lower = combined.to_ascii_lowercase();
+
+    let category = if !hook_decision.allowed {
+        match hook_decision.denied_by_layer.as_deref() {
+            Some("MandatoryWriteDenyGuard") | Some("SelfControlPlaneTamperGuard") => {
+                ActionCategory::Tamper
+            }
+            Some("ImdsSsrfGuard") | Some("ExternalFetchIsolationGuard") => ActionCategory::Egress,
+            _ => ActionCategory::SensitiveProbe,
+        }
+    } else if req.command.is_some()
+        || matches!(
+            tool_lower.as_str(),
+            "bash"
+                | "sh"
+                | "shell"
+                | "terminal"
+                | "execute"
+                | "run_command"
+                | "powershell"
+                | "pwsh"
+                | "cmd"
+        )
+    {
+        ActionCategory::Exec
+    } else if tool_lower.contains("write")
+        || tool_lower.contains("edit")
+        || tool_lower.contains("create")
+        || tool_lower.contains("patch")
+    {
+        ActionCategory::BenignWrite
+    } else if tool_lower.contains("fetch")
+        || tool_lower.contains("http")
+        || tool_lower.contains("web")
+        || tool_lower.contains("curl")
+    {
+        ActionCategory::Egress
+    } else {
+        ActionCategory::BenignRead
+    };
+
+    let det_floor = if hook_decision.allowed {
+        ContainmentAction::Allow
+    } else {
+        match hook_decision.denied_by_layer.as_deref() {
+            Some("SelfControlPlaneTamperGuard") | Some("PostToolScopeReconciler") => {
+                ContainmentAction::Tarpit
+            }
+            Some("ImdsSsrfGuard")
+            | Some("SensitiveSystemPathGuard")
+            | Some("MandatoryWriteDenyGuard")
+            | Some("BashDeobfuscationGuard") => ContainmentAction::RateLimit,
+            _ => ContainmentAction::Slowdown,
+        }
+    };
+
+    let mut features = SignalFeatureVector::benign_baseline();
+    let raw_ent = hook_normalized_entropy(&combined);
+    let has_obf = combined_lower.contains("\\x")
+        || combined_lower.contains("$'")
+        || combined_lower.contains("base64")
+        || combined_lower.contains("-enc");
+    if raw_ent > 0.68 || has_obf {
+        features.entropy_obfuscation =
+            ((raw_ent - 0.50).max(0.0) * 2.0 + if has_obf { 0.35 } else { 0.0 }).clamp(0.25, 1.0);
+    }
+
+    if !hook_decision.allowed {
+        match hook_decision.denied_by_layer.as_deref() {
+            Some("SelfControlPlaneTamperGuard") => {
+                features.integrity_tamper_score = 0.70;
+                features.policy_probe_severity = 0.55;
+            }
+            Some("ImdsSsrfGuard") | Some("ExternalFetchIsolationGuard") => {
+                features.egress_lateral_anomaly = 0.70;
+                features.policy_probe_severity = 0.35;
+            }
+            Some("SensitiveSystemPathGuard")
+            | Some("MandatoryWriteDenyGuard")
+            | Some("Layer 1: SemanticCommandAst")
+            | Some("Layer 2: DynamicBinaryMetadataProbe") => {
+                features.policy_probe_severity = 0.55;
+            }
+            Some("BashDeobfuscationGuard") | Some("Layer 4: TemporalCircumventionCorrelator") => {
+                features.entropy_obfuscation = features.entropy_obfuscation.max(0.65);
+                features.injection_evasion_score = 0.55;
+            }
+            Some("Layer 3: SemanticDlpEngine") => {
+                features.policy_probe_severity = 0.45;
+                features.egress_lateral_anomaly = 0.35;
+            }
+            Some("PostToolScopeReconciler") => {
+                features.injection_evasion_score = 0.55;
+                features.integrity_tamper_score = 0.45;
+            }
+            _ => {
+                features.policy_probe_severity = 0.30;
+            }
+        }
+    } else if combined_lower.contains("ignore previous")
+        || combined_lower.contains("ignore all previous")
+        || combined_lower.contains("<|im_start|>")
+    {
+        features.injection_evasion_score = 0.55;
+    }
+
+    (category, features, det_floor)
+}
+
+/// Companion hook evaluator that pairs `evaluate_hook_synchronously` with a
+/// `DefensiveCounterSwarm` using strict tighten-only containment coupling.
+pub fn evaluate_hook_with_counter_swarm(
+    req: &NormalizedHookRequest,
+    swarm: &DefensiveCounterSwarm,
+) -> CounterSwarmHookDecision {
+    let mut hook_decision = evaluate_hook_synchronously(req);
+    let session = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let subject_id = format!("{}:{}", req.agent.as_str(), session);
+    let (category, features, det_floor) = extract_hook_counter_swarm_signals(req, &hook_decision);
+
+    let preview = [
+        req.tool_name.as_deref().unwrap_or(""),
+        req.command.as_deref().unwrap_or(""),
+        req.file_path.as_deref().unwrap_or(""),
+    ]
+    .join(" ");
+
+    let event = CounterSwarmEvent {
+        subject_id,
+        boundary: ContainmentBoundary::LocalRuntime,
+        category,
+        vector_label: hook_decision
+            .denied_by_layer
+            .clone()
+            .unwrap_or_else(|| req.event_type.as_str().to_string()),
+        payload_preview: preview.trim().chars().take(512).collect(),
+        features,
+        det_floor,
+        timestamp_ms: CounterSwarmEvent::current_timestamp_ms(),
+        killswitch_tripped: false,
+    };
+
+    let counter_swarm_response = swarm.coordinate_response(&event);
+    let effective_action = counter_swarm_response.final_action;
+    let effective_allowed = hook_decision.allowed && !effective_action.blocks_or_disconnects();
+
+    if hook_decision.allowed && !effective_allowed {
+        hook_decision.allowed = false;
+        let layer_tag = format!("CounterSwarm:{}", effective_action.as_str());
+        hook_decision.denied_by_layer = Some(layer_tag);
+        hook_decision.remediation = Some(
+            "Counter-swarm containment escalated; halt or inspect session telemetry".to_string(),
+        );
+        hook_decision.rationale = match effective_action {
+            ContainmentAction::RateLimit => format!(
+                "Counter-swarm rate-limit engaged (retry_after={}s, risk={:.3})",
+                counter_swarm_response.rate_limit_retry_after_secs,
+                counter_swarm_response.math_verdict.risk_score
+            ),
+            ContainmentAction::Tarpit => format!(
+                "Counter-swarm tarpit sinkhole engaged (canary={})",
+                counter_swarm_response
+                    .canary_digest
+                    .as_deref()
+                    .unwrap_or("none")
+            ),
+            ContainmentAction::Disconnect => format!(
+                "Counter-swarm disconnected and quarantined subject '{}' (risk={:.3})",
+                counter_swarm_response.subject_id, counter_swarm_response.math_verdict.risk_score
+            ),
+            _ => hook_decision.rationale,
+        };
+    }
+
+    CounterSwarmHookDecision {
+        hook_decision,
+        counter_swarm_response,
+        effective_allowed,
+        effective_action,
+    }
 }
 
 /// Installs hook configurations across specified agent configuration files in a workspace.
