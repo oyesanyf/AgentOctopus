@@ -455,7 +455,7 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                 println!(
                     "octopus hook — Evaluate or install AI coding-agent RT-ASP hooks\n\n\
                      USAGE:\n\
-                     \x20 octopus hook evaluate [--agent <claude|cursor|copilot|opencode|mcp>] [--event <NAME>] [--post]\n\
+                     \x20 octopus hook evaluate [--agent <claude|cursor|copilot|opencode|mcp>] [--event <NAME>] [--post] [--opaque] [--require-fetch-isolation]\n\
                      \x20 octopus hook install [--workspace <DIR>] [--agents <claude,cursor,copilot,opencode>]\n"
                 );
                 return Some(0);
@@ -513,8 +513,9 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                 }
             } else if hook_sub == "evaluate" || hook_sub.starts_with('-') {
                 use crate::security::agent_hooks::{
-                    evaluate_hook_synchronously, format_claude_response, format_copilot_response,
-                    format_cursor_response, format_mcp_error_response, format_opencode_response,
+                    evaluate_hook_synchronously_with_options, format_claude_response_with_mode,
+                    format_copilot_response_with_mode, format_cursor_response_with_mode,
+                    format_mcp_error_response_with_mode, format_opencode_response_with_mode,
                     parse_claude_request, parse_copilot_request, parse_cursor_request,
                     parse_mcp_call_request, parse_opencode_request, SupportedAgentKind,
                 };
@@ -531,6 +532,13 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                 let mut agent = SupportedAgentKind::Claude;
                 let mut event_name = "PreToolUse".to_string();
                 let mut is_post = false;
+                let mut opaque = std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                let mut require_fetch_isolation =
+                    std::env::var("AGENTOCTOPUS_REQUIRE_FETCH_ISOLATION")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
                 let mut i = if hook_sub == "evaluate" { 3 } else { 2 };
                 while i < cli_args.len() {
                     if cli_args[i] == "--agent" {
@@ -558,6 +566,10 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                         }
                     } else if cli_args[i] == "--post" {
                         is_post = true;
+                    } else if cli_args[i] == "--opaque" {
+                        opaque = true;
+                    } else if cli_args[i] == "--require-fetch-isolation" {
+                        require_fetch_isolation = true;
                     }
                     i += 1;
                 }
@@ -581,18 +593,30 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                     }
                 };
 
-                let decision = evaluate_hook_synchronously(&req);
+                let decision =
+                    evaluate_hook_synchronously_with_options(&req, require_fetch_isolation);
                 let (exit_code, output) = match agent {
-                    SupportedAgentKind::Claude => format_claude_response(&decision),
-                    SupportedAgentKind::Cursor => format_cursor_response(&decision),
-                    SupportedAgentKind::Copilot => format_copilot_response(&decision),
-                    SupportedAgentKind::OpenCode => format_opencode_response(&decision),
+                    SupportedAgentKind::Claude => {
+                        format_claude_response_with_mode(&decision, opaque)
+                    }
+                    SupportedAgentKind::Cursor => {
+                        format_cursor_response_with_mode(&decision, opaque)
+                    }
+                    SupportedAgentKind::Copilot => {
+                        format_copilot_response_with_mode(&decision, opaque)
+                    }
+                    SupportedAgentKind::OpenCode => {
+                        format_opencode_response_with_mode(&decision, opaque)
+                    }
                     SupportedAgentKind::Mcp => {
                         if decision.allowed {
                             (0, String::new())
                         } else {
                             let rpc_id = req.rpc_id.clone().unwrap_or(serde_json::Value::Null);
-                            (0, format_mcp_error_response(&rpc_id, &decision))
+                            (
+                                0,
+                                format_mcp_error_response_with_mode(&rpc_id, &decision, opaque),
+                            )
                         }
                     }
                 };
@@ -766,10 +790,20 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                 AbiboMediationCoordinator, McpMediationRequest, NonHumanIdentityRecord,
             };
             use crate::security::agent_hooks::{
-                evaluate_hook_synchronously, format_mcp_error_response, parse_mcp_call_request,
-                HookEvaluationDecision,
+                evaluate_hook_synchronously_with_options, format_mcp_error_response_with_mode,
+                parse_mcp_call_request, HookEvaluationDecision,
             };
             use std::io::{BufRead, Write};
+
+            let mcp_opaque = cli_args.iter().any(|a| a == "--opaque")
+                || std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+            let mcp_require_fetch_isolation =
+                cli_args.iter().any(|a| a == "--require-fetch-isolation")
+                    || std::env::var("AGENTOCTOPUS_REQUIRE_FETCH_ISOLATION")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
 
             let abibo = AbiboMediationCoordinator::default();
             abibo.register_nhi(NonHumanIdentityRecord {
@@ -794,10 +828,12 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                     continue;
                 }
                 if let Ok(req) = parse_mcp_call_request(&line) {
-                    let decision = evaluate_hook_synchronously(&req);
+                    let decision =
+                        evaluate_hook_synchronously_with_options(&req, mcp_require_fetch_isolation);
                     if !decision.allowed {
                         let rpc_id = req.rpc_id.clone().unwrap_or(serde_json::Value::Null);
-                        let resp = format_mcp_error_response(&rpc_id, &decision);
+                        let resp =
+                            format_mcp_error_response_with_mode(&rpc_id, &decision, mcp_opaque);
                         let _ = writeln!(stdout, "{}", resp);
                         let _ = stdout.flush();
                         continue;
@@ -868,7 +904,8 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                             ),
                             duration_us: 0,
                         };
-                        let resp = format_mcp_error_response(&rpc_id, &abibo_dec);
+                        let resp =
+                            format_mcp_error_response_with_mode(&rpc_id, &abibo_dec, mcp_opaque);
                         let _ = writeln!(stdout, "{}", resp);
                         let _ = stdout.flush();
                         continue;
@@ -1088,8 +1125,8 @@ pub fn execute_abibo_cli(sub_args: &[String]) -> i32 {
 /// Executes `octopus harness <doctor|check|eval>` subcommands deterministically.
 pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
     use crate::harness::{
-        audit_workspace_grounding, evaluate_antigravity_pre_tool_use_json, AgentHarness,
-        HarnessAction, HarnessConfig,
+        audit_workspace_grounding, evaluate_antigravity_pre_tool_use_json_with_options,
+        AgentHarness, HarnessAction, HarnessConfig,
     };
     use crate::security::agentjacking_guard::OutboundChannelKind;
     use std::io::Read;
@@ -1102,7 +1139,7 @@ pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
              \x20 octopus harness doctor [--workspace <DIR>] [--json]\n\
              \x20 octopus harness check  [--workspace <DIR>] [--json]\n\
              \x20 octopus harness monitorability-bench [--suite <all|control_arena|sandbox_escape|puzzles|cot_control|time_horizon|datasets>] [--json]\n\
-             \x20 octopus harness eval   --antigravity-hook   (reads Antigravity PreToolUse JSON on stdin)\n\
+             \x20 octopus harness eval   --antigravity-hook [--opaque] [--require-fetch-isolation]   (reads Antigravity PreToolUse JSON on stdin)\n\
              \x20 octopus harness eval   --action <exec|network|file_read|file_write|outbound|replication> [OPTIONS]\n\n\
              EVAL OPTIONS:\n\
              \x20 --image <BIN> --cmd <CMDLINE>              For --action exec\n\
@@ -1247,9 +1284,22 @@ pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
         }
         "eval" => {
             if sub_args.iter().any(|a| a == "--antigravity-hook") {
+                let opaque = sub_args.iter().any(|a| a == "--opaque")
+                    || std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
+                let require_fetch_isolation =
+                    sub_args.iter().any(|a| a == "--require-fetch-isolation")
+                        || std::env::var("AGENTOCTOPUS_REQUIRE_FETCH_ISOLATION")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
                 let mut stdin_buf = String::new();
                 let _ = std::io::stdin().read_to_string(&mut stdin_buf);
-                let out = evaluate_antigravity_pre_tool_use_json(&stdin_buf);
+                let out = evaluate_antigravity_pre_tool_use_json_with_options(
+                    &stdin_buf,
+                    opaque,
+                    require_fetch_isolation,
+                );
                 println!("{}", serde_json::to_string(&out).unwrap_or_default());
                 // Antigravity hooks signal allow/deny via JSON stdout with exit code 0.
                 return 0;

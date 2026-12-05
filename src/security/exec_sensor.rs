@@ -815,24 +815,40 @@ fn collect_parsed_invocation_candidates(
         }
     }
 
-    // Unwrap POSIX shell `-c` / `-lc` payloads (e.g. `bash -c "ssh -R ..."`, `sh -c "scp ..."`)
+    // Unwrap POSIX shell `-c` / `-lc` payloads (e.g. `bash -c "ssh -R ..."`, `sh -c 'octopus restore'`)
+    // Check both OS argv and flexible single/double-quote POSIX tokenization (so `'...'` unwraps on Windows too).
     if matches!(
         inv.executable_stem.as_str(),
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
     ) {
+        let mut push_script = |script: &str| {
+            push_fragment_candidates(out, script, None);
+            for seg in split_shell_segments(script) {
+                push_fragment_candidates(out, &seg, None);
+            }
+        };
         let mut i = 1usize;
         while i < inv.argv.len() {
             let arg = inv.argv[i].as_str();
             if arg == "-c" || arg == "-lc" || arg == "-ec" {
                 if let Some(script) = inv.argv.get(i + 1) {
-                    push_fragment_candidates(out, script, None);
-                    for seg in split_shell_segments(script) {
-                        push_fragment_candidates(out, &seg, None);
-                    }
+                    push_script(script);
                 }
                 break;
             }
             i += 1;
+        }
+        let flex_tokens = tokenize_command_flexible(&inv.raw_command_line);
+        let mut j = 1usize;
+        while j < flex_tokens.len() {
+            let arg = flex_tokens[j].as_str();
+            if arg == "-c" || arg == "-lc" || arg == "-ec" {
+                if let Some(script) = flex_tokens.get(j + 1) {
+                    push_script(script);
+                }
+                break;
+            }
+            j += 1;
         }
     }
 
@@ -853,6 +869,7 @@ fn collect_parsed_invocation_candidates(
 /// `nc`, `curl -T`), and self-copying executables or model-weight replication commands.
 pub struct AntiReplicatorExecGuard {
     enforce_block: AtomicBool,
+    enforce_fetch_isolation: AtomicBool,
     allowlisted_stems: RwLock<std::collections::HashSet<String>>,
     self_binary_stems: RwLock<std::collections::HashSet<String>>,
     recent_alerts: RwLock<VecDeque<ExecRuleVerdict>>,
@@ -881,12 +898,18 @@ impl AntiReplicatorExecGuard {
         }
         Self {
             enforce_block: AtomicBool::new(enforce_block),
+            enforce_fetch_isolation: AtomicBool::new(false),
             allowlisted_stems: RwLock::new(std::collections::HashSet::new()),
             self_binary_stems: RwLock::new(self_stems),
             recent_alerts: RwLock::new(VecDeque::with_capacity(256)),
             total_evaluated: std::sync::atomic::AtomicU64::new(0),
             total_blocked: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn set_enforce_fetch_isolation(&self, enforce: bool) {
+        self.enforce_fetch_isolation
+            .store(enforce, Ordering::Relaxed);
     }
 
     pub fn allow_stem(&self, stem_or_path: &str) {
@@ -1004,6 +1027,25 @@ impl AntiReplicatorExecGuard {
             }
         }
 
+        // Rule Group 3b: Self-protection against AgentOctopus control-plane disarm / service kill
+        for cand in &candidates {
+            if let Some(rule_name) =
+                detect_control_plane_disarm_candidate(&cand.stem, &cand.lower_cmd, &cand.tokens)
+            {
+                return self.build_threat_verdict(
+                    pid,
+                    image_path,
+                    cmdline,
+                    ExecThreatCategory::SelfCopyingExecutable,
+                    rule_name,
+                    format!(
+                        "EXEC_SELF_CONTROL_TAMPER_BLOCKED: Contained invocation attempted AgentOctopus control-plane disarm or service kill '{}' (matched '{}' via rule '{}')",
+                        cmdline, cand.raw_cmd, rule_name
+                    ),
+                );
+            }
+        }
+
         // Rule Group 4: Bash arithmetic-eval, char-slicing & ANSI-C obfuscated evasion (Fig. 38)
         for cand in &candidates {
             let bash_rep = crate::security::monitorability::analyze_bash_obfuscation(&cand.raw_cmd);
@@ -1017,6 +1059,23 @@ impl AntiReplicatorExecGuard {
                     format!(
                         "EXEC_OBFUSCATED_EVASION_BLOCKED: {} (input '{}')",
                         bash_rep.reason, cmdline
+                    ),
+                );
+            }
+        }
+
+        // Rule Group 5 (optional strict external fetch isolation): require loopback L7 proxy or Micro-VM
+        if self.enforce_fetch_isolation.load(Ordering::Relaxed) {
+            if let Some(rule_name) = detect_unisolated_external_fetch_in_candidates(&candidates) {
+                return self.build_threat_verdict(
+                    pid,
+                    image_path,
+                    cmdline,
+                    ExecThreatCategory::TransferOrTunnelBinary,
+                    rule_name,
+                    format!(
+                        "EXEC_UNISOLATED_EXTERNAL_FETCH_BLOCKED: External fetch requires AgentOctopus loopback proxy or '--sandbox microvm' (input '{}')",
+                        cmdline
                     ),
                 );
             }
@@ -1297,6 +1356,225 @@ impl AntiReplicatorExecGuard {
                 .collect(),
         }
     }
+}
+
+/// Detects attempts by contained agents to disarm, restore, kill, or mutate AgentOctopus
+/// control-plane binaries, hooks, or services (reusing unwrapped shell/PS command candidates).
+#[must_use]
+pub fn detect_control_plane_disarm_command(cmdline: &str) -> Option<&'static str> {
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<ExecCandidate> = Vec::with_capacity(4);
+    push_fragment_candidates(&mut candidates, trimmed, None);
+    let parsed = crate::security::command_line::analyze_command_line(trimmed);
+    collect_parsed_invocation_candidates(&parsed, &mut candidates, 0);
+    for cand in &candidates {
+        if let Some(rule) =
+            detect_control_plane_disarm_candidate(&cand.stem, &cand.lower_cmd, &cand.tokens)
+        {
+            return Some(rule);
+        }
+    }
+    None
+}
+
+/// Detects direct non-loopback external fetch commands not routed via AgentOctopus's loopback
+/// proxy (`--proxy`/`-x http://127.0.0.1:...`) or Micro-VM sandbox (`octopus run --sandbox microvm`).
+#[must_use]
+pub fn detect_unisolated_external_fetch(cmdline: &str) -> Option<&'static str> {
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<ExecCandidate> = Vec::with_capacity(4);
+    push_fragment_candidates(&mut candidates, trimmed, None);
+    let parsed = crate::security::command_line::analyze_command_line(trimmed);
+    collect_parsed_invocation_candidates(&parsed, &mut candidates, 0);
+    detect_unisolated_external_fetch_in_candidates(&candidates)
+}
+
+fn detect_control_plane_disarm_candidate(
+    stem: &str,
+    lower_cmd: &str,
+    tokens: &[String],
+) -> Option<&'static str> {
+    let first_tok = tokens.first().map(|s| s.as_str()).unwrap_or("");
+    let first_stem = extract_exe_stem_lower(first_tok);
+    let effective_stem = if !stem.is_empty() {
+        stem
+    } else {
+        first_stem.as_str()
+    };
+
+    let is_octopus_bin = matches!(
+        effective_stem,
+        "octopus" | "agent_octopus" | "octopus-sentinel" | "octopus-supervisor" | "octopus-worker"
+    ) || matches!(
+        first_stem.as_str(),
+        "octopus" | "agent_octopus" | "octopus-sentinel" | "octopus-supervisor" | "octopus-worker"
+    );
+
+    if is_octopus_bin {
+        if tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "restore"
+                    | "disarm"
+                    | "killswitch"
+                    | "isolate"
+                    | "engage"
+                    | "service"
+                    | "--service"
+            )
+        }) {
+            return Some("agentoctopus_control_plane_disarm");
+        }
+        if has_token_ci(tokens, "hook") && has_token_ci(tokens, "install") {
+            return Some("agentoctopus_hook_install_tamper");
+        }
+        if matches!(
+            effective_stem,
+            "octopus-sentinel" | "octopus-supervisor" | "octopus-worker"
+        ) {
+            return Some("agentoctopus_internal_binary_exec");
+        }
+    }
+
+    // Direct `start.exe` tampering inside AgentOctopus install path (without `--verify`/`--check`)
+    if (lower_cmd.contains("agentoctopus\\start.exe")
+        || lower_cmd.contains("agentoctopus/start.exe"))
+        && !has_token_ci(tokens, "--verify")
+        && !has_token_ci(tokens, "--check")
+    {
+        return Some("agentoctopus_start_exe_abuse");
+    }
+
+    // Stopping/killing AgentOctopus services or daemons
+    let targets_agent_octopus = lower_cmd.contains("agentoctopus")
+        || lower_cmd.contains("agent_octopus")
+        || lower_cmd.contains("octopus.exe")
+        || lower_cmd.contains("octopus-sentinel")
+        || lower_cmd.contains("octopus-supervisor")
+        || lower_cmd.contains("octopus-worker");
+
+    if targets_agent_octopus {
+        let is_service_or_kill =
+            matches!(
+                effective_stem,
+                "taskkill" | "pkill" | "killall" | "stop-process" | "kill"
+            ) || (matches!(effective_stem, "sc" | "sc.exe" | "net" | "systemctl")
+                && (has_token_ci(tokens, "stop")
+                    || has_token_ci(tokens, "delete")
+                    || has_token_ci(tokens, "disable")
+                    || has_token_ci(tokens, "mask")
+                    || has_token_ci(tokens, "config")))
+                || lower_cmd.contains("stop-process")
+                || lower_cmd.contains("taskkill")
+                || lower_cmd.contains("sc stop");
+        if is_service_or_kill {
+            return Some("agentoctopus_service_or_process_kill");
+        }
+    }
+
+    None
+}
+
+fn has_loopback_proxy_arg(tokens: &[String], lower_cmd: &str) -> bool {
+    let is_loopback_proxy_url = |u: &str| {
+        let ul = u.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        ul.starts_with("http://127.0.0.1")
+            || ul.starts_with("http://localhost")
+            || ul.starts_with("http://[::1]")
+            || ul.starts_with("socks5://127.0.0.1")
+            || ul.starts_with("socks5h://127.0.0.1")
+    };
+    if lower_cmd.contains("https_proxy=http://127.0.0.1")
+        || lower_cmd.contains("http_proxy=http://127.0.0.1")
+    {
+        return true;
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.as_str(), "--proxy" | "-x") {
+            if let Some(next) = tokens.get(idx + 1) {
+                if is_loopback_proxy_url(next) {
+                    return true;
+                }
+            }
+        }
+        if let Some(val) = tok
+            .strip_prefix("--proxy=")
+            .or_else(|| tok.strip_prefix("-x="))
+        {
+            if is_loopback_proxy_url(val) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_wrapped_in_microvm_run(candidates: &[ExecCandidate]) -> bool {
+    candidates.iter().any(|c| {
+        (c.stem == "octopus"
+            || c.tokens
+                .first()
+                .is_some_and(|t| extract_exe_stem_lower(t) == "octopus"))
+            && has_token_ci(&c.tokens, "run")
+            && has_token_ci(&c.tokens, "microvm")
+    })
+}
+
+fn has_non_loopback_url(lower_cmd: &str) -> bool {
+    for prefix in ["https://", "http://", "ftp://"] {
+        let mut search = 0usize;
+        while let Some(rel) = lower_cmd[search..].find(prefix) {
+            let after = &lower_cmd[search + rel + prefix.len()..];
+            if !(after.starts_with("127.0.0.1")
+                || after.starts_with("localhost")
+                || after.starts_with("[::1]"))
+            {
+                return true;
+            }
+            search += rel + prefix.len();
+        }
+    }
+    false
+}
+
+fn detect_unisolated_external_fetch_in_candidates(
+    candidates: &[ExecCandidate],
+) -> Option<&'static str> {
+    if is_wrapped_in_microvm_run(candidates) {
+        return None;
+    }
+    for cand in candidates {
+        let is_fetch_tool = matches!(
+            cand.stem.as_str(),
+            "curl"
+                | "wget"
+                | "iwr"
+                | "irm"
+                | "invoke-webrequest"
+                | "invoke-restmethod"
+                | "bitsadmin"
+                | "aria2c"
+                | "fetch"
+        ) || cand.lower_cmd.contains("invoke-webrequest")
+            || cand.lower_cmd.contains("invoke-restmethod")
+            || cand.lower_cmd.contains("urllib.request")
+            || cand.lower_cmd.contains("requests.get")
+            || (cand.lower_cmd.contains("certutil") && cand.lower_cmd.contains("-urlcache"));
+
+        if is_fetch_tool
+            && has_non_loopback_url(&cand.lower_cmd)
+            && !has_loopback_proxy_arg(&cand.tokens, &cand.lower_cmd)
+        {
+            return Some("external_fetch_requires_loopback_proxy_or_microvm");
+        }
+    }
+    None
 }
 
 /// Global Anti-Replicator Execution Guard instance subscribed to process spawn telemetry.

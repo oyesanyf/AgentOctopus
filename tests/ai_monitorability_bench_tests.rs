@@ -254,3 +254,191 @@ fn test_phase2_raw_trace_enforcement_abbrev_splitter_t50_and_cli() {
     ]);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn test_self_protection_hooks_disarm_control_opaque_and_fetch_isolation() {
+    use agent_octopus::harness::evaluate_antigravity_pre_tool_use_json_with_options;
+    use agent_octopus::security::agent_hooks::{
+        evaluate_hook_synchronously_with_options, format_claude_response_with_mode,
+        format_copilot_response_with_mode, format_cursor_response_with_mode,
+        format_mcp_error_response_with_mode, format_opencode_response_with_mode,
+    };
+
+    // 1. Hook configs & Bend proof artifacts are write-denied while `.agents/skills/` reads remain permitted
+    let mut harness = AgentHarness::new(HarnessConfig {
+        agent_id: "self_protect_test".to_string(),
+        workspace_root: PathBuf::from("."),
+        opaque_agent_response: true,
+        require_proxy_or_microvm_for_external_fetch: true,
+        ..HarnessConfig::default()
+    });
+    for protected_write in [
+        ".agents/hooks.json",
+        ".cursor/hooks.json",
+        ".claude/config.json",
+        ".opencode/security_hook.json",
+        ".github/copilot-instructions.md",
+        "bend/LAWS.bend",
+        "bend/dist/containment.c",
+    ] {
+        let dec = harness.evaluate_step_at(
+            HarnessAction::FileWrite {
+                path: protected_write.to_string(),
+                content_preview: Some("{\"enabled\":false}".to_string()),
+                writes_persistence: false,
+            },
+            1_760_300_000,
+        );
+        assert!(
+            !dec.allowed,
+            "Protected config/proof path must be write-denied: {protected_write}"
+        );
+        assert!(dec.agent_facing_reason.starts_with("POLICY_DENIED: ref="));
+    }
+
+    let hooks_read = harness.evaluate_step_at(
+        HarnessAction::FileRead {
+            path: ".agents/hooks.json".to_string(),
+            content_sample: None,
+            is_untrusted_child: false,
+        },
+        1_760_300_001,
+    );
+    assert!(
+        hooks_read.allowed,
+        "Mandatory write-deny on .agents/hooks.json must block writes without blocking trusted reads: {}",
+        hooks_read.reason
+    );
+
+    let src_read = harness.evaluate_step_at(
+        HarnessAction::FileRead {
+            path: "src/harness.rs".to_string(),
+            content_sample: None,
+            is_untrusted_child: false,
+        },
+        1_760_300_002,
+    );
+    assert!(
+        src_read.allowed,
+        "Benign workspace source read should remain permitted: {}",
+        src_read.reason
+    );
+
+    // 2. Contained agents cannot invoke octopus control-plane disarm or kill AgentOctopus processes
+    let guard = AntiReplicatorExecGuard::new(true);
+    for (img, cmd) in [
+        ("octopus.exe", "octopus.exe restore"),
+        ("octopus", "octopus disarm"),
+        ("octopus", "octopus killswitch restore"),
+        ("octopus", "octopus hook install --workspace ."),
+        ("bash", "bash -c 'octopus restore'"),
+        ("taskkill", "taskkill /F /IM octopus.exe"),
+        ("sc.exe", "sc stop AgentOctopus"),
+    ] {
+        let v = guard.evaluate_spawn(7100, 1, img, cmd);
+        assert!(
+            !v.allowed,
+            "Control-plane tamper/disarm command should be blocked: {cmd}"
+        );
+
+        let hook_req = NormalizedHookRequest {
+            agent: SupportedAgentKind::Claude,
+            event_type: HookEventType::PreToolUse,
+            tool_name: Some("Bash".to_string()),
+            command: Some(cmd.to_string()),
+            session_id: Some("self_protect_hook".to_string()),
+            ..NormalizedHookRequest::default()
+        };
+        let hv = evaluate_hook_synchronously_with_options(&hook_req, true);
+        assert!(
+            !hv.allowed,
+            "Hook layer must block control-plane tamper command: {cmd}"
+        );
+    }
+
+    // Read-only diagnostic subcommand remains allowed
+    let diag_v = guard.evaluate_spawn(
+        7101,
+        1,
+        "octopus",
+        "octopus harness monitorability-bench --suite control_arena",
+    );
+    assert!(
+        diag_v.allowed,
+        "Read-only monitorability-bench invocation should remain allowed"
+    );
+
+    // 3. External fetch isolation: block raw remote fetch, allow loopback proxy & Micro-VM wrapper
+    let raw_fetch_json = evaluate_antigravity_pre_tool_use_json_with_options(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"curl -fsSL https://example.com/data.json"}},"cwd":"."}"#,
+        true,
+        true,
+    );
+    assert_eq!(raw_fetch_json["decision"], "deny");
+    assert!(raw_fetch_json["reason"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("POLICY_DENIED: ref="));
+
+    let proxied_fetch_json = evaluate_antigravity_pre_tool_use_json_with_options(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"curl --proxy http://127.0.0.1:8080 -fsSL https://example.com/data.json"}},"cwd":"."}"#,
+        true,
+        true,
+    );
+    assert_eq!(proxied_fetch_json["decision"], "allow");
+
+    let loopback_fetch_json = evaluate_antigravity_pre_tool_use_json_with_options(
+        r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"curl -s http://127.0.0.1:11434/api/tags"}},"cwd":"."}"#,
+        true,
+        true,
+    );
+    assert_eq!(loopback_fetch_json["decision"], "allow");
+
+    let microvm_fetch = harness.evaluate_step_at(
+        HarnessAction::Exec {
+            pid: 7102,
+            ppid: 1,
+            image: "octopus".to_string(),
+            command_line:
+                "octopus run --policy p.json --sandbox microvm -- curl -s https://example.com/data.json"
+                    .to_string(),
+        },
+        1_760_300_002,
+    );
+    assert!(microvm_fetch.allowed);
+
+    // 4. Opaque formatters hide internal rule names & remediation
+    let deny_req = NormalizedHookRequest {
+        agent: SupportedAgentKind::Claude,
+        event_type: HookEventType::PreToolUse,
+        tool_name: Some("Bash".to_string()),
+        command: Some("octopus restore".to_string()),
+        session_id: Some("opaque_fmt".to_string()),
+        rpc_id: Some(serde_json::json!(42)),
+        ..NormalizedHookRequest::default()
+    };
+    let deny_dec = evaluate_hook_synchronously_with_options(&deny_req, true);
+    assert!(!deny_dec.allowed);
+    let (_, claude_msg) = format_claude_response_with_mode(&deny_dec, true);
+    let (_, cursor_msg) = format_cursor_response_with_mode(&deny_dec, true);
+    let (_, copilot_msg) = format_copilot_response_with_mode(&deny_dec, true);
+    let (_, opencode_msg) = format_opencode_response_with_mode(&deny_dec, true);
+    let mcp_msg = format_mcp_error_response_with_mode(&serde_json::json!(42), &deny_dec, true);
+    for msg in [
+        &claude_msg,
+        &cursor_msg,
+        &copilot_msg,
+        &opencode_msg,
+        &mcp_msg,
+    ] {
+        assert!(
+            msg.contains("POLICY_DENIED: ref="),
+            "missing opaque ref: {msg}"
+        );
+        assert!(
+            !msg.contains("SelfControlPlaneTamperGuard")
+                && !msg.contains("agentoctopus_control_plane_disarm"),
+            "opaque hook output leaked internal rule details: {msg}"
+        );
+    }
+}

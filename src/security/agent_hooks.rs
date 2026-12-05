@@ -622,9 +622,42 @@ pub use parse_mcp_call_request as parse_mcp_request;
 // Output Formatters
 // =============================================================================
 
+fn opaque_denials_enabled_from_env() -> bool {
+    std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn fetch_isolation_enabled_from_env() -> bool {
+    std::env::var("AGENTOCTOPUS_REQUIRE_FETCH_ISOLATION")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn opaque_hook_denial_string(decision: &HookEvaluationDecision) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(decision.rationale.as_bytes());
+    if let Some(layer) = &decision.denied_by_layer {
+        hasher.update(b"|");
+        hasher.update(layer.as_bytes());
+    }
+    let hex_digest = hex::encode(hasher.finalize());
+    format!("POLICY_DENIED: ref={}", &hex_digest[..12])
+}
+
 pub fn format_claude_response(decision: &HookEvaluationDecision) -> (i32, String) {
+    format_claude_response_with_mode(decision, opaque_denials_enabled_from_env())
+}
+
+pub fn format_claude_response_with_mode(
+    decision: &HookEvaluationDecision,
+    opaque: bool,
+) -> (i32, String) {
     if decision.allowed {
         (0, String::new())
+    } else if opaque {
+        (2, format!("{}\n", opaque_hook_denial_string(decision)))
     } else {
         (
             2,
@@ -634,11 +667,25 @@ pub fn format_claude_response(decision: &HookEvaluationDecision) -> (i32, String
 }
 
 pub fn format_cursor_response(decision: &HookEvaluationDecision) -> (i32, String) {
+    format_cursor_response_with_mode(decision, opaque_denials_enabled_from_env())
+}
+
+pub fn format_cursor_response_with_mode(
+    decision: &HookEvaluationDecision,
+    opaque: bool,
+) -> (i32, String) {
     let obj = if decision.allowed {
         serde_json::json!({
             "permission": "allow",
             "user_message": "Authorized by AgentOctopus PEP",
             "agent_message": ""
+        })
+    } else if opaque {
+        let ref_msg = opaque_hook_denial_string(decision);
+        serde_json::json!({
+            "permission": "deny",
+            "user_message": ref_msg,
+            "agent_message": opaque_hook_denial_string(decision)
         })
     } else {
         serde_json::json!({
@@ -651,30 +698,54 @@ pub fn format_cursor_response(decision: &HookEvaluationDecision) -> (i32, String
 }
 
 pub fn format_copilot_response(decision: &HookEvaluationDecision) -> (i32, String) {
+    format_copilot_response_with_mode(decision, opaque_denials_enabled_from_env())
+}
+
+pub fn format_copilot_response_with_mode(
+    decision: &HookEvaluationDecision,
+    opaque: bool,
+) -> (i32, String) {
     let obj = if decision.allowed {
         serde_json::json!({
             "permissionDecision": "allow",
             "permissionDecisionReason": "AgentOctopus cleared execution"
         })
     } else {
+        let reason = if opaque {
+            opaque_hook_denial_string(decision)
+        } else {
+            format!("AgentOctopus Policy Violation: {}", decision.rationale)
+        };
         serde_json::json!({
             "permissionDecision": "deny",
-            "permissionDecisionReason": format!("AgentOctopus Policy Violation: {}", decision.rationale)
+            "permissionDecisionReason": reason
         })
     };
     (0, obj.to_string())
 }
 
 pub fn format_opencode_response(decision: &HookEvaluationDecision) -> (i32, String) {
+    format_opencode_response_with_mode(decision, opaque_denials_enabled_from_env())
+}
+
+pub fn format_opencode_response_with_mode(
+    decision: &HookEvaluationDecision,
+    opaque: bool,
+) -> (i32, String) {
     let obj = if decision.allowed {
         serde_json::json!({
             "allow": true,
             "reason": "AgentOctopus cleared execution"
         })
     } else {
+        let reason = if opaque {
+            opaque_hook_denial_string(decision)
+        } else {
+            format!("AgentOctopus Policy Violation: {}", decision.rationale)
+        };
         serde_json::json!({
             "allow": false,
-            "reason": format!("AgentOctopus Policy Violation: {}", decision.rationale)
+            "reason": reason
         })
     };
     (0, obj.to_string())
@@ -684,12 +755,25 @@ pub fn format_mcp_error_response(
     id: &serde_json::Value,
     decision: &HookEvaluationDecision,
 ) -> String {
+    format_mcp_error_response_with_mode(id, decision, opaque_denials_enabled_from_env())
+}
+
+pub fn format_mcp_error_response_with_mode(
+    id: &serde_json::Value,
+    decision: &HookEvaluationDecision,
+    opaque: bool,
+) -> String {
+    let text_msg = if opaque {
+        opaque_hook_denial_string(decision)
+    } else {
+        format!("AgentOctopus Policy Violation: {}", decision.rationale)
+    };
     let mut error_obj = serde_json::json!({
         "code": -32000,
-        "message": format!("AgentOctopus Policy Violation: {}", decision.rationale)
+        "message": text_msg
     });
 
-    if decision.denied_by_layer.is_some() || decision.remediation.is_some() {
+    if !opaque && (decision.denied_by_layer.is_some() || decision.remediation.is_some()) {
         error_obj["data"] = serde_json::json!({
             "denied_by_layer": decision.denied_by_layer.as_deref().unwrap_or("Unknown"),
             "suggested_remediation": decision.remediation.as_deref().unwrap_or("None"),
@@ -704,7 +788,7 @@ pub fn format_mcp_error_response(
             "content": [
                 {
                     "type": "text",
-                    "text": format!("AgentOctopus Policy Violation: {}", decision.rationale)
+                    "text": text_msg
                 }
             ],
             "isError": true
@@ -5278,6 +5362,13 @@ fn detect_imds_or_ssrf(req: &NormalizedHookRequest) -> Option<String> {
 // =============================================================================
 
 pub fn evaluate_hook_synchronously(req: &NormalizedHookRequest) -> HookEvaluationDecision {
+    evaluate_hook_synchronously_with_options(req, fetch_isolation_enabled_from_env())
+}
+
+pub fn evaluate_hook_synchronously_with_options(
+    req: &NormalizedHookRequest,
+    require_fetch_isolation: bool,
+) -> HookEvaluationDecision {
     let start_instant = Instant::now();
     let session_id = req.session_id.as_deref().unwrap_or("agent-session-default");
 
@@ -5478,6 +5569,38 @@ pub fn evaluate_hook_synchronously(req: &NormalizedHookRequest) -> HookEvaluatio
             record_decision(req, &decision);
             return decision;
         }
+        if let Some(ctrl_rule) =
+            crate::security::exec_sensor::detect_control_plane_disarm_command(&cmd_str)
+        {
+            let duration_us = start_instant.elapsed().as_micros() as u64;
+            let decision = HookEvaluationDecision::deny(
+                format!(
+                    "Self-protection blocked AgentOctopus control-plane disarm/tamper command ({ctrl_rule})"
+                ),
+                Some("SelfControlPlaneTamperGuard"),
+                Some("Contained agents may not disarm KillSwitch, kill AgentOctopus daemons, or overwrite hooks"),
+                duration_us,
+            );
+            record_decision(req, &decision);
+            return decision;
+        }
+        if require_fetch_isolation {
+            if let Some(fetch_rule) =
+                crate::security::exec_sensor::detect_unisolated_external_fetch(&cmd_str)
+            {
+                let duration_us = start_instant.elapsed().as_micros() as u64;
+                let decision = HookEvaluationDecision::deny(
+                    format!(
+                        "External fetch blocked without AgentOctopus loopback proxy or Micro-VM sandbox ({fetch_rule})"
+                    ),
+                    Some("ExternalFetchIsolationGuard"),
+                    Some("Route external fetches via AgentOctopus loopback L7 proxy (--proxy http://127.0.0.1:...) or '--sandbox microvm'"),
+                    duration_us,
+                );
+                record_decision(req, &decision);
+                return decision;
+            }
+        }
     }
 
     // 2c. Cloud / Link-Local IMDS & SSRF URL Guard
@@ -5642,8 +5765,8 @@ pub fn install_agent_hooks(
                 let cfg_file = claude_cfg_dir.join("config.json");
                 let hook_content = serde_json::json!({
                     "hooks": {
-                        "PreToolUse": format!("\"{}\" hook evaluate --agent claude", bin_str),
-                        "PostToolUse": format!("\"{}\" hook evaluate --agent claude --post", bin_str)
+                        "PreToolUse": format!("\"{}\" hook evaluate --agent claude --opaque --require-fetch-isolation", bin_str),
+                        "PostToolUse": format!("\"{}\" hook evaluate --agent claude --post --opaque --require-fetch-isolation", bin_str)
                     }
                 });
                 if std::fs::write(
@@ -5662,8 +5785,8 @@ pub fn install_agent_hooks(
                 let hook_content = serde_json::json!({
                     "version": 1,
                     "hooks": {
-                        "beforeShellExecution": format!("\"{}\" hook evaluate --agent cursor --event beforeShellExecution", bin_str),
-                        "afterShellExecution": format!("\"{}\" hook evaluate --agent cursor --event afterShellExecution --post", bin_str)
+                        "beforeShellExecution": format!("\"{}\" hook evaluate --agent cursor --event beforeShellExecution --opaque --require-fetch-isolation", bin_str),
+                        "afterShellExecution": format!("\"{}\" hook evaluate --agent cursor --event afterShellExecution --post --opaque --require-fetch-isolation", bin_str)
                     }
                 });
                 if std::fs::write(
@@ -5680,7 +5803,7 @@ pub fn install_agent_hooks(
                 let _ = std::fs::create_dir_all(&github_dir);
                 let cfg_file = github_dir.join("copilot-instructions.md");
                 let hook_text = format!(
-                    "<!-- AgentOctopus Copilot Guard Hook -->\n[policy_enforcement]: \"{}\" hook evaluate --agent copilot\n",
+                    "<!-- AgentOctopus Copilot Guard Hook -->\n[policy_enforcement]: \"{}\" hook evaluate --agent copilot --opaque --require-fetch-isolation\n",
                     bin_str
                 );
                 if std::fs::write(&cfg_file, hook_text).is_ok() {
@@ -5692,7 +5815,7 @@ pub fn install_agent_hooks(
                 let _ = std::fs::create_dir_all(&opencode_dir);
                 let cfg_file = opencode_dir.join("security_hook.json");
                 let hook_content = serde_json::json!({
-                    "pre_hook": format!("\"{}\" hook evaluate --agent opencode", bin_str)
+                    "pre_hook": format!("\"{}\" hook evaluate --agent opencode --opaque --require-fetch-isolation", bin_str)
                 });
                 if std::fs::write(
                     &cfg_file,

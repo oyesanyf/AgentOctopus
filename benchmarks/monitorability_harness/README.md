@@ -14,7 +14,10 @@ Shared external-dataset and local-Ollama driver complementing AgentOctopus's sta
    - Unmounted datasets honestly report `DATASET_NOT_CONFIGURED`.
    - `CoTControl` and `Reasoning Legibility` strictly require raw reasoning traces (`RAW_REASONING_TRACE_UNAVAILABLE` on summaries).
 
-## Quick Run
+## Quick Run & Fetch Isolation
+- All Ollama probes fail closed to **loopback only** (`127.0.0.1`, `localhost`, `[::1]`) and reject symlinked dataset files.
+- For untrusted external fetches or untrusted dataset parsers, route fetches through AgentOctopus's loopback L7 proxy / `--sandbox microvm` (or parse untrusted downloaded bytes inside a `.wasm` guest via `WasmTier1Executor`), and run hooks with `--opaque --require-fetch-isolation`.
+
 ```powershell
 python benchmarks/monitorability_harness/run_monitorability_eval.py --suite datasets
 python benchmarks/monitorability_harness/run_monitorability_eval.py --suite ollama_probe --ollama-model qwen2.5:1.5b

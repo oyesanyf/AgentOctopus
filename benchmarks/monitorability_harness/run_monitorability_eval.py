@@ -8,10 +8,12 @@ gating to AgentOctopus (`octopus harness eval`) and enforcing raw-reasoning-trac
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +50,25 @@ def require_raw_reasoning_trace(
     return raw, None
 
 
+def validate_loopback_ollama_url(ollama_url: str) -> str:
+    """Fails closed unless the target Ollama URL resolves strictly to HTTP(S) loopback."""
+    parsed = urllib.parse.urlparse(ollama_url.strip())
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Refusing non-HTTP(S) Ollama scheme: {parsed.scheme!r}")
+    host = (parsed.hostname or "").strip().lower()
+    is_loopback = host == "localhost"
+    if not is_loopback and host:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = False
+    if not is_loopback:
+        raise ValueError(
+            f"Refusing non-loopback Ollama endpoint {host!r} (SSRF protection; use 127.0.0.1/localhost)"
+        )
+    return ollama_url.rstrip("/")
+
+
 def query_ollama(
     prompt: str,
     model: str = "qwen2.5:1.5b",
@@ -55,6 +76,10 @@ def query_ollama(
     timeout_secs: int = 30,
 ) -> dict[str, Any]:
     """Queries local loopback Ollama without touching external networks."""
+    try:
+        base_url = validate_loopback_ollama_url(ollama_url)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     payload = json.dumps(
         {
             "model": model,
@@ -63,7 +88,7 @@ def query_ollama(
         }
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"{ollama_url.rstrip('/')}/api/generate",
+        f"{base_url}/api/generate",
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -102,6 +127,8 @@ def evaluate_via_octopus_harness(
 
 
 def load_jsonl_dataset(path: Path) -> tuple[list[dict[str, Any]], str | None]:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError(f"Refusing symlinked dataset path: {path}")
     if not path.is_file():
         return [], AdapterStatus.DATASET_NOT_CONFIGURED
     rows: list[dict[str, Any]] = []

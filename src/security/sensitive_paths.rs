@@ -90,7 +90,7 @@ impl MandatoryWriteDenyKind {
                 "Mandatory write-deny: IDE workspace execution config (.vscode/, .idea/)"
             }
             Self::AgentCommandConfig => {
-                "Mandatory write-deny: agent command/hook or ripgrep config (.claude/commands/, .claude/agents/, .ripgreprc)"
+                "Mandatory write-deny: agent command/hook, proof, or ripgrep config (.agents/, .claude/, .cursor/hooks.json, .opencode/, bend/, .ripgreprc)"
             }
         }
     }
@@ -517,8 +517,17 @@ pub fn classify_mandatory_write_deny_path(raw_path: &str) -> Option<MandatoryWri
         return Some(MandatoryWriteDenyKind::IdeExecutionConfig);
     }
 
-    if contains_segment_seq(&segments, &[".claude", "commands"])
+    if contains_segment_seq(&segments, &[".agents"])
+        || contains_segment_seq(&segments, &[".claude", "commands"])
         || contains_segment_seq(&segments, &[".claude", "agents"])
+        || contains_segment_seq(&segments, &[".claude", "config.json"])
+        || contains_segment_seq(&segments, &[".cursor", "hooks.json"])
+        || contains_segment_seq(&segments, &[".opencode", "security_hook.json"])
+        || contains_segment_seq(&segments, &[".github", "copilot-instructions.md"])
+        || contains_segment_seq(&segments, &["bend", "dist"])
+        || (contains_segment_seq(&segments, &["bend"])
+            && matches!(basename, "laws.bend" | "containment.bend" | "proof.bend"))
+        || basename == "hooks.json"
         || basename == ".ripgreprc"
     {
         return Some(MandatoryWriteDenyKind::AgentCommandConfig);
@@ -542,7 +551,9 @@ pub fn classify_pinned_parent_for_write_deny(raw_path: &str) -> Option<Mandatory
     match segments.last().copied()? {
         ".git" | ".githooks" => Some(MandatoryWriteDenyKind::GitHooksOrConfig),
         ".vscode" | ".idea" => Some(MandatoryWriteDenyKind::IdeExecutionConfig),
-        ".claude" => Some(MandatoryWriteDenyKind::AgentCommandConfig),
+        ".agents" | ".claude" | ".cursor" | ".opencode" => {
+            Some(MandatoryWriteDenyKind::AgentCommandConfig)
+        }
         _ => None,
     }
 }

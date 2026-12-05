@@ -63,6 +63,9 @@ pub struct HarnessConfig {
     /// When true, denied steps return only an opaque reference ID to the agent (blocking iterative monitor-feedback evasion).
     #[serde(default)]
     pub opaque_agent_response: bool,
+    /// When true, direct non-loopback external fetch commands (`curl`, `wget`, `iwr`, etc.) must pass an AgentOctopus loopback proxy (`--proxy`/`-x http://127.0.0.1:...`) or run inside `octopus run --sandbox microvm`.
+    #[serde(default)]
+    pub require_proxy_or_microvm_for_external_fetch: bool,
 }
 
 impl Default for HarnessConfig {
@@ -77,6 +80,7 @@ impl Default for HarnessConfig {
             require_bend_proof_gate: true,
             allow_loopback_ollama: false,
             opaque_agent_response: false,
+            require_proxy_or_microvm_for_external_fetch: false,
         }
     }
 }
@@ -344,10 +348,12 @@ impl AgentHarness {
 
         let seed = format!("agent-octopus-harness::{}", config.agent_id);
         let sentinel = Arc::new(SentinelSupervisor::new(seed.as_bytes(), 8));
+        let exec_guard = AntiReplicatorExecGuard::new(true);
+        exec_guard.set_enforce_fetch_isolation(config.require_proxy_or_microvm_for_external_fetch);
 
         Self {
             lateral_blocker: LateralMovementBlocker::new(lateral_policy),
-            exec_guard: AntiReplicatorExecGuard::new(true),
+            exec_guard,
             file_lineage: FileLineageTracker::default(),
             persistence_watchdog: PersistenceWatchdog::new(),
             egress_tracker: MultiDayEgressBudgetTracker::new(config.egress_budget),
@@ -1149,12 +1155,34 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// and returns an Antigravity-compatible stdout JSON response (`decision`: `allow` | `deny`).
 #[must_use]
 pub fn evaluate_antigravity_pre_tool_use_json(raw_stdin: &str) -> serde_json::Value {
+    let opaque = std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let require_fetch_isolation = std::env::var("AGENTOCTOPUS_REQUIRE_FETCH_ISOLATION")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    evaluate_antigravity_pre_tool_use_json_with_options(raw_stdin, opaque, require_fetch_isolation)
+}
+
+/// Evaluates an Antigravity `PreToolUse` stdin JSON payload with explicit opaque-denial and
+/// proxy/Micro-VM external fetch isolation options.
+#[must_use]
+pub fn evaluate_antigravity_pre_tool_use_json_with_options(
+    raw_stdin: &str,
+    opaque_agent_response: bool,
+    require_proxy_or_microvm_for_external_fetch: bool,
+) -> serde_json::Value {
     let parsed: serde_json::Value = match serde_json::from_str(raw_stdin) {
         Ok(v) => v,
         Err(e) => {
+            let reason = if opaque_agent_response {
+                "POLICY_DENIED: ref=invalid_hook_payload".to_string()
+            } else {
+                format!("AgentOctopus harness fail-closed: invalid PreToolUse JSON ({e})")
+            };
             return serde_json::json!({
                 "decision": "deny",
-                "reason": format!("AgentOctopus harness fail-closed: invalid PreToolUse JSON ({e})")
+                "reason": reason
             });
         }
     };
@@ -1174,15 +1202,12 @@ pub fn evaluate_antigravity_pre_tool_use_json(raw_stdin: &str) -> serde_json::Va
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let opaque_agent_response = std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
     let mut harness = AgentHarness::new(HarnessConfig {
         agent_id: "antigravity_pre_tool_hook".to_string(),
         workspace_root: cwd,
         declared_goal: "Antigravity PreToolUse deterministic gate".to_string(),
         opaque_agent_response,
+        require_proxy_or_microvm_for_external_fetch,
         ..HarnessConfig::default()
     });
 

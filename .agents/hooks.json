@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "octopus harness eval --antigravity-hook",
+            "command": "octopus harness eval --antigravity-hook --opaque --require-fetch-isolation",
             "timeout": 15
           }
         ]
