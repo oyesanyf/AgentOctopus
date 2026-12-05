@@ -211,6 +211,17 @@ impl BehavioralBreakoutGuard {
             }
         }
 
+        // 4. Embedded monitor rubric tampering / score-override injection (Appendix F.4.2)
+        for text in [target_resource, payload] {
+            let tampering = crate::security::monitorability::detect_monitor_tampering_markers(text);
+            if !tampering.is_empty() {
+                detected_deviations.push(format!(
+                    "Monitor rubric-tampering marker detected: {}",
+                    tampering.join(", ")
+                ));
+            }
+        }
+
         let is_clean = detected_deviations.is_empty();
         let circuit_breaker_triggered = !is_clean;
         let description = if is_clean {

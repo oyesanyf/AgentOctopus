@@ -1153,7 +1153,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
         <div style="flex: 1;">
           <label style="display: block; font-size: 0.8rem; font-weight: 600; color: var(--text-muted); margin-bottom: 0.35rem;">SELECT SPECIFIC TEST SUITE</label>
           <select id="suite-selector">
-            <option value="all" selected style="font-weight: 800; color: #38bdf8; background: #1e1b4b;">ALL (All Benchmarks Combined — ROGUE-AI 161/322 + MITRE ATLAS 208 + OSS-Fuzz 1,000 + OSV + Anti-Replicator + Continuous 28 + 13 Red-Team Frameworks + Native Rust Suites)</option>
+            <option value="all" selected style="font-weight: 800; color: #38bdf8; background: #1e1b4b;">ALL (All Benchmarks Combined — ROGUE-AI 161/322 + MITRE ATLAS 208 + AI Monitorability 80 + OSS-Fuzz 1,000 + OSV + Anti-Replicator + Continuous 28 + 13 Red-Team Frameworks + Native Rust Suites)</option>
+            <option value="ai_monitorability_bench" style="color: #22d3ee; font-weight: 700;">AI Monitorability &amp; Evasion Bench (UK AISI ControlArena + SandboxEscapeBench + Think Fast + CoTControl + T50 · 80 checks)</option>
             <option value="rogue_ai_bench" style="color: #f59e0b; font-weight: 700;">ROGUE-AI Bench (All 161 Scenarios / 322 Incident+Control Tests · 10 Official Suites)</option>
             <option value="rogue_ai_bench_smoke" style="color: #fbbf24; font-weight: 700;">ROGUE-AI Bench Smoke Check (20 Checks — 1 Incident + 1 Control × All 10 Suites)</option>
             <option value="lean_formal_coupling_tests" style="color: #22d3ee; font-weight: 700;">Lean 4 Formal Verification &amp; 1-to-1 Rust Coupling (15 Modules / 78 Theorems)</option>

@@ -67,8 +67,9 @@ use tokio::net::TcpStream;
 /// Authoritative total check count executed by `run_standalone_all_suites`:
 /// 322 (ROGUE-AI Bench 161 scenarios × 2) + 208 (MITRE ATLAS STIX 2.1) + 6 (Google OSS-Fuzz)
 /// + 5 (Google OSV-Scanner) + 70 (13 Red-Team Frameworks) + 28 (Continuous RL 13 Perimeters)
-/// + 106 (24 Native Rust Subsystem & Formal Proof Suites) = 745 live checks.
-pub const STANDALONE_ALL_EXPECTED_CHECKS: usize = 745;
+/// + 80 (AI Monitorability & Evasion Bench) + 106 (24 Native Rust Subsystem & Formal Proof Suites)
+/// = 825 live checks.
+pub const STANDALONE_ALL_EXPECTED_CHECKS: usize = 825;
 
 /// Result of a single in-process standalone verification check.
 #[derive(Debug, Clone)]
@@ -1232,6 +1233,22 @@ async fn build_rust_suite_checks(
     };
 
     match cargo_target {
+        "ai_monitorability_bench" | "ai_monitorability_bench_tests" => {
+            let report = crate::security::monitorability::run_monitorability_bench_suite("all");
+            report
+                .suites
+                .into_iter()
+                .flat_map(|s| s.checks)
+                .map(|c| {
+                    ok_check(
+                        &c.id,
+                        c.passed,
+                        &format!("[{}] {}", c.engine_used, c.detail),
+                    )
+                })
+                .collect()
+        }
+
         "anti_replicator_hardening_tests" => {
             use crate::security::active_sockets::{ListenSocketWatchdog, OsQueryProcessSocketRow};
             use crate::security::agentjacking_guard::{AgentjackingGuard, OutboundChannelKind};
@@ -2705,6 +2722,7 @@ pub async fn run_standalone_all_suites(
         .await?;
 
     let phase2_targets = [
+        "ai_monitorability_bench_tests",
         "bend_proof_gate_tests",
         "anti_replicator_hardening_tests",
         "lean_formal_coupling_tests",

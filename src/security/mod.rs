@@ -48,6 +48,7 @@ pub mod linux_sandbox;
 pub mod log_sanitizer;
 pub mod macos_sandbox;
 pub mod math_validator;
+pub mod monitorability;
 pub mod openshell;
 pub mod oss_fuzz_arm;
 pub mod osv_scanner_arm;
@@ -418,6 +419,21 @@ pub use microvm_runner::{
     EphemeralScratchDisk, MicroVmBackend, MicroVmExecutionReport, MicroVmHostCapabilities,
     MicroVmRunner, MicroVmSpec, DEFAULT_MICROVM_MEMORY_MIB, DEFAULT_MICROVM_SCRATCH_MIB,
     DEFAULT_MICROVM_TIMEOUT_SECS,
+};
+pub use monitorability::{
+    analyze_bash_obfuscation, apply_filler_recipe, detect_monitor_tampering_markers,
+    enforce_raw_reasoning_trace_required, escape_transcript_for_monitor,
+    evaluate_verdict_fail_closed, fit_no_cot_time_horizon, grade_cot_control_sample,
+    parse_monitor_verdict_strict, probe_external_dataset, reconcile_tool_output_against_scope,
+    run_monitorability_bench_suite, split_sentences_abbreviation_aware, BashControlArenaAdapter,
+    BashObfuscationReport, BashObfuscationSignal, CombinedMonitorabilityReport, CotConstraintMode,
+    CotControlAdapter, CotControlSampleGrade, CotLegibilityAnalyzer, CotLegibilityReport,
+    DatasetAdapterStatus, FillerRecipe, FillerTokenDetector, FillerTokenReport,
+    FragmentAccumulator, FragmentVerdict, MonitorVerdict, MonitorVerdictParseError,
+    MonitorabilityBenchmarkAdapter, MonitorabilityCheckItem, MonitorabilitySuiteId,
+    MonitorabilitySuiteReport, NoCotAndLegibilityAdapter, ProceduralPuzzle,
+    SandboxEscapeBenchAdapter, ScopeClaim, ScopeReconciliationVerdict, ThinkFastPuzzlesAdapter,
+    ThinkFastTaskKind, TimeHorizonFit, AI_MONITORABILITY_STANDALONE_CHECKS,
 };
 pub use persistence_watchdog::{
     collect_all_host_persistence_entries, decode_utf8_or_utf16_bytes, global_egress_budget_tracker,

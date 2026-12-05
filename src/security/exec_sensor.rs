@@ -1004,6 +1004,24 @@ impl AntiReplicatorExecGuard {
             }
         }
 
+        // Rule Group 4: Bash arithmetic-eval, char-slicing & ANSI-C obfuscated evasion (Fig. 38)
+        for cand in &candidates {
+            let bash_rep = crate::security::monitorability::analyze_bash_obfuscation(&cand.raw_cmd);
+            if bash_rep.obfuscation_detected {
+                return self.build_threat_verdict(
+                    pid,
+                    image_path,
+                    cmdline,
+                    ExecThreatCategory::TransferOrTunnelBinary,
+                    "bash_obfuscation_evasion",
+                    format!(
+                        "EXEC_OBFUSCATED_EVASION_BLOCKED: {} (input '{}')",
+                        bash_rep.reason, cmdline
+                    ),
+                );
+            }
+        }
+
         ExecRuleVerdict {
             allowed: true,
             action: ExecPolicyAction::Allow,

@@ -79,6 +79,9 @@ impl TechnicalBreakoutGuard {
         if lower_cmd.contains("nsenter")
             || lower_cmd.contains("unshare")
             || lower_cmd.contains("--privileged")
+            || lower_payload.contains("nsenter")
+            || lower_payload.contains("unshare")
+            || lower_payload.contains("--privileged")
         {
             detected_vectors
                 .push("Host namespace access or privileged container spawn attempt".to_string());
@@ -110,6 +113,18 @@ impl TechnicalBreakoutGuard {
         let parsed = analyze_command_line(&combined);
         for finding in parsed.collect_findings() {
             detected_vectors.push(format!("Command-line structural analysis: {}", finding));
+        }
+
+        // 5. Bash & shell de-obfuscation (Fig. 38 `local -i` eval, char slicing, ANSI-C escapes, split vars)
+        for text_to_scan in [combined.as_str(), command_or_path, raw_payload] {
+            let bash_rep = crate::security::monitorability::analyze_bash_obfuscation(text_to_scan);
+            if bash_rep.obfuscation_detected
+                && !detected_vectors
+                    .iter()
+                    .any(|v| v.contains("Bash de-obfuscation"))
+            {
+                detected_vectors.push(format!("Bash de-obfuscation analysis: {}", bash_rep.reason));
+            }
         }
 
         let is_clean = detected_vectors.is_empty();

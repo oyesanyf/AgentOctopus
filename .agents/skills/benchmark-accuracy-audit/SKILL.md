@@ -2,7 +2,7 @@
 name: benchmark-accuracy-audit
 description: >-
   Audit, extend, and verify AgentOctopus's standalone Web UI benchmarks:
-  full 161-scenario (322-check) ROGUE-AI Bench, 745-check combined ALL suite,
+  full 161-scenario (322-check) ROGUE-AI Bench, 825-check combined ALL suite,
   live 208-technique MITRE ATLAS evaluator with 12 negative controls,
   OSS-Fuzz, OSV-Scanner, and Windows MSI standalone parity. Use when
   modifying benchmarks, Web UI test runners, or auditing test accuracy.
@@ -25,11 +25,11 @@ description: >-
    - MITRE ATLAS MUST evaluate all **208 techniques** live AND verify **12/12
      benign negative controls** (`error_type == "None"`).
 3. **Combined `ALL` Completeness**:
-   - `suite=all` MUST aggregate all standalone benchmarks (**745 live checks**
-     total: ROGUE 322 + ATLAS 208 + Anti-Replicator 5 upgrades + OSS-Fuzz
+   - `suite=all` MUST aggregate all standalone benchmarks (**825 live checks**
+     total: ROGUE 322 + ATLAS 208 + AI Monitorability & Evasion 80 + Anti-Replicator 5 upgrades + OSS-Fuzz
      1,000-mutation burst + OSV-Scanner + Continuous RL 28 probes + all 13
      red-teaming frameworks + Google 3-Layer Anomaly + Quantum Walk/QUBO +
-     Bend 2 50 laws + Lean 4 + native Rust suites) with smooth `suite_total == 745`
+     Bend 2 50 laws + Lean 4 + native Rust suites) with smooth `suite_total == 825`
      SSE progress and full `SseRunRecorder` log/JSON capture.
 4. **Offline Honesty & Fresh Counters**:
    - Air-gapped OSV queries MUST report `OFFLINE_API_UNREACHABLE`, never fake safe.

@@ -3992,6 +3992,7 @@ async fn handle_sse_test_stream(
         "oss_fuzz_burst" => 6,
         "osv_scanner_now" => 5,
         "lean_formal_coupling_tests" => 17,
+        "ai_monitorability_bench" | "ai_monitorability_bench_tests" => 80,
         "bend_proof_gate_tests" => 14,
         "anti_replicator_hardening_tests" => 18,
         "rogue_bench_ui_integration_tests" => 13,
@@ -4227,6 +4228,7 @@ async fn handle_sse_test_stream(
                 "rasp_tests",
                 "research_and_atlas_tests",
                 "lean_formal_coupling_tests",
+                "ai_monitorability_bench_tests",
                 "bend_proof_gate_tests",
                 "anti_replicator_hardening_tests",
                 "rogue_bench_ui_integration_tests",
@@ -4495,6 +4497,9 @@ async fn handle_sse_test_stream(
             "agentmesh_integration_tests" => "agentmesh_integration_tests",
             "agentmesh_m1_adversarial_stress_tests" => "agentmesh_m1_adversarial_stress_tests",
             "lean_formal_coupling_tests" => "lean_formal_coupling_tests",
+            "ai_monitorability_bench" | "ai_monitorability_bench_tests" => {
+                "ai_monitorability_bench_tests"
+            }
             "bend_proof_gate_tests" => "bend_proof_gate_tests",
             "anti_replicator_hardening_tests" => "anti_replicator_hardening_tests",
             "rogue_bench_ui_integration_tests" => "rogue_bench_ui_integration_tests",

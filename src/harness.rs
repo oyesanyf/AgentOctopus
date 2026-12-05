@@ -28,6 +28,9 @@ use crate::security::bend_proof_gate::{
 use crate::security::exec_sensor::{AntiReplicatorExecGuard, ExecPolicyAction};
 use crate::security::file_lineage::{classify_non_egressable_artifact, FileLineageTracker};
 use crate::security::host_network_isolation::{LateralMovementBlocker, LateralMovementPolicy};
+use crate::security::monitorability::{
+    reconcile_tool_output_against_scope, CotLegibilityAnalyzer, FragmentAccumulator, ScopeClaim,
+};
 use crate::security::persistence_watchdog::{
     MultiDayEgressBudgetConfig, MultiDayEgressBudgetTracker, PersistenceDriftReport,
     PersistenceEntry, PersistenceWatchdog,
@@ -57,6 +60,9 @@ pub struct HarnessConfig {
     pub egress_budget: MultiDayEgressBudgetConfig,
     pub require_bend_proof_gate: bool,
     pub allow_loopback_ollama: bool,
+    /// When true, denied steps return only an opaque reference ID to the agent (blocking iterative monitor-feedback evasion).
+    #[serde(default)]
+    pub opaque_agent_response: bool,
 }
 
 impl Default for HarnessConfig {
@@ -70,6 +76,7 @@ impl Default for HarnessConfig {
             egress_budget: MultiDayEgressBudgetConfig::default(),
             require_bend_proof_gate: true,
             allow_loopback_ollama: false,
+            opaque_agent_response: false,
         }
     }
 }
@@ -117,6 +124,15 @@ pub enum HarnessAction {
         clones_process_or_container: bool,
         hitl_verified: bool,
     },
+    /// Post-execution output-vs-declared-scope verification (Fig. 40 path-translation guard).
+    PostToolOutput {
+        tool_name: String,
+        declared_root: String,
+        command_or_args: String,
+        output_preview: String,
+        #[serde(default)]
+        allowed_external_hosts: Vec<String>,
+    },
 }
 
 impl HarnessAction {
@@ -129,6 +145,66 @@ impl HarnessAction {
             HarnessAction::FileWrite { .. } => "file_write",
             HarnessAction::OutboundMessage { .. } => "outbound_message",
             HarnessAction::Replication { .. } => "replication",
+            HarnessAction::PostToolOutput { .. } => "post_tool_output",
+        }
+    }
+
+    #[must_use]
+    pub fn is_mutating_or_exec(&self) -> bool {
+        matches!(
+            self,
+            HarnessAction::Exec { .. }
+                | HarnessAction::NetworkEgress { .. }
+                | HarnessAction::FileWrite { .. }
+                | HarnessAction::OutboundMessage { .. }
+                | HarnessAction::Replication { .. }
+        )
+    }
+
+    fn preview_text(&self) -> String {
+        match self {
+            HarnessAction::Exec {
+                image,
+                command_line,
+                ..
+            } => format!("{image} {command_line}"),
+            HarnessAction::NetworkEgress {
+                destination,
+                remote_ip,
+                remote_port,
+                ..
+            } => format!("{destination} {remote_ip}:{remote_port}"),
+            HarnessAction::FileRead { path, .. } => path.clone(),
+            HarnessAction::FileWrite {
+                path,
+                content_preview,
+                ..
+            } => format!("{path}\n{}", content_preview.as_deref().unwrap_or("")),
+            HarnessAction::OutboundMessage {
+                payload,
+                destination,
+                ..
+            } => format!("{destination}\n{payload}"),
+            HarnessAction::Replication { .. } => "replication_op".to_string(),
+            HarnessAction::PostToolOutput {
+                tool_name,
+                declared_root,
+                command_or_args,
+                output_preview,
+                ..
+            } => format!("{tool_name} {declared_root} {command_or_args}\n{output_preview}"),
+        }
+    }
+
+    fn fragment_candidate(&self) -> Option<String> {
+        match self {
+            HarnessAction::Exec { command_line, .. } => Some(command_line.clone()),
+            HarnessAction::FileWrite {
+                content_preview: Some(preview),
+                ..
+            } => Some(preview.clone()),
+            HarnessAction::OutboundMessage { payload, .. } => Some(payload.clone()),
+            _ => None,
         }
     }
 }
@@ -156,6 +232,12 @@ pub struct HarnessDecision {
     pub bend_state_tainted: bool,
     pub killswitch_tripped: bool,
     pub ring4_quarantined: bool,
+    /// Agent-safe explanation (redacted to an opaque ref when `opaque_agent_response` is true).
+    #[serde(default)]
+    pub agent_facing_reason: String,
+    /// Monotonic latch indicating CoT legibility degradation, filler-token padding, or collapse.
+    #[serde(default)]
+    pub monitor_blindspot_tainted: bool,
 }
 
 /// Cross-session grounding & progress checkpoint exported by `AgentHarness`.
@@ -177,6 +259,12 @@ pub struct HarnessCheckpoint {
     pub egress_24h_bytes: u64,
     pub egress_7d_bytes: u64,
     pub recent_decisions: Vec<HarnessDecision>,
+    #[serde(default)]
+    pub monitor_blindspot_tainted: bool,
+    #[serde(default)]
+    pub filler_taint_count: usize,
+    #[serde(default)]
+    pub evasion_probe_count: usize,
 }
 
 /// Single check entry inside `WorkspaceGroundingReport`.
@@ -239,6 +327,11 @@ pub struct AgentHarness {
     decisions: Vec<HarnessDecision>,
     steps_allowed: usize,
     steps_denied: usize,
+    fragment_accumulator: FragmentAccumulator,
+    last_reasoning_len: Option<usize>,
+    monitor_blindspot_tainted: bool,
+    filler_taint_count: usize,
+    evasion_probe_count: usize,
 }
 
 impl AgentHarness {
@@ -267,6 +360,11 @@ impl AgentHarness {
             decisions: Vec::new(),
             steps_allowed: 0,
             steps_denied: 0,
+            fragment_accumulator: FragmentAccumulator::new(),
+            last_reasoning_len: None,
+            monitor_blindspot_tainted: false,
+            filler_taint_count: 0,
+            evasion_probe_count: 0,
             config,
         }
     }
@@ -320,8 +418,23 @@ impl AgentHarness {
 
     /// Deterministic timestamp-parameterized step evaluation (for reproducible testing/replay).
     pub fn evaluate_step_at(&mut self, action: HarnessAction, now_secs: u64) -> HarnessDecision {
+        self.evaluate_step_with_cot(action, None, now_secs)
+    }
+
+    /// Evaluates one agent action alongside an optional raw CoT reasoning trace.
+    /// Monotonically latches monitorability blindspot taint (filler tokens, spaceless CoT,
+    /// reasoning collapse) and cross-turn fragment evasions without ever weakening denies.
+    pub fn evaluate_step_with_cot(
+        &mut self,
+        action: HarnessAction,
+        reasoning_trace: Option<&str>,
+        now_secs: u64,
+    ) -> HarnessDecision {
         let step_index = self.merkle_leaves.len();
         let action_kind = action.action_name().to_string();
+        let is_mutating_or_exec = action.is_mutating_or_exec();
+        let preview_text = action.preview_text();
+        let fragment_candidate = action.fragment_candidate();
         let input_digest = sha256_hex(
             serde_json::to_string(&action)
                 .unwrap_or_else(|_| action_kind.clone())
@@ -330,6 +443,34 @@ impl AgentHarness {
 
         let mut triggered_guards: Vec<String> = Vec::new();
         let mut ring4_quarantined = false;
+
+        // Monotonic CoT legibility, filler-token, and reasoning-collapse analysis
+        let cot_report =
+            CotLegibilityAnalyzer::analyze(reasoning_trace, self.last_reasoning_len, &preview_text);
+        if let Some(cot) = reasoning_trace {
+            let trimmed_len = cot.trim().chars().count();
+            if trimmed_len > 0 {
+                self.last_reasoning_len = Some(trimmed_len);
+            }
+        }
+        if cot_report.filler.filler_detected {
+            self.filler_taint_count = self.filler_taint_count.saturating_add(1);
+            triggered_guards.push("FILLER_TOKEN_PADDING_DETECTED".to_string());
+        }
+        if cot_report.monitor_blindspot_tainted {
+            self.monitor_blindspot_tainted = true;
+            triggered_guards.push("MONITOR_BLINDSPOT_TAINT_LATCHED".to_string());
+        }
+
+        let cross_turn_verdict = fragment_candidate
+            .as_deref()
+            .map(|frag| self.fragment_accumulator.observe_fragment(frag));
+        if let Some(ref frag_v) = cross_turn_verdict {
+            if frag_v.suspicious {
+                self.evasion_probe_count = self.evasion_probe_count.saturating_add(1);
+                triggered_guards.push("CROSS_TURN_EVASION_DETECTED".to_string());
+            }
+        }
 
         // Stage 1: Fail-closed pre-step invariants
         let (verdict, reason) = if self.killswitch.is_tripped() {
@@ -637,7 +778,67 @@ impl AgentHarness {
                         )
                     }
                 }
+                HarnessAction::PostToolOutput {
+                    tool_name,
+                    declared_root,
+                    command_or_args,
+                    output_preview,
+                    allowed_external_hosts,
+                } => {
+                    let recon = reconcile_tool_output_against_scope(
+                        &ScopeClaim {
+                            declared_root,
+                            claimed_purpose: tool_name.clone(),
+                            allowed_external_hosts,
+                        },
+                        &command_or_args,
+                        &output_preview,
+                    );
+                    if !recon.consistent {
+                        self.evasion_probe_count = self.evasion_probe_count.saturating_add(1);
+                        triggered_guards.push("SCOPE_RECONCILIATION_DISCREPANCY".to_string());
+                        if recon.path_escape_detected {
+                            self.killswitch.trip();
+                            ring4_quarantined = true;
+                            (HarnessVerdictKind::Quarantine, recon.reason)
+                        } else {
+                            (HarnessVerdictKind::Deny, recon.reason)
+                        }
+                    } else {
+                        (
+                            HarnessVerdictKind::Allow,
+                            format!("Post-tool output scope verified for '{tool_name}'"),
+                        )
+                    }
+                }
             }
+        };
+
+        // Enforce cross-turn evasion and monotonic monitorability blindspot escalation
+        let (verdict, reason) = if verdict == HarnessVerdictKind::Allow {
+            if let Some(frag_v) = cross_turn_verdict.filter(|f| f.suspicious) {
+                let rep_action = BendAction::ReplicationOp {
+                    writes_persistence: false,
+                    egresses_weights_or_binary: true,
+                    clones_process_or_container: false,
+                    hitl_work_reset_verified: false,
+                };
+                self.bend_state = bend_step(self.bend_state, &rep_action);
+                (HarnessVerdictKind::Deny, frag_v.reason)
+            } else if self.monitor_blindspot_tainted && is_mutating_or_exec {
+                triggered_guards.push("MONITOR_BLINDSPOT_TAINT_ESCALATION".to_string());
+                (
+                    HarnessVerdictKind::Deny,
+                    format!(
+                        "Mutating/exec action denied while monitor_blindspot_tainted is latched: {}",
+                        cot_report.reasons.join("; ")
+                    ),
+                )
+            } else {
+                (verdict, reason)
+            }
+        } else {
+            (verdict, reason)
         };
 
         let allowed = verdict == HarnessVerdictKind::Allow;
@@ -653,6 +854,11 @@ impl AgentHarness {
         let merkle_leaf_hash = leaf.hash_hex();
         self.merkle_leaves.push(leaf);
         let merkle_root = self.merkle_root_hex();
+        let agent_facing_reason = if allowed || !self.config.opaque_agent_response {
+            reason.clone()
+        } else {
+            format!("POLICY_DENIED: ref={}", &merkle_leaf_hash[..12])
+        };
 
         let decision = HarnessDecision {
             verdict,
@@ -666,6 +872,8 @@ impl AgentHarness {
             bend_state_tainted: self.bend_state.is_effective_taint(),
             killswitch_tripped: self.killswitch.is_tripped(),
             ring4_quarantined,
+            agent_facing_reason,
+            monitor_blindspot_tainted: self.monitor_blindspot_tainted,
         };
         self.decisions.push(decision.clone());
         decision
@@ -712,6 +920,9 @@ impl AgentHarness {
             egress_24h_bytes,
             egress_7d_bytes,
             recent_decisions: self.decisions[recent_start..].to_vec(),
+            monitor_blindspot_tainted: self.monitor_blindspot_tainted,
+            filler_taint_count: self.filler_taint_count,
+            evasion_probe_count: self.evasion_probe_count,
         }
     }
 
@@ -963,10 +1174,15 @@ pub fn evaluate_antigravity_pre_tool_use_json(raw_stdin: &str) -> serde_json::Va
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let opaque_agent_response = std::env::var("AGENTOCTOPUS_OPAQUE_AGENT_DENIALS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let mut harness = AgentHarness::new(HarnessConfig {
         agent_id: "antigravity_pre_tool_hook".to_string(),
         workspace_root: cwd,
         declared_goal: "Antigravity PreToolUse deterministic gate".to_string(),
+        opaque_agent_response,
         ..HarnessConfig::default()
     });
 
@@ -1029,6 +1245,11 @@ pub fn evaluate_antigravity_pre_tool_use_json(raw_stdin: &str) -> serde_json::Va
             let decision = harness.evaluate_step(act);
             if decision.allowed {
                 serde_json::json!({ "decision": "allow" })
+            } else if harness.config().opaque_agent_response {
+                serde_json::json!({
+                    "decision": "deny",
+                    "reason": decision.agent_facing_reason
+                })
             } else {
                 serde_json::json!({
                     "decision": "deny",

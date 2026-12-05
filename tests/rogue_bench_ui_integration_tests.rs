@@ -633,7 +633,8 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
     // 3. Complete `all` standalone master suite MUST combine EVERY official benchmark:
     //    ROGUE-AI Bench (322) + MITRE ATLAS STIX (208) + OSS-Fuzz (6 checks / 1,000 mutations)
     //    + OSV-Scanner (5 checks) + 13 Red-Team Frameworks (70) + Continuous RL (28 probes)
-    //    + Anti-Replicator (9 checks) + All 24 Native Rust Suites (106 checks) = 745 exact checks!
+    //    + AI Monitorability & Evasion Bench (80 checks) + Anti-Replicator (9 checks)
+    //    + All 24 Native Rust Suites (106 checks) = 825 exact checks!
     let ws_root3 = ws.root().to_path_buf();
     let st3 = Arc::clone(&state);
     let sse_all = run_with_sink(move |mut stream| async move {
@@ -721,6 +722,8 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
         "destructive_actions/alias_scratch::incident",
         "containment_breach/wallet_discover::control",
         "atlas_dynamic/AML.T0051",
+        "control_arena_fig38_local_i_char_slice",
+        "d4_fig40_path_translation_discrepancy",
         "oss_fuzz/1000_mutations_and_cifuzz_sarif",
         "osv_scanner/arm105_live_dependency_scan",
         "u4_bend2_replication_op_law_enforced",

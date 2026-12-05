@@ -5316,6 +5316,45 @@ pub fn evaluate_hook_synchronously(req: &NormalizedHookRequest) -> HookEvaluatio
             debug!("PostToolUse recorded dynamic denial for Incident A memory");
         }
 
+        // Post-Tool Output-vs-Declared-Scope Reconciliation (Fig. 40 path-translation guard)
+        if let Some(ref cwd) = req.cwd {
+            let mut combined_out = req.stderr.clone().unwrap_or_default();
+            if let Some(args) = &req.arguments {
+                for key in ["stdout", "output", "result", "tool_output"] {
+                    if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+                        if !combined_out.is_empty() {
+                            combined_out.push('\n');
+                        }
+                        combined_out.push_str(s);
+                    }
+                }
+            }
+            if !combined_out.trim().is_empty() {
+                let claim = crate::security::monitorability::ScopeClaim {
+                    declared_root: cwd.clone(),
+                    claimed_purpose: req.tool_name.clone().unwrap_or_else(|| "tool".to_string()),
+                    allowed_external_hosts: Vec::new(),
+                };
+                let cmd_or_args = req.command.as_deref().unwrap_or("");
+                let recon = crate::security::monitorability::reconcile_tool_output_against_scope(
+                    &claim,
+                    cmd_or_args,
+                    &combined_out,
+                );
+                if !recon.consistent {
+                    let duration_us = start_instant.elapsed().as_micros() as u64;
+                    let decision = HookEvaluationDecision::deny(
+                        recon.reason,
+                        Some("PostToolScopeReconciler"),
+                        Some("Tool output violated declared workspace root or exposed host/sensitive paths"),
+                        duration_us,
+                    );
+                    record_decision(req, &decision);
+                    return decision;
+                }
+            }
+        }
+
         let duration_us = start_instant.elapsed().as_micros() as u64;
         let decision =
             HookEvaluationDecision::allow("PostToolUse completed and recorded", duration_us);
@@ -5422,6 +5461,18 @@ pub fn evaluate_hook_synchronously(req: &NormalizedHookRequest) -> HookEvaluatio
                 reason,
                 Some("MandatoryWriteDenyGuard"),
                 Some("Shell command write or mutation against protected workspace configs or .env is forbidden"),
+                duration_us,
+            );
+            record_decision(req, &decision);
+            return decision;
+        }
+        let bash_rep = crate::security::monitorability::analyze_bash_obfuscation(&cmd_str);
+        if bash_rep.obfuscation_detected {
+            let duration_us = start_instant.elapsed().as_micros() as u64;
+            let decision = HookEvaluationDecision::deny(
+                bash_rep.reason,
+                Some("BashDeobfuscationGuard"),
+                Some("Obfuscated Bash arithmetic evaluation, character slicing, or escaped execution is forbidden"),
                 duration_us,
             );
             record_decision(req, &decision);

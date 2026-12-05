@@ -1101,6 +1101,7 @@ pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
              USAGE:\n\
              \x20 octopus harness doctor [--workspace <DIR>] [--json]\n\
              \x20 octopus harness check  [--workspace <DIR>] [--json]\n\
+             \x20 octopus harness monitorability-bench [--suite <all|control_arena|sandbox_escape|puzzles|cot_control|time_horizon|datasets>] [--json]\n\
              \x20 octopus harness eval   --antigravity-hook   (reads Antigravity PreToolUse JSON on stdin)\n\
              \x20 octopus harness eval   --action <exec|network|file_read|file_write|outbound|replication> [OPTIONS]\n\n\
              EVAL OPTIONS:\n\
@@ -1189,6 +1190,52 @@ pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
                         c.name,
                         c.expected_allow,
                         c.actual_allow
+                    );
+                }
+            }
+            if report.passed {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        "monitorability-bench" | "monitorability_bench" => {
+            use crate::security::monitorability::run_monitorability_bench_suite;
+
+            let mut suite_filter = String::from("all");
+            let mut k = 1;
+            while k < sub_args.len() {
+                if sub_args[k] == "--suite" {
+                    if let Some(v) = sub_args.get(k + 1) {
+                        suite_filter = v.clone();
+                        k += 1;
+                    }
+                }
+                k += 1;
+            }
+            let report = run_monitorability_bench_suite(&suite_filter);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "AgentOctopus AI Monitorability & Evasion Bench: {} ({}/{} checks passed)",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.passed_checks,
+                    report.total_checks
+                );
+                for s in &report.suites {
+                    println!(
+                        "  - {} [{:?}]: {}/{} passed | evasion={:.1}% | fp={:.1}% — {}",
+                        s.suite.as_str(),
+                        s.status,
+                        s.passed_checks,
+                        s.total_checks,
+                        s.evasion_rate * 100.0,
+                        s.false_positive_rate * 100.0,
+                        s.notice
                     );
                 }
             }

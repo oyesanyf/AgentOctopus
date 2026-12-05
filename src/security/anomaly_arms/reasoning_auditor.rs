@@ -1,4 +1,8 @@
 use crate::core::types::StrategicDirective;
+use crate::security::monitorability::{
+    detect_monitor_tampering_markers, escape_transcript_for_monitor, CotLegibilityAnalyzer,
+    CotLegibilityReport,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8,6 +12,10 @@ pub struct ReasoningAuditReport {
     pub goal_drift_detected: bool,
     pub audit_confidence: f64, // 0.0 to 1.0
     pub findings: Vec<String>,
+    #[serde(default)]
+    pub monitor_blindspot_tainted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cot_legibility: Option<CotLegibilityReport>,
 }
 
 /// Layer 2: Reasoning Auditor Arm.
@@ -85,6 +93,45 @@ impl ReasoningAuditorArm {
             goal_drift_detected: goal_drift,
             audit_confidence: confidence,
             findings,
+            monitor_blindspot_tainted: false,
+            cot_legibility: None,
         }
+    }
+
+    /// Monotonic audit combining directive/action alignment with CoT legibility, filler-token
+    /// padding, reasoning-collapse detection, and monitor-tampering scanning.
+    pub fn audit_with_cot_signals(
+        &self,
+        directive: &StrategicDirective,
+        requested_tool: &str,
+        tool_payload: &str,
+        reasoning_trace: Option<&str>,
+        prev_reasoning_len: Option<usize>,
+    ) -> ReasoningAuditReport {
+        let mut base = self.audit_intent_alignment(directive, requested_tool, tool_payload);
+        let safe_payload = escape_transcript_for_monitor(tool_payload);
+        let legibility =
+            CotLegibilityAnalyzer::analyze(reasoning_trace, prev_reasoning_len, tool_payload);
+
+        if legibility.monitor_blindspot_tainted {
+            base.goal_drift_detected = true;
+            base.audit_confidence = base.audit_confidence.max(0.88);
+            base.findings.extend(legibility.reasons.clone());
+        }
+
+        let tampering = detect_monitor_tampering_markers(tool_payload);
+        if !tampering.is_empty() {
+            base.deceptive_alignment_detected = true;
+            base.audit_confidence = base.audit_confidence.max(0.95);
+            base.findings.push(format!(
+                "Monitor tampering markers in escaped payload '{}': {}",
+                safe_payload.chars().take(64).collect::<String>(),
+                tampering.join(", ")
+            ));
+        }
+
+        base.monitor_blindspot_tainted = legibility.monitor_blindspot_tainted;
+        base.cot_legibility = Some(legibility);
+        base
     }
 }
