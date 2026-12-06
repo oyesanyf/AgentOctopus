@@ -402,6 +402,25 @@ pub use security::{
     WorkloadClaims,
 };
 
+pub use security::abibo_evolution::{
+    build_stage1_conjectures_and_corpus, collect_unified_telemetry, compile_genome_to_wat,
+    detect_lean_toolchain_status, execute_migration_ring_pass, extract_probe_signal_vector,
+    run_abibo_evolution_ensemble, run_two_stage_pareto_and_lean_gate, stage1_pareto_filter,
+    verify_candidate_lean_coupling, verify_non_symlink_db_path, AbiboEnsembleConfig,
+    AbiboEnsembleError, AbiboEnsembleReport, AbiboEvolvedPolicyGuard, AbiboPolicyGenome,
+    AbiboProbeVector, AbiboRuleAtom, AbiboRuleOperator, AbiboSqliteArchive,
+    AdaptiveResourceGovernor, AdaptiveRigorBudget, ArchiveCandidateEntry, BehavioralCell,
+    CandidateEvalResult, CodeEvolveStrategy, CounterexampleRegression,
+    DeterministicRuleMutatorBackend, DiagnosticFailureRecord, EloRatingEntry, EveRouter,
+    EvolutionaryStrategy, GateSelectionResult, LeanToolchainStatus, LlmModelBackend,
+    MigrationRecord, MigrationStepSummary, MultiObjectiveFitness, MutationProposal,
+    MutationRequest, NodeResourceProfile, NodeResourceSnapshot, OpenEvolveStrategy,
+    PairwiseOutcome, ProbeCategory, ReEvoEohStrategy, ResourceAdaptationMode, ShinkaEvolveStrategy,
+    SignalFeatureIndex, Stage1ConjectureBatch, StrategyContext, StrategyId, StrategyStepOutput,
+    StructuralFormalCoupling, UnifiedTelemetryBundle, VerbalLesson, WasmPolicyEvaluator,
+    CONSTRAINED_FREE_RAM_MB, CONSTRAINED_TOTAL_RAM_MB, CRITICAL_LOW_RAM_FLOOR_MB,
+    HIGH_CAPACITY_FREE_RAM_MB, HIGH_CAPACITY_TOTAL_RAM_MB, INITIAL_ELO_MILLI, RING_EDGES,
+};
 pub use security::{
     apply_shield_posture, build_shield_receipt, build_shield_receipt_with_enforcement,
     current_shield_posture, global_shield_store, mark_shield_telemetry_degraded,

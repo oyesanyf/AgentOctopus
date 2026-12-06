@@ -1,6 +1,7 @@
 use super::api::{
-    handle_abibo_artemis_ingest, handle_abibo_artemis_scan, handle_abibo_artemis_toml,
-    handle_abibo_hitl_resolve, handle_abibo_liveness, handle_abibo_mcp_mediate, handle_abibo_nhi,
+    handle_abibo_archive, handle_abibo_artemis_ingest, handle_abibo_artemis_scan,
+    handle_abibo_artemis_toml, handle_abibo_evolve, handle_abibo_hitl_resolve,
+    handle_abibo_liveness, handle_abibo_mcp_mediate, handle_abibo_nhi,
     handle_abibo_perplexity_analyze, handle_abibo_perplexity_config_get,
     handle_abibo_perplexity_config_update, handle_abibo_simulate_grok, handle_abibo_status,
     handle_agentmesh_inbound_mcp_call, handle_agentmesh_jwks, handle_agentmesh_killswitch_reset,
@@ -1674,6 +1675,30 @@ async fn handle_connection(
 
         ("POST", "/api/abibo/perplexity/config") => {
             let (status_code, json_body) = handle_abibo_perplexity_config_update(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/abibo/evolve") => {
+            let (status_code, json_body) = handle_abibo_evolve(&state, body).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/abibo/archive") => {
+            let (status_code, json_body) = handle_abibo_archive(&state).await;
             let response = format!(
                 "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_code,

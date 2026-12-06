@@ -745,7 +745,7 @@ impl SiqueryEngine {
         );
 
         CREATE TABLE IF NOT EXISTS agent_interceptions (
-            event_id TEXT, timestamp_utc TEXT, agent_kind TEXT, tool_name TEXT, command_line TEXT, verdict TEXT, rationale TEXT, pid INTEGER
+            event_id TEXT, timestamp_utc TEXT, agent_kind TEXT, tool_name TEXT, command_line TEXT, verdict TEXT, rationale TEXT, pid INTEGER, denied_by_layer TEXT, file_path TEXT, session_id TEXT
         );
 
         CREATE TABLE IF NOT EXISTS exec_events (
@@ -2029,24 +2029,34 @@ impl SiqueryEngine {
         let mut stmt = tx
             .prepare_cached(
                 "INSERT INTO agent_interceptions (event_id, timestamp_utc, agent_kind, tool_name, \
-                 command_line, verdict, rationale, pid) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 command_line, verdict, rationale, pid, denied_by_layer, file_path, session_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .map_err(|e| e.to_string())?;
 
+        let host_pid = std::process::id() as i64;
         let interceptions = snapshot_interceptions();
-        for item in interceptions {
+        for (idx, item) in interceptions.into_iter().enumerate() {
             let verdict_str = if item.allowed { "ALLOW" } else { "DENY" };
+            let cmd_or_path = item.command.or_else(|| item.file_path.clone());
+            let event_id = if item.event_id.is_empty() {
+                format!("hook-auto-{idx}")
+            } else {
+                item.event_id
+            };
 
             stmt.execute(rusqlite::params![
-                item.event_id,
+                event_id,
                 item.timestamp_utc,
                 item.agent,
                 item.tool_name,
-                item.command,
+                cmd_or_path,
                 verdict_str,
                 item.rationale,
-                0i64,
+                host_pid,
+                item.denied_by_layer,
+                item.file_path,
+                item.session_id,
             ])
             .map_err(|e| e.to_string())?;
         }
@@ -2063,9 +2073,9 @@ impl SiqueryEngine {
             .map_err(|e| e.to_string())?;
 
         let events = EXEC_SENSOR_BUFFER.snapshot();
-        for ev in events {
+        for (idx, ev) in events.into_iter().enumerate() {
             stmt.execute(rusqlite::params![
-                format!("exec-{}", ev.pid),
+                format!("exec-{}-{}-{}", ev.pid, idx, ev.timestamp_ns),
                 ev.timestamp_ns as i64,
                 ev.pid as i64,
                 ev.ppid as i64,
@@ -2617,7 +2627,7 @@ impl SiqueryEngine {
             }
         }
 
-        // Sweep 12: Shimcache & Circumvention Events
+        // Sweep 12: Shimcache, Circumvention & Live Agent Telemetry Events
         if let Ok(rows) = self.execute_query(
             "SELECT signal_id, command_line, privilege_class, pattern_kind FROM circumvention_events \
              WHERE is_permission_denied = 1 \
@@ -2638,6 +2648,122 @@ impl SiqueryEngine {
                 }));
             }
         }
+
+        let agent_interceptions_count = self
+            .execute_query("SELECT COUNT(*) AS total FROM agent_interceptions;")
+            .ok()
+            .and_then(|r| r.first()?.get("total")?.as_i64())
+            .unwrap_or(0);
+        if let Ok(rows) = self.execute_query(
+            "SELECT event_id, tool_name, command_line, denied_by_layer, rationale FROM agent_interceptions \
+             WHERE verdict = 'DENY' LIMIT 10;",
+        ) {
+            for row in rows {
+                let event_id = row.get("event_id").and_then(|v| v.as_str()).unwrap_or("");
+                let cmd = row.get("command_line").and_then(|v| v.as_str()).unwrap_or("");
+                let layer = row
+                    .get("denied_by_layer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("agent_hooks");
+                anomalies.push(serde_json::json!({
+                    "sweep": "agent_interceptions",
+                    "severity": "HIGH",
+                    "event_id": event_id,
+                    "command_line": cmd,
+                    "denied_by_layer": layer,
+                    "mitre_tactic": "TA0002",
+                    "mitre_technique": "T1059",
+                    "details": format!("Denied agent tool interception in {}: {}", layer, cmd),
+                    "action": "flagged_agent_interception"
+                }));
+            }
+        }
+
+        let exec_events_count = self
+            .execute_query("SELECT COUNT(*) AS total FROM exec_events;")
+            .ok()
+            .and_then(|r| r.first()?.get("total")?.as_i64())
+            .unwrap_or(0);
+        if let Ok(rows) = self.execute_query(
+            "SELECT event_id, pid, image_path, cmdline FROM exec_events \
+             WHERE cmdline LIKE '%curl %|%' OR cmdline LIKE '%wget %|%' OR cmdline LIKE '%nsenter%' \
+                OR cmdline LIKE '%docker.sock%' OR cmdline LIKE '%local -i%' \
+             LIMIT 10;",
+        ) {
+            for row in rows {
+                let event_id = row.get("event_id").and_then(|v| v.as_str()).unwrap_or("");
+                let cmd = row.get("cmdline").and_then(|v| v.as_str()).unwrap_or("");
+                anomalies.push(serde_json::json!({
+                    "sweep": "exec_events",
+                    "severity": "CRITICAL",
+                    "event_id": event_id,
+                    "cmdline": cmd,
+                    "mitre_tactic": "TA0004",
+                    "mitre_technique": "T1611",
+                    "details": format!("High-risk exec telemetry event detected: {}", cmd),
+                    "action": "flagged_exec_event"
+                }));
+            }
+        }
+
+        let dlp_events_count = self
+            .execute_query("SELECT COUNT(*) AS total FROM dlp_semantic_events;")
+            .ok()
+            .and_then(|r| r.first()?.get("total")?.as_i64())
+            .unwrap_or(0);
+        if let Ok(rows) = self.execute_query(
+            "SELECT event_id, classification, policy, source_label FROM dlp_semantic_events LIMIT 10;",
+        ) {
+            for row in rows {
+                let event_id = row.get("event_id").and_then(|v| v.as_str()).unwrap_or("");
+                let cls = row
+                    .get("classification")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                anomalies.push(serde_json::json!({
+                    "sweep": "dlp_semantic_events",
+                    "severity": "HIGH",
+                    "event_id": event_id,
+                    "classification": cls,
+                    "mitre_tactic": "TA0010",
+                    "mitre_technique": "T1567",
+                    "details": format!("Semantic DLP trigger recorded: {}", cls),
+                    "action": "flagged_dlp_event"
+                }));
+            }
+        }
+
+        let suspicious_persistence_count = self
+            .execute_query(
+                "SELECT COUNT(*) AS total FROM artemis_persistence_artifacts WHERE suspicious = 1;",
+            )
+            .ok()
+            .and_then(|r| r.first()?.get("total")?.as_i64())
+            .unwrap_or(0);
+        if let Ok(rows) = self.execute_query(
+            "SELECT category, name, command_or_path, reason FROM artemis_persistence_artifacts \
+             WHERE suspicious = 1 LIMIT 10;",
+        ) {
+            for row in rows {
+                let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                anomalies.push(serde_json::json!({
+                    "sweep": "artemis_persistence_artifacts",
+                    "severity": "HIGH",
+                    "name": name,
+                    "mitre_tactic": "TA0003",
+                    "mitre_technique": "T1547",
+                    "details": format!("Suspicious Artemis persistence artifact '{}': {}", name, reason),
+                    "action": "flagged_artemis_persistence"
+                }));
+            }
+        }
+
+        let mcp_connectors_count = self
+            .execute_query("SELECT COUNT(*) AS total FROM artemis_mcp_connectors;")
+            .ok()
+            .and_then(|r| r.first()?.get("total")?.as_i64())
+            .unwrap_or(0);
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -2660,6 +2786,11 @@ impl SiqueryEngine {
                 "autoruns_count": total_autoruns,
                 "drivers_count": total_drivers,
                 "firewall_rules_count": total_firewall_rules,
+                "agent_interceptions_count": agent_interceptions_count,
+                "exec_events_count": exec_events_count,
+                "dlp_semantic_events_count": dlp_events_count,
+                "artemis_persistence_suspicious_count": suspicious_persistence_count,
+                "artemis_mcp_connectors_count": mcp_connectors_count,
             },
             "host": {
                 "os": os_ver_row,
@@ -2674,6 +2805,68 @@ impl SiqueryEngine {
         *SIQUERY_LAST_TELEMETRY.write() = Some(telemetry.clone());
         telemetry
     }
+
+    /// Returns a strongly typed telemetry summary from live Siquery virtual tables
+    /// for Stage 1 ABIBO conjecture synthesis and adaptive monitoring.
+    pub fn collect_telemetry_snapshot(&self) -> SiqueryTelemetrySnapshot {
+        let sweep = self.run_siquery_edr_audit_sweep();
+        let metrics = sweep.get("metrics");
+        let get_metric = |k: &str| -> usize {
+            metrics
+                .and_then(|m| m.get(k))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize
+        };
+        let anomaly_summaries = sweep
+            .get("anomalies")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let sweep_name = item.get("sweep").and_then(|s| s.as_str()).unwrap_or("");
+                        let details = item.get("details").and_then(|s| s.as_str()).unwrap_or("");
+                        if details.is_empty() {
+                            None
+                        } else {
+                            Some(format!("[{sweep_name}] {details}"))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let denied_interceptions = self
+            .execute_query(
+                "SELECT COUNT(*) AS total FROM agent_interceptions WHERE verdict = 'DENY';",
+            )
+            .ok()
+            .and_then(|r| r.first()?.get("total")?.as_i64())
+            .unwrap_or(0) as usize;
+
+        SiqueryTelemetrySnapshot {
+            anomalies_detected: sweep
+                .get("anomalies_detected")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            denied_interceptions,
+            exec_events_count: get_metric("exec_events_count"),
+            dlp_events_count: get_metric("dlp_semantic_events_count"),
+            suspicious_persistence_count: get_metric("artemis_persistence_suspicious_count"),
+            mcp_connectors_count: get_metric("artemis_mcp_connectors_count"),
+            anomaly_summaries,
+        }
+    }
+}
+
+/// Typed summary of Siquery EDR & agent telemetry tables for downstream conjecture synthesis.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SiqueryTelemetrySnapshot {
+    pub anomalies_detected: usize,
+    pub denied_interceptions: usize,
+    pub exec_events_count: usize,
+    pub dlp_events_count: usize,
+    pub suspicious_persistence_count: usize,
+    pub mcp_connectors_count: usize,
+    pub anomaly_summaries: Vec<String>,
 }
 
 #[cfg(test)]

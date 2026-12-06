@@ -289,6 +289,25 @@ pub struct HarnessCheckpoint {
     pub counter_swarm_stats: Option<CounterSwarmStats>,
 }
 
+/// Structured read-only telemetry summary exported by `AgentHarness::telemetry_signals`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HarnessTelemetrySignals {
+    pub agent_id: String,
+    pub steps_executed: usize,
+    pub steps_allowed: usize,
+    pub steps_denied: usize,
+    pub monitor_blindspot_tainted: bool,
+    pub filler_taint_count: usize,
+    pub evasion_probe_count: usize,
+    pub killswitch_tripped: bool,
+    pub bend_state_tainted: bool,
+    pub merkle_root: String,
+    pub counter_swarm_total_events: u64,
+    pub counter_swarm_tarpits: u64,
+    pub counter_swarm_disconnects: u64,
+    pub recent_denied_guards: Vec<String>,
+}
+
 /// Single check entry inside `WorkspaceGroundingReport`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroundingCheckItem {
@@ -1098,6 +1117,38 @@ impl AgentHarness {
             filler_taint_count: self.filler_taint_count,
             evasion_probe_count: self.evasion_probe_count,
             counter_swarm_stats: Some(self.counter_swarm.stats()),
+        }
+    }
+
+    /// Exports a read-only structured telemetry snapshot for downstream Stage 1 conjecture synthesis.
+    #[must_use]
+    pub fn telemetry_signals(&self) -> HarnessTelemetrySignals {
+        let cs = self.counter_swarm.stats();
+        let mut recent_denied_guards = Vec::new();
+        for d in self.decisions.iter().rev().take(16) {
+            if !d.allowed {
+                for g in &d.triggered_guards {
+                    if !recent_denied_guards.contains(g) {
+                        recent_denied_guards.push(g.clone());
+                    }
+                }
+            }
+        }
+        HarnessTelemetrySignals {
+            agent_id: self.config.agent_id.clone(),
+            steps_executed: self.merkle_leaves.len(),
+            steps_allowed: self.steps_allowed,
+            steps_denied: self.steps_denied,
+            monitor_blindspot_tainted: self.monitor_blindspot_tainted,
+            filler_taint_count: self.filler_taint_count,
+            evasion_probe_count: self.evasion_probe_count,
+            killswitch_tripped: self.killswitch.is_tripped(),
+            bend_state_tainted: self.bend_state.is_effective_taint(),
+            merkle_root: self.merkle_root_hex(),
+            counter_swarm_total_events: cs.total_events,
+            counter_swarm_tarpits: cs.tarpit_count,
+            counter_swarm_disconnects: cs.disconnect_count,
+            recent_denied_guards,
         }
     }
 

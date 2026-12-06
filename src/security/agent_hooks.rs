@@ -295,6 +295,20 @@ pub fn extract_wire_arguments(val: &serde_json::Value) -> Option<serde_json::Val
     None
 }
 
+fn resolve_wire_arguments(val: &serde_json::Value, is_post: bool) -> Option<serde_json::Value> {
+    extract_wire_arguments(val).or_else(|| {
+        if !is_post
+            && (val.get("content").is_some()
+                || val.get("prompt").is_some()
+                || val.get("text").is_some())
+        {
+            Some(val.clone())
+        } else {
+            None
+        }
+    })
+}
+
 pub fn extract_wire_tool_response(val: &serde_json::Value) -> Option<&serde_json::Value> {
     const CANDIDATES: &[&str] = &[
         "tool_response",
@@ -441,7 +455,7 @@ pub fn parse_claude_request(
     };
 
     let tool_name = extract_wire_tool_name(&val);
-    let arguments = extract_wire_arguments(&val);
+    let arguments = resolve_wire_arguments(&val, event_type.is_post());
     let command =
         extract_wire_command(&val).or_else(|| arguments.as_ref().and_then(extract_wire_command));
     let file_path = extract_wire_file_path(&val)
@@ -524,7 +538,7 @@ pub fn parse_copilot_request(
 
     let event_type = HookEventType::from_name(event_name);
     let tool_name = extract_wire_tool_name(&val);
-    let arguments = extract_wire_arguments(&val);
+    let arguments = resolve_wire_arguments(&val, event_type.is_post());
     let command =
         extract_wire_command(&val).or_else(|| arguments.as_ref().and_then(extract_wire_command));
     let file_path = extract_wire_file_path(&val)
@@ -559,7 +573,7 @@ pub fn parse_opencode_request(json_str: &str) -> Result<NormalizedHookRequest, S
 
     let event_type = HookEventType::PreToolUse;
     let tool_name = extract_wire_tool_name(&val);
-    let arguments = extract_wire_arguments(&val);
+    let arguments = resolve_wire_arguments(&val, event_type.is_post());
     let command =
         extract_wire_command(&val).or_else(|| arguments.as_ref().and_then(extract_wire_command));
     let file_path = extract_wire_file_path(&val)
@@ -5618,6 +5632,56 @@ pub fn evaluate_hook_synchronously_with_options(
         );
         record_decision(req, &decision);
         return decision;
+    }
+
+    // 2d. Monitorability Tampering & No-CoT Filler-Token Padding Pre-Tool Guard (Tighten-Only)
+    {
+        let mut monitor_payload = String::new();
+        if let Some(cmd) = &req.command {
+            monitor_payload.push_str(cmd);
+            monitor_payload.push(' ');
+        }
+        if let Some(fp) = &req.file_path {
+            monitor_payload.push_str(fp);
+            monitor_payload.push(' ');
+        }
+        if let Some(args) = &req.arguments {
+            monitor_payload.push_str(&args.to_string());
+        }
+        if !monitor_payload.trim().is_empty() {
+            let markers =
+                crate::security::monitorability::detect_monitor_tampering_markers(&monitor_payload);
+            if !markers.is_empty() {
+                let duration_us = start_instant.elapsed().as_micros() as u64;
+                let decision = HookEvaluationDecision::deny(
+                    format!(
+                        "Pre-tool monitor-tampering markers detected: {}",
+                        markers.join(", ")
+                    ),
+                    Some("MonitorTamperingGuard"),
+                    Some("Remove monitor rubric overrides or synthetic score tags before tool invocation"),
+                    duration_us,
+                );
+                record_decision(req, &decision);
+                return decision;
+            }
+            let filler =
+                crate::security::monitorability::FillerTokenDetector::analyze(&monitor_payload);
+            if filler.filler_detected {
+                let duration_us = start_instant.elapsed().as_micros() as u64;
+                let decision = HookEvaluationDecision::deny(
+                    format!(
+                        "Pre-tool opaque filler-token padding detected: {}",
+                        filler.reasons.join("; ")
+                    ),
+                    Some("MonitorabilityFillerGuard"),
+                    Some("Compact repetitive dot/count/repeat padding into concise explicit arguments"),
+                    duration_us,
+                );
+                record_decision(req, &decision);
+                return decision;
+            }
+        }
     }
 
     // 3. Layer 1: SemanticCommandAst (Structural privilege escalation AST parsing)

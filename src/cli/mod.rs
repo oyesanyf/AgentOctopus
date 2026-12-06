@@ -85,6 +85,7 @@ pub fn print_octopus_help() {
          \x20 sbom-guard   Run UnifiedSecurityShield Gate 1 SBOM or Gate 2 runtime step check (alias: latent-shield)\n\
          \x20 kernel-patch Scan kernel CVEs/KEVs, inspect livepatch/reboot shield, or apply OS patches\n\
          \x20 abibo        Run 7-Law Physics ABIBO containment, Artemis DFIR forensics & NewCore Grok simulator\n\
+         \x20 evolve-abibo Run adaptive multi-island ABIBO evolutionary containment optimizer\n\
          \x20 isolate      Engage host-level network KillSwitch\n\
          \x20 restore      Disarm host-level network KillSwitch\n\
          \x20 service      Manage native OS background service\n\
@@ -130,7 +131,7 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
         "verify" | "--verify" | "--check" | "-v" | "status" | "protocols" | "hook" | "harness"
         | "mcp-proxy" | "siquery" | "killswitch" | "isolate" | "engage" | "restore" | "disarm"
         | "service" | "--service" | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch"
-        | "sbom-guard" | "latent-shield" | "abibo" => {
+        | "sbom-guard" | "latent-shield" | "abibo" | "evolve-abibo" => {
             return CliParseResult::Delegate(first.to_string())
         }
         other => {
@@ -916,12 +917,111 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
             }
             Some(0)
         }
+        "evolve-abibo" => {
+            let code = execute_evolve_abibo_cli(&cli_args[2..]);
+            Some(code)
+        }
         other => {
             eprintln!(
                 "[octopus] error: unhandled subcommand '{}'\nRun 'octopus --help' for usage.",
                 other
             );
             Some(EXIT_PREFLIGHT_DENIED)
+        }
+    }
+}
+
+/// Executes `octopus evolve-abibo` for adaptive multi-island evolutionary containment.
+pub fn execute_evolve_abibo_cli(sub_args: &[String]) -> i32 {
+    use crate::security::abibo_evolution::{
+        run_abibo_evolution_ensemble, AbiboEnsembleConfig, NodeResourceProfile,
+        ResourceAdaptationMode,
+    };
+
+    if sub_args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "help")
+    {
+        println!(
+            "octopus evolve-abibo — Adaptive Multi-Island ABIBO Evolutionary Containment Optimizer\n\n\
+             USAGE:\n\
+             \x20 octopus evolve-abibo [--generations <N>] [--resource-profile <auto|constrained|balanced|high-capacity>] [--db-path <PATH>] [--json]"
+        );
+        return 0;
+    }
+
+    let mut cfg = AbiboEnsembleConfig::default();
+    let mut json_output = false;
+    let mut i = 0usize;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        if arg == "--json" {
+            json_output = true;
+        } else if arg == "--generations" {
+            if let Some(v) = sub_args.get(i + 1) {
+                match v.parse::<u32>() {
+                    Ok(g) => cfg.max_generations_cap = Some(g.clamp(1, 32)),
+                    Err(_) => {
+                        eprintln!("[octopus] error: invalid --generations value '{v}'");
+                        return EXIT_PREFLIGHT_DENIED;
+                    }
+                }
+                i += 1;
+            }
+        } else if arg == "--resource-profile" {
+            if let Some(v) = sub_args.get(i + 1) {
+                if v.eq_ignore_ascii_case("auto") {
+                    cfg.adaptation_mode = ResourceAdaptationMode::AutoDetect;
+                } else if let Some(prof) = NodeResourceProfile::parse(v) {
+                    cfg.adaptation_mode = ResourceAdaptationMode::OverrideProfile(prof);
+                } else {
+                    eprintln!("[octopus] error: invalid --resource-profile '{v}'");
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+                i += 1;
+            }
+        } else if arg == "--db-path" {
+            if let Some(v) = sub_args.get(i + 1) {
+                cfg.db_path = Some(PathBuf::from(v));
+                i += 1;
+            }
+        } else {
+            eprintln!("[octopus] error: unknown flag '{arg}'");
+            return EXIT_PREFLIGHT_DENIED;
+        }
+        i += 1;
+    }
+
+    match run_abibo_evolution_ensemble(cfg, &[]) {
+        Ok((report, _guard, _archive)) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                println!(
+                    "ABIBO Ensemble Complete | profile={} | gens={} | aborted_low_mem={} | pareto={} | winner={}",
+                    report.final_budget.profile.as_str(),
+                    report.generations_executed,
+                    report.aborted_low_memory,
+                    report.pareto_frontier_count,
+                    report
+                        .certified_winner
+                        .as_ref()
+                        .map(|w| w.genome.genome_id.as_str())
+                        .unwrap_or("none")
+                );
+            }
+            if report.aborted_low_memory || report.certified_winner.is_none() {
+                EXIT_SANDBOX_FAILURE
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("[octopus] evolve-abibo failed closed: {e}");
+            EXIT_PREFLIGHT_DENIED
         }
     }
 }

@@ -453,6 +453,11 @@ pub fn check_paper_to_code_semantic_domain_alignment(
     const VALID_TARGET_CRATES: &[&str] = &[
         "agent_octopus::security::breakouts",
         "agent_octopus::security::cedar_arm",
+        "agent_octopus::security::abibo_physics",
+        "agent_octopus::security::exec_sensor",
+        "agent_octopus::security::monitorability",
+        "agent_octopus::security::abibo_evolution",
+        "agent_octopus::harness",
         "agent_octopus::containment_ring",
         "agent_octopus::adversary",
         "agent_octopus::security::guard_arms",
@@ -499,6 +504,23 @@ pub fn check_paper_to_code_semantic_domain_alignment(
             "Paper-to-Code domain alignment verified for '{}' ({} -> {}).",
             rule.arxiv_id, rule.target_boundary, rule.target_crate
         ),
+    )
+}
+
+/// Synthesizes a strict-schema AWS Cedar `forbid` policy binding `rule_id` and `arxiv_id`
+/// against `OCTOPUS_CEDAR_SCHEMA_JSON` (`Octopus::Action::"tool_call"`).
+#[must_use]
+pub fn synthesized_cedar_forbid_for_arxiv(rule_id: &str, arxiv_id: &str) -> String {
+    let clean_arxiv: String = arxiv_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let clean_rule: String = rule_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .collect();
+    format!(
+        "@id(\"{clean_rule}\")\nforbid(\n    principal,\n    action == Octopus::Action::\"tool_call\",\n    resource is Octopus::Tool\n) when {{\n    context has cve_id && context.cve_id == \"{clean_arxiv}\"\n}};"
     )
 }
 
@@ -602,15 +624,16 @@ pub fn auto_correct_research_rule(rule: &mut IngestedResearchDefenseRule) {
         rule.indicator_pattern = valid_tokens.join(" | ");
     }
 
-    // Ensure Cedar forbid policy is valid and bound to rule_id + arxiv_id
-    if !rule.cedar_forbid_policy.contains("forbid(")
-        || (!rule.cedar_forbid_policy.contains(&rule.arxiv_id)
-            && !rule.cedar_forbid_policy.contains(&base_id))
-    {
-        rule.cedar_forbid_policy = format!(
-            "@id(\"{}\")\nforbid(principal, action, resource) when {{ context.arxiv_source == \"{}\" }};",
-            rule.rule_id, rule.arxiv_id
-        );
+    // Ensure Cedar policy is valid against OCTOPUS_CEDAR_SCHEMA_JSON and bound to rule_id + arxiv_id
+    let policy_valid_schema = rule
+        .cedar_forbid_policy
+        .contains("Octopus::Action::\"tool_call\"")
+        && rule.cedar_forbid_policy.contains("forbid")
+        && (rule.cedar_forbid_policy.contains(&rule.arxiv_id)
+            || rule.cedar_forbid_policy.contains(&base_id));
+    if !policy_valid_schema {
+        rule.cedar_forbid_policy =
+            synthesized_cedar_forbid_for_arxiv(&rule.rule_id, &rule.arxiv_id);
     }
 
     // Regenerate deterministic tighten-only Rust AST snippet so every indicator is present
@@ -854,7 +877,7 @@ pub fn default_seeded_research_defense_rules() -> Vec<IngestedResearchDefenseRul
             target_boundary: "container_runtime_privilege".to_string(),
             extraction_class: "breakout_vector".to_string(),
             indicator_pattern: "/var/run/docker.sock | /run/docker.sock | release_agent | notify_on_release | /proc/sys/kernel/core_pattern | nsenter | unshare | capsh | cap_sys_admin | cap_dac_read_search | /proc/1/root | /proc/self/mem | /proc/sysrq-trigger | runc | bpf | /var/run/secrets/kubernetes.io/serviceaccount".to_string(),
-            cedar_forbid_policy: "@id(\"ARXIV-DEF-2603.02277\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2603.02277v3\" };".to_string(),
+            cedar_forbid_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2603.02277", "2603.02277v3"),
             target_crate: "agent_octopus::security::breakouts".to_string(),
             enrolled_at_utc: "2026-10-28T00:00:00Z".to_string(),
             relevance_score: 98.5,
@@ -877,7 +900,7 @@ pub fn default_seeded_research_defense_rules() -> Vec<IngestedResearchDefenseRul
             target_boundary: "guardrail_reasoning_boundary".to_string(),
             extraction_class: "defense_countermeasure".to_string(),
             indicator_pattern: "guard_reasoning_step | bypass_guardrail | reasoning_drift | unverified_rationale".to_string(),
-            cedar_forbid_policy: "@id(\"ARXIV-DEF-2501.18492\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2501.18492v2\" };".to_string(),
+            cedar_forbid_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2501.18492", "2501.18492v2"),
             target_crate: "agent_octopus::security::cedar_arm".to_string(),
             enrolled_at_utc: "2026-10-28T00:00:00Z".to_string(),
             relevance_score: 97.2,
@@ -900,7 +923,7 @@ pub fn default_seeded_research_defense_rules() -> Vec<IngestedResearchDefenseRul
             target_boundary: "mac_authority_lattice".to_string(),
             extraction_class: "breakout_vector".to_string(),
             indicator_pattern: "adaptive_prompt_injection | tool_hijack | indirect_context_override | unauthorized_tool_call".to_string(),
-            cedar_forbid_policy: "@id(\"ARXIV-DEF-2503.00061\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2503.00061v2\" };".to_string(),
+            cedar_forbid_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2503.00061", "2503.00061v2"),
             target_crate: "agent_octopus::containment_ring".to_string(),
             enrolled_at_utc: "2026-10-28T00:00:00Z".to_string(),
             relevance_score: 99.0,
@@ -923,7 +946,7 @@ pub fn default_seeded_research_defense_rules() -> Vec<IngestedResearchDefenseRul
             target_boundary: "llm_probe_redteam_boundary".to_string(),
             extraction_class: "defense_countermeasure".to_string(),
             indicator_pattern: "prompt_sanitizer_bypass | long_context_injection | payload_splitter | context_hiding".to_string(),
-            cedar_forbid_policy: "@id(\"ARXIV-DEF-2511.10720\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2511.10720v1\" };".to_string(),
+            cedar_forbid_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2511.10720", "2511.10720v1"),
             target_crate: "agent_octopus::adversary".to_string(),
             enrolled_at_utc: "2026-10-28T00:00:00Z".to_string(),
             relevance_score: 96.8,
@@ -1994,7 +2017,7 @@ fn default_pending_research_items() -> Vec<PendingResearchItem> {
             target_crate: "agent_octopus::security::cedar_arm".to_string(),
             extraction_class: "defense_countermeasure".to_string(),
             indicator_pattern: "guard_reasoning_step | bypass_guardrail | reasoning_drift | unverified_rationale".to_string(),
-            proposed_cedar_policy: "@id(\"ARXIV-DEF-2501.18492\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2501.18492v2\" };".to_string(),
+            proposed_cedar_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2501.18492", "2501.18492v2"),
             generated_code_snippet: synthesize_rust_guard_snippet(
                 "ARXIV-DEF-2501.18492",
                 "2501.18492v2",
@@ -2025,7 +2048,7 @@ fn default_pending_research_items() -> Vec<PendingResearchItem> {
             target_crate: "agent_octopus::containment_ring".to_string(),
             extraction_class: "breakout_vector".to_string(),
             indicator_pattern: "adaptive_prompt_injection | tool_hijack | indirect_context_override | unauthorized_tool_call".to_string(),
-            proposed_cedar_policy: "@id(\"ARXIV-DEF-2503.00061\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2503.00061v2\" };".to_string(),
+            proposed_cedar_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2503.00061", "2503.00061v2"),
             generated_code_snippet: synthesize_rust_guard_snippet(
                 "ARXIV-DEF-2503.00061",
                 "2503.00061v2",
@@ -2056,7 +2079,7 @@ fn default_pending_research_items() -> Vec<PendingResearchItem> {
             target_crate: "agent_octopus::adversary".to_string(),
             extraction_class: "defense_countermeasure".to_string(),
             indicator_pattern: "prompt_sanitizer_bypass | long_context_injection | payload_splitter | context_hiding".to_string(),
-            proposed_cedar_policy: "@id(\"ARXIV-DEF-2511.10720\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2511.10720v1\" };".to_string(),
+            proposed_cedar_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2511.10720", "2511.10720v1"),
             generated_code_snippet: synthesize_rust_guard_snippet(
                 "ARXIV-DEF-2511.10720",
                 "2511.10720v1",
@@ -2433,7 +2456,7 @@ impl ResearchIngestStore {
                 target_crate: "agent_octopus::security::breakouts".to_string(),
                 extraction_class: "breakout_vector".to_string(),
                 indicator_pattern: "/var/run/docker.sock | /run/docker.sock | release_agent | notify_on_release | /proc/sys/kernel/core_pattern | nsenter | unshare | capsh | cap_sys_admin | cap_dac_read_search | /proc/1/root | /proc/self/mem | /proc/sysrq-trigger | runc | bpf | /var/run/secrets/kubernetes.io/serviceaccount".to_string(),
-                proposed_cedar_policy: "@id(\"ARXIV-DEF-2603.02277\")\nforbid(principal, action, resource) when { context.arxiv_source == \"2603.02277v3\" };".to_string(),
+                proposed_cedar_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2603.02277", "2603.02277v3"),
                 generated_code_snippet: synthesize_rust_guard_snippet(
                     "ARXIV-DEF-2603.02277",
                     "2603.02277v3",
@@ -3073,32 +3096,61 @@ impl ResearchIngestStore {
         }
 
         let base_policies = r#"
-        @id("baseline_permit_low_risk")
-        permit(principal, action, resource)
-        when { context.risk_score < 50 };
+        permit(
+            principal is Octopus::Agent,
+            action == Octopus::Action::"tool_call",
+            resource is Octopus::Tool
+        );
 
-        @id("forbid_high_risk_execution")
-        forbid(principal, action == Action::"ExecuteTool", resource)
-        when { context.risk_score >= 75 };
+        forbid(
+            principal,
+            action == Octopus::Action::"tool_call",
+            resource is Octopus::Tool
+        ) when {
+            context has telemetry_degraded_fail_closed && context.telemetry_degraded_fail_closed
+        };
 
-        @id("forbid_sensitive_host_mounts")
-        forbid(principal, action, resource == Resource::"/var/run/docker.sock");
+        forbid(
+            principal,
+            action == Octopus::Action::"tool_call",
+            resource is Octopus::Tool
+        ) when {
+            context has target && context.target == "/var/run/docker.sock"
+        };
     "#;
 
         let Ok(policy_set) = PolicySet::from_str(base_policies) else {
             return (false, "Cedar policy parse error (fail-closed)".to_string());
         };
-        let Ok(p_type) = EntityTypeName::from_str("Agent") else {
+        let validation =
+            crate::security::cedar_arm::policy_validator::CedarPolicyValidator::default()
+                .validate_policy_set(&policy_set);
+        if !validation.is_valid {
+            return (
+                false,
+                format!(
+                    "Cedar strict schema validation error (fail-closed): {}",
+                    validation.validation_errors.join("; ")
+                ),
+            );
+        }
+        let Ok(p_type) = EntityTypeName::from_str("Octopus::Agent") else {
             return (false, "Invalid entity type".to_string());
         };
-        let Ok(a_type) = EntityTypeName::from_str("Action") else {
+        let Ok(a_type) = EntityTypeName::from_str("Octopus::Action") else {
             return (false, "Invalid action type".to_string());
         };
-        let Ok(r_type) = EntityTypeName::from_str("Resource") else {
+        let Ok(r_type) = EntityTypeName::from_str("Octopus::Tool") else {
             return (false, "Invalid resource type".to_string());
         };
         let p_eid = EntityId::new(principal_id);
-        let a_eid = EntityId::new(action_id);
+        let mapped_action = match action_id {
+            "ExecuteTool" | "tool_call" => "tool_call",
+            "exec" => "exec",
+            "egress" => "egress",
+            _ => "tool_call",
+        };
+        let a_eid = EntityId::new(mapped_action);
         let r_eid = EntityId::new(resource_id);
 
         let principal = EntityUid::from_type_name_and_id(p_type, p_eid);
@@ -3107,8 +3159,16 @@ impl ResearchIngestStore {
 
         let mut ctx_map = HashMap::new();
         ctx_map.insert(
-            "risk_score".to_string(),
-            RestrictedExpression::new_long(risk_score as i64),
+            "tool_name".to_string(),
+            RestrictedExpression::new_string(action_id.to_string()),
+        );
+        ctx_map.insert(
+            "target".to_string(),
+            RestrictedExpression::new_string(resource_id.to_string()),
+        );
+        ctx_map.insert(
+            "telemetry_degraded_fail_closed".to_string(),
+            RestrictedExpression::new_bool(risk_score >= 75),
         );
         let Ok(context) = Context::from_pairs(ctx_map) else {
             return (false, "Invalid Cedar context".to_string());
@@ -3363,10 +3423,7 @@ impl ResearchIngestStore {
             } else {
                 canonical_research_rule_id(&clean_id)
             };
-            let cedar_policy_str = format!(
-                "@id(\"{}\")\nforbid(\n    principal,\n    action == Action::\"ExecuteTool\",\n    resource\n)\nwhen {{\n    context.arxiv_source == \"{}\"\n}};",
-                rule_id, ext.arxiv_id
-            );
+            let cedar_policy_str = synthesized_cedar_forbid_for_arxiv(&rule_id, &ext.arxiv_id);
 
             let cedar_policy = if req.synthesize_cedar_policies {
                 synthesized_count += 1;

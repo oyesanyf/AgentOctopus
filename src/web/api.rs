@@ -140,6 +140,10 @@ pub struct WebState {
         Option<Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>>,
     pub listen_socket_watchdog: Arc<crate::security::active_sockets::ListenSocketWatchdog>,
     pub counter_swarm: Arc<crate::swarm::counter_swarm::DefensiveCounterSwarm>,
+    pub abibo_evolution_archive:
+        Arc<tokio::sync::RwLock<Option<Arc<crate::security::abibo_evolution::AbiboSqliteArchive>>>>,
+    pub abibo_evolution_latest:
+        Arc<tokio::sync::RwLock<Option<crate::security::abibo_evolution::AbiboEnsembleReport>>>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -360,6 +364,8 @@ impl Default for WebState {
         let listen_socket_watchdog =
             Arc::new(crate::security::active_sockets::ListenSocketWatchdog::default());
         let counter_swarm = Arc::new(crate::swarm::counter_swarm::DefensiveCounterSwarm::new());
+        let abibo_evolution_archive = Arc::new(tokio::sync::RwLock::new(None));
+        let abibo_evolution_latest = Arc::new(tokio::sync::RwLock::new(None));
 
         Self {
             gateway,
@@ -406,6 +412,8 @@ impl Default for WebState {
             egress_budget_override: None,
             listen_socket_watchdog,
             counter_swarm,
+            abibo_evolution_archive,
+            abibo_evolution_latest,
         }
     }
 }
@@ -7066,6 +7074,140 @@ pub fn handle_abibo_perplexity_config_update(
             json_error_payload("INVALID_PERPLEXITY_CONFIG", &err),
         ),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AbiboEvolveRequest {
+    #[serde(default)]
+    resource_profile: Option<String>,
+    #[serde(default)]
+    max_generations: Option<u32>,
+    #[serde(default)]
+    max_allowed_fpr_bps: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+}
+
+/// Authenticated `POST /api/abibo/evolve` executing the adaptive 5-strategy ABIBO
+/// evolutionary containment ensemble inside air-gapped Wasmtime + Lean 4 verification.
+pub async fn handle_abibo_evolve(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::abibo_evolution::{
+        run_abibo_evolution_ensemble, AbiboEnsembleConfig, NodeResourceProfile,
+        ResourceAdaptationMode,
+    };
+
+    let req: AbiboEvolveRequest = if body.trim().is_empty() {
+        AbiboEvolveRequest::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON payload for /api/abibo/evolve: {e}"),
+                    ),
+                );
+            }
+        }
+    };
+
+    let mut cfg = AbiboEnsembleConfig::default();
+    cfg.formal_dir = Some(state.workspace_root.join("formal"));
+    if let Some(ref prof_str) = req.resource_profile {
+        if prof_str.eq_ignore_ascii_case("auto") {
+            cfg.adaptation_mode = ResourceAdaptationMode::AutoDetect;
+        } else if let Some(prof) = NodeResourceProfile::parse(prof_str) {
+            cfg.adaptation_mode = ResourceAdaptationMode::OverrideProfile(prof);
+        } else {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_RESOURCE_PROFILE",
+                    &format!("Unknown resource_profile '{prof_str}' (expected auto|constrained|balanced|high-capacity)"),
+                ),
+            );
+        }
+    }
+    if let Some(g) = req.max_generations {
+        cfg.max_generations_cap = Some(g.clamp(1, 24));
+    }
+    if let Some(fpr) = req.max_allowed_fpr_bps {
+        cfg.max_allowed_fpr_bps = fpr.min(500);
+    }
+    if let Some(seed) = req.seed {
+        cfg.seed = seed;
+    }
+
+    let join_res =
+        tokio::task::spawn_blocking(move || run_abibo_evolution_ensemble(cfg, &[])).await;
+    match join_res {
+        Ok(Ok((report, _guard, archive))) => {
+            *state.abibo_evolution_archive.write().await = Some(archive);
+            *state.abibo_evolution_latest.write().await = Some(report.clone());
+            let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+            ("200 OK", body)
+        }
+        Ok(Err(e)) => (
+            "500 Internal Server Error",
+            json_error_payload(
+                "ABIBO_EVOLVE_FAILED",
+                &format!("Adaptive ABIBO evolutionary run failed closed: {e}"),
+            ),
+        ),
+        Err(e) => (
+            "500 Internal Server Error",
+            json_error_payload(
+                "ABIBO_TASK_JOIN_ERROR",
+                &format!("Evolutionary ensemble task panicked or cancelled: {e}"),
+            ),
+        ),
+    }
+}
+
+/// Authenticated `GET /api/abibo/archive` inspecting MAP-Elites candidates, Elo ratings,
+/// distilled ReEvo lessons, migration records, and Lean regression counterexamples.
+pub async fn handle_abibo_archive(state: &WebState) -> (&'static str, String) {
+    let archive_opt = state.abibo_evolution_archive.read().await.clone();
+    let latest_opt = state.abibo_evolution_latest.read().await.clone();
+
+    let Some(archive) = archive_opt else {
+        return (
+            "200 OK",
+            serde_json::json!({
+                "status": "not_initialized",
+                "candidates": [],
+                "elo_ledger": [],
+                "verbal_lessons": [],
+                "migrations": [],
+                "regression_vectors": [],
+                "latest_run": latest_opt,
+            })
+            .to_string(),
+        );
+    };
+
+    let candidates = archive.list_candidates(64).unwrap_or_default();
+    let elo_ledger = archive.list_elo_ratings().unwrap_or_default();
+    let verbal_lessons = archive.list_verbal_lessons(32).unwrap_or_default();
+    let migrations = archive.list_migrations(64).unwrap_or_default();
+    let regression_vectors = archive.list_regression_vectors().unwrap_or_default();
+
+    (
+        "200 OK",
+        serde_json::json!({
+            "status": "ok",
+            "candidate_count": candidates.len(),
+            "candidates": candidates,
+            "elo_ledger": elo_ledger,
+            "verbal_lessons": verbal_lessons,
+            "migrations": migrations,
+            "regression_vectors": regression_vectors,
+            "latest_run": latest_opt,
+        })
+        .to_string(),
+    )
 }
 
 // ============================================================================
