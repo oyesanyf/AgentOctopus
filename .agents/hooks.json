@@ -13,5 +13,22 @@
         ]
       }
     ]
+  },
+  "low-ram-auto-compact-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ./skills/auto-compact-guard/scripts/Invoke-AutoCompactHook.ps1",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ./skills/auto-compact-guard/scripts/Invoke-AutoCompactHook.ps1",
+        "timeout": 10
+      }
+    ]
   }
 }

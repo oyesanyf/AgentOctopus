@@ -46,6 +46,7 @@ Single source of truth for AI coding agents working in `AgentOctopus` (`oyesanyf
 
 Load the relevant skill before executing specialized workflows:
 - `agent-harness-grounding`: Running/extending `src/harness.rs`, `octopus harness doctor|check|eval`, Merkle audit checkpoints, and opt-in Antigravity `PreToolUse` hooks.
+- `auto-compact-guard`: Automated `PreInvocation`/`Stop` transcript & low-RAM monitoring, secret-scrubbed handoff digests, and one-command `ConversationService` session rollover.
 - `anti-replicator-defense`: Modifying or verifying the 5 anti-replicator upgrades and 4 host/network hardening controls.
 - `formal-proof-gates`: Editing Bend 2 (`bend/*.bend`) or Lean 4 (`formal/`) proofs, recompiling artifacts, and updating SHA-256 manifests safely.
 - `benchmark-accuracy-audit`: Auditing ROGUE-AI Bench (161 scenarios / 322 checks), combined `ALL` (825 checks), MITRE ATLAS 208 negative controls, and standalone MSI parity.
