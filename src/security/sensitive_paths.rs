@@ -1036,6 +1036,10 @@ mod tests {
         );
         assert_eq!(
             classify_mandatory_write_deny_path("/workspace/.claude/config.json"),
+            Some(MandatoryWriteDenyKind::AgentCommandConfig)
+        );
+        assert_eq!(
+            classify_mandatory_write_deny_path("/workspace/.claude/notes.txt"),
             None
         );
         assert_eq!(classify_mandatory_write_deny_path("src/main.rs"), None);

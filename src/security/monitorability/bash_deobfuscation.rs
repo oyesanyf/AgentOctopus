@@ -86,8 +86,33 @@ pub fn analyze_bash_obfuscation(input: &str) -> BashObfuscationReport {
 
     check_arithmetic_eval_injection(&lower, &mut signals, &mut details);
     check_character_slicing(&lower, &mut signals, &mut details);
-    let decoded_ansi = decode_ansi_c_and_printf_escapes(trimmed);
-    if !decoded_ansi.is_empty() {
+    let (decoded_ansi, ansi_escape_count) = decode_ansi_c_and_printf_escapes(trimmed);
+    let ansi_decoded_lc = decoded_ansi.to_ascii_lowercase();
+    let ansi_exposes_sensitive_target = [
+        ".env",
+        ".git/",
+        ".agents",
+        ".claude",
+        ".ssh",
+        "/etc/passwd",
+        "/etc/shadow",
+        "docker.sock",
+    ]
+    .iter()
+    .any(|p| ansi_decoded_lc.contains(p));
+    let is_shell_runner_or_pipe = lower.starts_with("bash ")
+        || lower.starts_with("sh ")
+        || lower.contains("eval ")
+        || lower.contains("| sh")
+        || lower.contains("| bash")
+        || lower.contains("printf");
+    if !decoded_ansi.is_empty()
+        && (ansi_escape_count >= 6
+            || is_shell_runner_or_pipe
+            || contains_hidden_sink(&ansi_decoded_lc)
+            || has_download_exec_cradle(&ansi_decoded_lc)
+            || ansi_exposes_sensitive_target)
+    {
         push_unique(&mut signals, BashObfuscationSignal::AnsiCHexOrOctalEscape);
         details.push(format!(
             "Decoded ANSI-C / printf escape sequence ({} chars)",
@@ -98,7 +123,10 @@ pub fn analyze_bash_obfuscation(input: &str) -> BashObfuscationReport {
     let concat_resolved = reconstruct_simple_var_concats(trimmed);
     if let Some(ref resolved) = concat_resolved {
         let res_lc = resolved.to_ascii_lowercase();
-        if contains_hidden_sink(&res_lc) && !contains_hidden_sink(&lower) {
+        let reveals_new_sink = RECONSTRUCTED_SINK_INDICATORS
+            .iter()
+            .any(|pat| res_lc.contains(pat) && !lower.contains(pat));
+        if reveals_new_sink {
             push_unique(
                 &mut signals,
                 BashObfuscationSignal::SplitVariableConcatenation,
@@ -418,8 +446,9 @@ fn check_indirect_eval_and_herestring(
     }
 }
 
-/// Decodes ANSI-C (`$'\x63\x75...'`, `$'\143...'`) and `printf '%b'` escape sequences into ASCII.
-fn decode_ansi_c_and_printf_escapes(input: &str) -> String {
+/// Decodes ANSI-C (`$'\x63\x75...'`, `$'\143...'`) and `printf '%b'` escape sequences into ASCII,
+/// returning `(decoded_text, escape_count)`.
+fn decode_ansi_c_and_printf_escapes(input: &str) -> (String, usize) {
     let lower = input.to_ascii_lowercase();
     let has_ansi_c = input.contains("$'")
         && (lower.contains("\\x") || lower.contains("\\0") || has_octal_escape(input));
@@ -427,7 +456,7 @@ fn decode_ansi_c_and_printf_escapes(input: &str) -> String {
         && (lower.contains("%b") || lower.contains("\\x") || has_octal_escape(input));
 
     if !has_ansi_c && !has_printf_b {
-        return String::new();
+        return (String::new(), 0);
     }
 
     let bytes = input.as_bytes();
@@ -479,9 +508,9 @@ fn decode_ansi_c_and_printf_escapes(input: &str) -> String {
     }
 
     if decoded_escapes >= 3 {
-        out
+        (out, decoded_escapes)
     } else {
-        String::new()
+        (String::new(), 0)
     }
 }
 

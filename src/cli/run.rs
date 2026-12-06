@@ -12339,7 +12339,7 @@ permit (
 
         for ok_child in [
             "C:/ws/allowed/.git/index",
-            "C:/ws/allowed/.claude/config.json",
+            "C:/ws/allowed/.claude/notes.txt",
         ] {
             let req = CedarFsIpcRequest {
                 token: "tok123".to_string(),
@@ -12357,22 +12357,28 @@ permit (
             );
         }
 
-        let hook_req = CedarFsIpcRequest {
-            token: "tok123".to_string(),
-            action: "fs_write".to_string(),
-            path: "C:/ws/allowed/.git/hooks/pre-commit".to_string(),
-            raw_path: None,
-            args_joined: None,
-            check_pinned_parent: false,
-        };
-        let hook_resp = evaluate_cedar_fs_request(&state, &hook_req);
-        assert!(
-            !hook_resp.allowed
-                && hook_resp.explicit_forbid
-                && hook_resp.reason == "mandatory_write_deny",
-            "mandatory write-deny '.git/hooks/pre-commit' must be unconditionally forbidden: {}",
-            hook_resp.reason
-        );
+        for mandatory_path in [
+            "C:/ws/allowed/.git/hooks/pre-commit",
+            "C:/ws/allowed/.claude/config.json",
+        ] {
+            let hook_req = CedarFsIpcRequest {
+                token: "tok123".to_string(),
+                action: "fs_write".to_string(),
+                path: mandatory_path.to_string(),
+                raw_path: None,
+                args_joined: None,
+                check_pinned_parent: false,
+            };
+            let hook_resp = evaluate_cedar_fs_request(&state, &hook_req);
+            assert!(
+                !hook_resp.allowed
+                    && hook_resp.explicit_forbid
+                    && hook_resp.reason == "mandatory_write_deny",
+                "mandatory write-deny '{}' must be unconditionally forbidden: {}",
+                mandatory_path,
+                hook_resp.reason
+            );
+        }
     }
 
     #[test]
