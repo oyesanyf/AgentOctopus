@@ -1,0 +1,3 @@
+[submodule "vendor/formal-papers"]
+	path = vendor/formal-papers
+	url = https://github.com/google-deepmind/formal-papers.git

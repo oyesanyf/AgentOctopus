@@ -17,13 +17,73 @@ arXiv:2503.00061 / AdaptiveAttackAgent, arXiv:2511.10720 / PISanitizer) into:
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
 
-WORKSPACE_ROOT = Path("D:/harfile/OshoosiClaw")
-AGENT_OCTOPUS_ROOT = Path("D:/harfile/AgentOctopus")
-KILLSWITCH_ROOT = Path("D:/harfile/killswitch")
+AGENT_OCTOPUS_ROOT = (
+    Path(os.environ["AGENT_OCTOPUS_ROOT"]).expanduser().resolve()
+    if os.environ.get("AGENT_OCTOPUS_ROOT", "").strip()
+    else Path(__file__).resolve().parent.parent
+)
+WORKSPACE_ROOT = (
+    Path(os.environ["OSOOSICLAW_ROOT"]).expanduser().resolve()
+    if os.environ.get("OSOOSICLAW_ROOT", "").strip()
+    else (AGENT_OCTOPUS_ROOT.parent / "OshoosiClaw")
+)
+KILLSWITCH_ROOT = (
+    Path(os.environ["KILLSWITCH_ROOT"]).expanduser().resolve()
+    if os.environ.get("KILLSWITCH_ROOT", "").strip()
+    else (AGENT_OCTOPUS_ROOT.parent / "killswitch")
+)
+
+
+def _ensure_migrated_python_on_path() -> None:
+    py_src = AGENT_OCTOPUS_ROOT / "python" / "src"
+    if py_src.is_dir() and str(py_src) not in sys.path:
+        sys.path.insert(0, str(py_src))
+
+
+def validate_paper_with_formal_papers(
+    paper: Dict[str, Any],
+    extractions: List[Dict[str, Any]],
+    verify_lean: bool = False,
+) -> Dict[str, Any]:
+    """Bridges AgentOctopus Paper2Code synthesis to migrated `arxiv_to_code` + `vendor/formal-papers`."""
+    _ensure_migrated_python_on_path()
+    try:
+        from arxiv_to_code.formal_papers_verifier import (
+            FormalPapersHubIndex,
+            FormalPapersPeriodRegistry,
+            verify_generated_code_with_formal_papers,
+        )
+        from arxiv_to_code.python_code_generator import synthesize_production_python_code
+    except Exception as exc:
+        return {"available": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+    fp_root = AGENT_OCTOPUS_ROOT / "vendor" / "formal-papers"
+    clean_id = str(paper.get("arxiv_id", "2608.15888")).split("v")[0].replace("arXiv:", "").strip()
+    registry = FormalPapersPeriodRegistry(fp_root if fp_root.is_dir() else None)
+    hub = FormalPapersHubIndex(fp_root if fp_root.is_dir() else None)
+    route = registry.route_paper(clean_id)
+    grounding = hub.ground_mathematical_extractions(clean_id, extractions)
+    result: Dict[str, Any] = {
+        "available": True,
+        "formal_papers_hub_present": hub.available,
+        "period_route": route,
+        "hub_grounding": grounding,
+    }
+    if verify_lean:
+        py_bundle = synthesize_production_python_code(paper, extractions)
+        result["lean_companion_verification"] = verify_generated_code_with_formal_papers(
+            source_code=py_bundle["production_python_code"],
+            arxiv_id=clean_id,
+            extractions=extractions,
+            formal_papers_dir=fp_root if fp_root.is_dir() else None,
+        )
+    return result
 
 
 CANONICAL_MULTI_TOKEN_INDICATORS: Dict[str, str] = {
@@ -427,6 +487,8 @@ def synthesize_production_rust_and_cedar(
         octopus_path = AGENT_OCTOPUS_ROOT / "src" / "containment_ring" / "bounded_agents_apc.rs"
         if oshoosi_path.exists():
             production_rust_code = oshoosi_path.read_text(encoding="utf-8")
+        elif octopus_path.exists():
+            production_rust_code = octopus_path.read_text(encoding="utf-8")
         else:
             production_rust_code = "// bounded_agents_apc.rs module"
 
@@ -480,7 +542,7 @@ def synthesize_production_rust_and_cedar(
         target_file_octopus = str(octopus_path)
         cargo_test_cmd = (
             "cargo test -p osoosi-agent-anomaly --lib bounded_agents_apc::tests && "
-            "cargo test --manifest-path D:\\harfile\\AgentOctopus\\Cargo.toml --lib containment_ring::bounded_agents_apc::tests"
+            f"cargo test --manifest-path {AGENT_OCTOPUS_ROOT / 'Cargo.toml'} --lib containment_ring::bounded_agents_apc::tests"
         )
     elif clean_id == "2609.00005":
         oshoosi_path = WORKSPACE_ROOT / "crates" / "osoosi-agent-anomaly" / "src" / "oso_aws_containment.rs"
@@ -488,7 +550,11 @@ def synthesize_production_rust_and_cedar(
         production_rust_code = (
             oshoosi_path.read_text(encoding="utf-8")
             if oshoosi_path.exists()
-            else "// oso_aws_containment.rs module"
+            else (
+                octopus_path.read_text(encoding="utf-8")
+                if octopus_path.exists()
+                else "// oso_aws_containment.rs module"
+            )
         )
         cedar_policies = (
             f'@id("{rule_id}")\n'
@@ -511,7 +577,7 @@ def synthesize_production_rust_and_cedar(
         target_file_octopus = str(octopus_path)
         cargo_test_cmd = (
             "cargo test -p osoosi-agent-anomaly --lib oso_aws_containment::tests && "
-            "cargo test --manifest-path D:\\harfile\\AgentOctopus\\Cargo.toml --lib containment_ring::oso_aws_containment::tests"
+            f"cargo test --manifest-path {AGENT_OCTOPUS_ROOT / 'Cargo.toml'} --lib containment_ring::oso_aws_containment::tests"
         )
     else:
         slug = clean_id.replace(".", "_").replace("-", "_")
@@ -569,6 +635,8 @@ def synthesize_production_rust_and_cedar(
         f"```cedar\n{cedar_policies}\n```\n"
     )
 
+    fp_validation = validate_paper_with_formal_papers(paper, extractions, verify_lean=False)
+
     return {
         "rule_id": rule_id,
         "arxiv_id": raw_id,
@@ -578,6 +646,7 @@ def synthesize_production_rust_and_cedar(
         "rust_module_path_agent_octopus": target_file_octopus,
         "multi_token_technical_indicators": indicator_pattern,
         "formal_invariants_implemented": formal_invariants,
+        "formal_papers_validation": fp_validation,
         "production_rust_code": production_rust_code,
         "tighten_only_rust_guard_snippet": tighten_only_snippet,
         "cedar_policies": cedar_policies,

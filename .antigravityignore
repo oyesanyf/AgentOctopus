@@ -15,6 +15,12 @@ strix_runs/
 .pytest_cache/
 __pycache__/
 formal/.lake/
+.lake/
+python/generated/
+python/.pytest_cache/
+python/.pytest_tmp*/
+*.olean*
+*.ilean
 *.exe
 *.dll
 *.msi

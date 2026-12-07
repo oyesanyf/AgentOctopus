@@ -74,6 +74,16 @@ strix_llm_test_report.*
 .lake/
 formal/.lake/
 formal/build/
+vendor/formal-papers/.lake/
+*.olean*
+*.ilean
+
+# Migrated arxiv-to-code Python workspace outputs & caches
+python/generated/
+python/.pytest_tmp/
+python/.pytest_cache/
+python/*.egg-info/
+python/src/*.egg-info/
 
 # ROGUE-AI Bench ephemeral run artifacts, staging files & local clone
 benchmarks/rogue_ai_bench/results/runs/

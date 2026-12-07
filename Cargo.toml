@@ -12,6 +12,9 @@ keywords = ["security", "ai-agents", "rasp", "cedar-policy", "sandbox"]
 categories = ["cryptography", "development-tools", "command-line-utilities"]
 exclude = [
     "benchmarks/artifacts/**",
+    "vendor/formal-papers/**",
+    "python/**/.pytest_cache/**",
+    "python/generated/**",
     "start.exe",
     "octopus.exe",
     "agent_octopus.exe",

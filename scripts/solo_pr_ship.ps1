@@ -11,10 +11,14 @@ $ErrorActionPreference = "Stop"
 # Guard against recursive .githooks/post-commit invocation
 $env:AGENT_OCTOPUS_SKIP_POST_COMMIT_HOOK = "1"
 
-# 1. Mandatory Fail-Closed Repository Boundary Check (Zero Fallback Slugs)
-$ExpectedRepoRoot = "D:/harfile/AgentOctopus"
-$ExpectedOriginUrl = "https://github.com/oyesanyf/AgentOctopus"
+# 1. Mandatory Fail-Closed Repository Boundary Check (Drive-Agnostic)
 $ExpectedRepoSlug = "oyesanyf/AgentOctopus"
+$ExpectedOriginUrl = "https://github.com/oyesanyf/AgentOctopus"
+$TopLevelDir = (git rev-parse --show-toplevel 2>$null).Trim()
+if (-not $TopLevelDir -or ($TopLevelDir -notmatch "[/\\]AgentOctopus$")) {
+    throw "FAIL-CLOSED REPOSITORY BOUNDARY VIOLATION: Expected repository root ending in AgentOctopus, got '$TopLevelDir'"
+}
+$ExpectedRepoRoot = ($TopLevelDir -replace '\\', '/')
 
 function Invoke-GitQuiet {
     param(
@@ -169,8 +173,12 @@ try {
     Write-Host "[2/5] Pushing $branchName to origin..." -ForegroundColor Cyan
     $null = Invoke-GitChecked @("push", "-u", "origin", $branchName)
 
-    $pythonExe = if (Test-Path "C:\Users\oyesanyf\AppData\Local\Programs\Python\Python312\py312.exe") {
-        "C:\Users\oyesanyf\AppData\Local\Programs\Python\Python312\py312.exe"
+    $pythonExe = if (Get-Command python -ErrorAction SilentlyContinue) {
+        (Get-Command python -ErrorAction SilentlyContinue).Source
+    } elseif (Get-Command py -ErrorAction SilentlyContinue) {
+        "py"
+    } elseif (Test-Path "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe") {
+        "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe"
     } else {
         "python"
     }

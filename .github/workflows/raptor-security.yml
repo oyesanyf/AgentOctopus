@@ -51,6 +51,9 @@ jobs:
             --exclude='./strix_runs' \
             --exclude='./.agents' \
             --exclude='./data/harness2' \
+            --exclude='./python/.pytest_tmp' \
+            --exclude='./python/.pytest_cache' \
+            --exclude='./python/generated' \
             -cf - . | tar -C "${STAGE_DIR}" -xf -
 
           # Start free local Ollama if available for RAPTOR agentic triage (USD 0.00 cost)

@@ -691,3 +691,32 @@ jobs:
 
       - name: Run Rust-to-Lean Coupling Integration Tests
         run: cargo test --test lean_formal_coupling_tests --all-features
+
+  formal-papers-verify:
+    name: Full formal-papers Hub & Toolchain Parity
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with formal-papers submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e40613387d06b7 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML for formalization.yaml validation
+        run: python -m pip install --no-cache-dir pyyaml
+
+      - name: Verify Lean 4.36.0 toolchain parity and formal-papers hub integrity
+        run: |
+          set -euo pipefail
+          test "$(tr -d '\r\n' < formal/lean-toolchain)" = "$(tr -d '\r\n' < vendor/formal-papers/lean-toolchain)"
+          python3 vendor/formal-papers/scripts/formalization_yaml.py validate vendor/formal-papers/formalization.yaml
+          PYTHONPATH=vendor/formal-papers/scripts python3 vendor/formal-papers/scripts/check_source_options.py --repo-root vendor/formal-papers --all
+          python3 -m unittest discover -s vendor/formal-papers/scripts -t vendor/formal-papers/scripts -p "test_*.py"

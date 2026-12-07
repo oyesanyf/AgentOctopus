@@ -13,11 +13,14 @@ fi
 
 REPO_TOP=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
 REPO_TOP_NORM=$(printf '%s' "$REPO_TOP" | tr '\\' '/' | sed 's:/*$::')
-REPO_TOP_LOWER=$(printf '%s' "$REPO_TOP_NORM" | tr '[:upper:]' '[:lower:]')
-if [ "$REPO_TOP_LOWER" != "d:/harfile/agentoctopus" ]; then
-    echo "[post-commit] Refusing hook outside D:/harfile/AgentOctopus (got '$REPO_TOP_NORM')." >&2
-    exit 1
-fi
+ORIGIN_URL=$(git remote get-url origin 2>/dev/null || echo "")
+case "$ORIGIN_URL" in
+    *oyesanyf/AgentOctopus*) ;;
+    *)
+        echo "[post-commit] Refusing hook outside oyesanyf/AgentOctopus (origin='$ORIGIN_URL', top='$REPO_TOP_NORM')." >&2
+        exit 1
+        ;;
+esac
 
 COMMIT_MSG=$(git log -1 --pretty=%s 2>/dev/null || echo "chore: automated verified update")
 echo "[post-commit] Launching Solo-PR ship workflow for commit on main..."

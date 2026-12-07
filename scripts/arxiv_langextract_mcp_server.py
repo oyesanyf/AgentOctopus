@@ -109,6 +109,9 @@ async def langextract_status() -> str:
         ],
         "codebase_implemented_papers": CODEBASE_IMPLEMENTED_PAPERS,
         "supported_target_systems": ["all", "oshoosiclaw", "killswitch", "octopus"],
+        "formal_papers_bridge": arxiv_paper2code_generator.validate_paper_with_formal_papers(
+            {"arxiv_id": "2608.15888", "title": "Bridge Status"}, [], verify_lean=False
+        ),
     }, indent=2)
 
 
@@ -369,7 +372,7 @@ async def extract_grounded_breakout_vectors(
         code_bundle = synthesize_production_rust_and_cedar(paper, extractions)
 
         if not output_html_path.strip():
-            target_dir = Path("D:/harfile/OshoosiClaw/target")
+            target_dir = SCRIPT_DIR.parent / "target"
             target_dir.mkdir(parents=True, exist_ok=True)
             output_html_path = str(target_dir / f"langextract_audit_{clean_id}.html")
 

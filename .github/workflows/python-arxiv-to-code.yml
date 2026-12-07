@@ -1,0 +1,81 @@
+name: Python ArXiv-to-Code & Formal-Papers CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'python/**'
+      - 'scripts/arxiv_*'
+      - 'vendor/formal-papers'
+      - '.github/workflows/python-arxiv-to-code.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'python/**'
+      - 'scripts/arxiv_*'
+      - 'vendor/formal-papers'
+  workflow_dispatch:
+
+permissions: read-all
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+
+jobs:
+  python-arxiv-to-code:
+    name: ArXiv-to-Code Lint, Self-Test & Pytest (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository with formal-papers submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e40613387d06b7 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Lean 4 via elan (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "${RUNNER_TEMP}/elan-init.sh"
+          TOOLCHAIN="$(tr -d '\r\n' < formal/lean-toolchain)"
+          sh "${RUNNER_TEMP}/elan-init.sh" -y --no-modify-path --default-toolchain "${TOOLCHAIN}"
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Lean 4 via elan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $elanZip = Join-Path $env:RUNNER_TEMP "elan-x86_64-pc-windows-msvc.zip"
+          $elanDir = Join-Path $env:RUNNER_TEMP "elan-init"
+          Invoke-WebRequest -Uri "https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-pc-windows-msvc.zip" -OutFile $elanZip
+          Expand-Archive -Path $elanZip -DestinationPath $elanDir -Force
+          $elanExe = Get-ChildItem -Path $elanDir -Filter "elan-init.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $toolchain = (Get-Content -Path "formal/lean-toolchain" -Raw).Trim()
+          & $elanExe -y --no-modify-path --default-toolchain $toolchain
+          (Join-Path $env:USERPROFILE ".elan\bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Python arxiv-to-code[full]
+        run: python -m pip install --no-cache-dir -e "./python[full]"
+
+      - name: Run Ruff lint
+        run: python -m ruff check python/src python/tests
+
+      - name: Run ArXiv-to-Code 10-step self-test
+        run: python python/arixv_to_code.py --test
+
+      - name: Run full ArXiv-to-Code pytest suite
+        run: python python/arixv_to_code.py --pytest

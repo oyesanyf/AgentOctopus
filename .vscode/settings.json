@@ -18,6 +18,10 @@
     "**/.pytest_temp*/**": true,
     "**/__pycache__/**": true,
     "**/formal/.lake/**": true,
+    "**/.lake/**": true,
+    "**/python/generated/**": true,
+    "**/*.olean*": true,
+    "**/*.ilean": true,
     "**/*.exe": true,
     "**/*.dll": true,
     "**/*.msi": true,
@@ -35,6 +39,8 @@
     "**/logs/**": true,
     "**/reports/**": true,
     "**/formal/.lake/**": true,
+    "**/.lake/**": true,
+    "**/python/generated/**": true,
     "**/.pytest_cache/**": true,
     "**/__pycache__/**": true
   },
@@ -45,6 +51,8 @@
     "**/vendor/**",
     "**/logs/**",
     "**/reports/**",
+    "**/python/generated/**",
+    "**/.lake/**",
     "**/.pytest_cache/**",
     "**/__pycache__/**"
   ]

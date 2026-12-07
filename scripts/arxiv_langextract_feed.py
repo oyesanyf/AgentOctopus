@@ -1388,10 +1388,15 @@ def _build_edr_auth_headers(user_agent: str = "LangExtract-ResearchFeed/1.2") ->
     }
     token = os.environ.get("OSOOSI_DASHBOARD_API_TOKEN", "").strip()
     if not token:
-        for candidate in [
+        env_key_path = os.environ.get("AGENT_OCTOPUS_KEY_PATH", "").strip()
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates = [
+            *( [Path(env_key_path)] if env_key_path else [] ),
             Path("config/dashboard_token.key"),
-            Path(r"D:/harfile/OshoosiClaw/config/dashboard_token.key"),
-        ]:
+            repo_root / "config" / "dashboard_token.key",
+            repo_root.parent / "OshoosiClaw" / "config" / "dashboard_token.key",
+        ]
+        for candidate in candidates:
             if candidate.exists():
                 try:
                     token = candidate.read_text(encoding="utf-8").strip()
