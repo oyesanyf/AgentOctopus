@@ -304,6 +304,7 @@ pub use rate_limit_backoff::{
 pub mod cage_substrate;
 pub mod host_network_isolation;
 pub mod latent_shield;
+pub mod r8_autoresearch;
 pub mod universal_protocols;
 
 pub use cage_substrate::{

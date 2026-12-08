@@ -1,0 +1,9 @@
+{
+  "seed": 42,
+  "sbom_epochs": 60,
+  "rt_epochs": 60,
+  "sbom_lr": 0.04,
+  "rt_lr": 0.035,
+  "sbom_threshold_mult": 1.6,
+  "rt_threshold_mult": 1.4
+}
