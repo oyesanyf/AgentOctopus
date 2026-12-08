@@ -56,6 +56,11 @@ name = "octopus-worker"
 path = "src/bin/octopus_worker.rs"
 test = false
 
+[[bin]]
+name = "octopus-r8-calibrate"
+path = "src/bin/octopus_r8_calibrate.rs"
+test = false
+
 [dependencies]
 tokio = { version = "1.38", features = ["full"] }
 tokio-util = "0.7"
