@@ -723,7 +723,60 @@ jobs:
           cd vendor/formal-papers
           echo "[2/4] Validating formalization.yaml..."
           python3 -u scripts/formalization_yaml.py validate formalization.yaml
-          echo "[3/4] Running check_source_options.py --all..."
-          PYTHONPATH=scripts python3 -u scripts/check_source_options.py --all
+          echo "[3/4] Running check_source_options across all Lean files (parallel)..."
+          python3 -u - <<'PY'
+          import concurrent.futures
+          import faulthandler
+          import os
+          import sys
+          import time
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import check_source_options as cso
+
+          def _init_worker() -> None:
+              faulthandler.enable()
+
+          def _check_one(path_str: str) -> tuple[str, float, list[str]]:
+              t_file = time.monotonic()
+              p = Path(path_str)
+              probs = cso.forbidden_tokens(
+                  p.read_text(encoding="utf-8"),
+                  check_headers=True,
+                  in_papers=("Papers" in p.resolve().parts),
+              )
+              errs = [
+                  f"{p}:{ln}: forbidden library source token(s): {', '.join(sorted(toks))}"
+                  for ln, toks in sorted(probs.items())
+              ]
+              return path_str, time.monotonic() - t_file, errs
+
+          roots = [p for p in (Path("PaperLib"), Path("Papers")) if p.exists()]
+          files = [
+              str(p)
+              for r in roots
+              for p in sorted(r.rglob("*.lean"))
+              if p.is_file() and not cso._is_meta_infra(p)
+          ]
+          workers = max(1, os.cpu_count() or 2)
+          print(f"[3/4] Scanning {len(files)} Lean files across {workers} workers...", flush=True)
+          t0 = time.monotonic()
+          errors: list[str] = []
+          done = 0
+          with concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as ex:
+              for path_str, dt, f_errs in ex.map(_check_one, files, chunksize=32):
+                  done += 1
+                  if dt > 5.0:
+                      print(f"  [slow {dt:.1f}s] {path_str}", flush=True)
+                  if f_errs:
+                      errors.extend(f_errs)
+                  if done % 1000 == 0 or done == len(files):
+                      print(f"  scanned {done}/{len(files)} ({time.monotonic() - t0:.1f}s)", flush=True)
+          if errors:
+              for e in errors[:50]:
+                  print(e, file=sys.stderr)
+              sys.exit(1)
+          PY
           echo "[4/4] Running formal-papers Python unit tests..."
           python3 -u -m unittest discover -s scripts -t scripts -p "test_*.py" -v
