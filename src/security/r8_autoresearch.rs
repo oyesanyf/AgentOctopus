@@ -184,10 +184,14 @@ impl R8CalibrationParams {
         self.rt_epochs = self.rt_epochs.clamp(MIN_EPOCHS, MAX_EPOCHS);
         self.sbom_lr = round4(self.sbom_lr.clamp(MIN_LR, MAX_LR));
         self.rt_lr = round4(self.rt_lr.clamp(MIN_LR, MAX_LR));
-        self.sbom_threshold_mult =
-            round4(self.sbom_threshold_mult.clamp(MIN_THRESHOLD_MULT, MAX_THRESHOLD_MULT));
-        self.rt_threshold_mult =
-            round4(self.rt_threshold_mult.clamp(MIN_THRESHOLD_MULT, MAX_THRESHOLD_MULT));
+        self.sbom_threshold_mult = round4(
+            self.sbom_threshold_mult
+                .clamp(MIN_THRESHOLD_MULT, MAX_THRESHOLD_MULT),
+        );
+        self.rt_threshold_mult = round4(
+            self.rt_threshold_mult
+                .clamp(MIN_THRESHOLD_MULT, MAX_THRESHOLD_MULT),
+        );
         self
     }
 }
@@ -796,7 +800,9 @@ fn build_runtime_calibration_suite() -> Vec<RuntimeCase> {
 /// Trains both `SbomSupplyChainGuard` and `AgentRuntimeGuard` exclusively via
 /// existing public `LatentWorldModel::train_step` APIs and validates serialization
 /// via `UnifiedSecurityShield::parse_weights_json_bounded`.
-pub fn train_candidate_shield(params: &R8CalibrationParams) -> Result<UnifiedSecurityShield, String> {
+pub fn train_candidate_shield(
+    params: &R8CalibrationParams,
+) -> Result<UnifiedSecurityShield, String> {
     params.validate()?;
 
     let mut rng = StdRng::seed_from_u64(params.seed);
@@ -1235,8 +1241,8 @@ pub fn evaluate_shield(shield: &UnifiedSecurityShield) -> R8EvaluationReport {
     let margin_score = if gate_passed {
         let headroom_sbom = (1.0 - sbom_benign_max_ratio).clamp(0.0, 1.0);
         let headroom_rt = (1.0 - rt_benign_max_ratio).clamp(0.0, 1.0);
-        let attack_margin_sbom = (sbom_attack_min_surprise - sbom_threshold).max(0.0).min(10.0);
-        let attack_margin_rt = (rt_attack_min_surprise - rt_threshold).max(0.0).min(10.0);
+        let attack_margin_sbom = (sbom_attack_min_surprise - sbom_threshold).clamp(0.0, 10.0);
+        let attack_margin_rt = (rt_attack_min_surprise - rt_threshold).clamp(0.0, 10.0);
         let attack_ratio_sbom = (sbom_attack_min_ratio - 1.0).clamp(0.0, 10.0) * 0.1;
         let attack_ratio_rt = (rt_attack_min_ratio - 1.0).clamp(0.0, 10.0) * 0.1;
         let tightness_sbom = 1.0 / (1.0 + 10.0 * sbom_threshold);
@@ -1286,9 +1292,9 @@ pub fn propose_deterministic_mutation(
     let hypothesis = match mode {
         0 => {
             let delta = rng.gen_range(-16_i32..=16_i32);
-            candidate.sbom_epochs =
-                ((candidate.sbom_epochs as i32) + delta).clamp(MIN_EPOCHS as i32, MAX_EPOCHS as i32)
-                    as usize;
+            candidate.sbom_epochs = ((candidate.sbom_epochs as i32) + delta)
+                .clamp(MIN_EPOCHS as i32, MAX_EPOCHS as i32)
+                as usize;
             let lr_scale = rng.gen_range(0.78..1.25);
             candidate.sbom_lr *= lr_scale;
             format!(
@@ -1299,9 +1305,9 @@ pub fn propose_deterministic_mutation(
         }
         1 => {
             let delta = rng.gen_range(-16_i32..=16_i32);
-            candidate.rt_epochs =
-                ((candidate.rt_epochs as i32) + delta).clamp(MIN_EPOCHS as i32, MAX_EPOCHS as i32)
-                    as usize;
+            candidate.rt_epochs = ((candidate.rt_epochs as i32) + delta)
+                .clamp(MIN_EPOCHS as i32, MAX_EPOCHS as i32)
+                as usize;
             let lr_scale = rng.gen_range(0.78..1.25);
             candidate.rt_lr *= lr_scale;
             format!(
@@ -1332,16 +1338,12 @@ pub fn propose_deterministic_mutation(
             candidate.seed = candidate.seed.wrapping_add(rng.gen_range(1_u64..=97_u64));
             candidate.sbom_lr += rng.gen_range(-0.008..0.008);
             candidate.rt_lr += rng.gen_range(-0.008..0.008);
-            format!(
-                "Explore seed={} with joint LR perturbation",
-                candidate.seed
-            )
+            format!("Explore seed={} with joint LR perturbation", candidate.seed)
         }
         _ => {
             candidate.sbom_epochs =
                 ((candidate.sbom_epochs as i32) + rng.gen_range(-10..=12)) as usize;
-            candidate.rt_epochs =
-                ((candidate.rt_epochs as i32) + rng.gen_range(-10..=12)) as usize;
+            candidate.rt_epochs = ((candidate.rt_epochs as i32) + rng.gen_range(-10..=12)) as usize;
             candidate.sbom_threshold_mult += rng.gen_range(-0.18..0.18);
             candidate.rt_threshold_mult += rng.gen_range(-0.18..0.18);
             "Joint multi-axis calibration refinement".to_string()
@@ -1635,7 +1637,8 @@ pub fn run_r8_autoresearch(budget: &R8AutoresearchBudget) -> Result<R8Autoresear
             Ok(cand_shield) => {
                 let rep = evaluate_shield(&cand_shield);
                 let delta = rep.margin_score - best_score;
-                let improved = rep.gate_passed && rep.margin_score > best_score + KEEP_MIN_MARGIN_IMPROVEMENT;
+                let improved =
+                    rep.gate_passed && rep.margin_score > best_score + KEEP_MIN_MARGIN_IMPROVEMENT;
                 let status = if improved {
                     kept_count += 1;
                     best_score = rep.margin_score;

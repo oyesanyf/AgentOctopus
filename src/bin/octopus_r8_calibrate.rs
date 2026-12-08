@@ -3,9 +3,7 @@
 //! Strictly offline calibration binary for R8 SBOM & Runtime world-model weights.
 //! Never touches runtime containment enforcement or compiled-in embedded weights.
 
-use agent_octopus::security::r8_autoresearch::{
-    run_r8_autoresearch, R8AutoresearchBudget,
-};
+use agent_octopus::security::r8_autoresearch::{run_r8_autoresearch, R8AutoresearchBudget};
 use std::path::PathBuf;
 
 fn print_help() {

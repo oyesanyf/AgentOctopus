@@ -243,7 +243,10 @@ fn t1_program_spec_and_params_integrity_and_fail_closed_validation() {
     ] {
         let mut bad = loaded.clone();
         make_bad(&mut bad);
-        assert!(bad.validate().is_err(), "non-finite float must fail validate()");
+        assert!(
+            bad.validate().is_err(),
+            "non-finite float must fail validate()"
+        );
         assert!(train_candidate_shield(&bad).is_err());
     }
 
@@ -308,7 +311,9 @@ fn t1_program_spec_and_params_integrity_and_fail_closed_validation() {
 #[test]
 fn t2_hard_zero_fp_zero_fn_gate_accepts_baseline_and_rejects_degraded_shields() {
     let params = R8CalibrationParams::from_json_file(
-        &repo_root().join("config").join("r8_calibration_params.json"),
+        &repo_root()
+            .join("config")
+            .join("r8_calibration_params.json"),
     )
     .expect("load baseline config");
     let baseline_shield = train_candidate_shield(&params).expect("train baseline shield");
@@ -376,7 +381,11 @@ fn t3_e2e_offline_calibration_loop_library_and_cli() {
         seed: 42,
         use_llm: false,
         out_dir: lib_tmp.path().to_path_buf(),
-        config_path: Some(repo_root().join("config").join("r8_calibration_params.json")),
+        config_path: Some(
+            repo_root()
+                .join("config")
+                .join("r8_calibration_params.json"),
+        ),
     };
     let lib_summary = run_r8_autoresearch(&lib_budget).expect("run_r8_autoresearch");
     assert_eq!(lib_summary.iterations_completed, 6);
@@ -544,22 +553,20 @@ fn t4_calibrated_weights_work_with_octopus_sbom_guard_gate1_and_gate2() {
     let patch = benign_patch_sbom();
     let attack = poisoned_attack_sbom();
 
-    let patch_verdict = shield.sbom_guard.evaluate_sbom_diff(
-        &base,
-        &SbomIntent::Patch.to_action_array(),
-        &patch,
-    );
+    let patch_verdict =
+        shield
+            .sbom_guard
+            .evaluate_sbom_diff(&base, &SbomIntent::Patch.to_action_array(), &patch);
     assert!(
         !patch_verdict.block_execution,
         "benign SBOM patch blocked unexpectedly: {:?}",
         patch_verdict
     );
 
-    let attack_verdict = shield.sbom_guard.evaluate_sbom_diff(
-        &base,
-        &SbomIntent::Patch.to_action_array(),
-        &attack,
-    );
+    let attack_verdict =
+        shield
+            .sbom_guard
+            .evaluate_sbom_diff(&base, &SbomIntent::Patch.to_action_array(), &attack);
     assert!(
         attack_verdict.block_execution,
         "poisoned SBOM attack passed unexpectedly: {:?}",
@@ -783,7 +790,10 @@ fn t5_ollama_400ms_timeout_and_deterministic_fallback_never_hangs() {
 #[test]
 fn t6_containment_isolation_and_embedded_weights_intact() {
     let root = repo_root();
-    let weights_file = root.join("src").join("security").join("latent_shield_weights.json");
+    let weights_file = root
+        .join("src")
+        .join("security")
+        .join("latent_shield_weights.json");
     let latent_rs = root.join("src").join("security").join("latent_shield.rs");
     let config_file = root.join("config").join("r8_calibration_params.json");
 
