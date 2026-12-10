@@ -256,11 +256,12 @@ class DiscoveryTree:
 class DreamExplorationPolicy:
     """
     Programmable Dream-RSI meta-exploration policy governing branching,
-    operator selection (structural vs micro), parallel batch width, and early stopping.
+    operator selection (structural vs micro), parallel batch width, early stopping,
+    and optional Next-Gen RL controls (Experience-Handoff playbook + R^2 Flow/RSIPO skills).
     """
 
     policy_id: str
-    policy_origin: str  # "baseline_heuristic" | "random" | "frozen_initial" | "dreamed_param" | "dreamed_llm"
+    policy_origin: str  # "baseline_heuristic" | "random" | "frozen_initial" | "dreamed_param" | "dreamed_llm" | "dreamed_nextgen"
     uct_exploration_c: float = 1.414
     depth_bonus: float = 0.08
     structural_vs_micro_prob: float = 0.50
@@ -269,9 +270,30 @@ class DreamExplorationPolicy:
     min_gain_threshold: float = 0.25
     novelty_weight: float = 0.15
     rationale: str = ""
+    skill_weights: Dict[str, float] = field(default_factory=dict)
+    playbook_version: int = 0
+    eb_prior_tau2: float = 1.0
+    enable_experience_handoff: bool = False
+    enable_skill_coevolution: bool = False
 
     def clamp_safe(self) -> "DreamExplorationPolicy":
         """Enforces safe bounded parameter ranges for every meta-exploration hyperparameter."""
+        clean_skills: Dict[str, float] = {}
+        for sid, raw_w in (self.skill_weights or {}).items():
+            try:
+                fw = float(raw_w)
+                if fw == fw and fw > 0.0:  # finite and positive
+                    clean_skills[str(sid)[:64]] = round(max(0.0, min(1.0, fw)), 6)
+            except (TypeError, ValueError):
+                continue
+        if clean_skills:
+            tot = sum(clean_skills.values()) or 1.0
+            clean_skills = {k: round(v / tot, 6) for k, v in clean_skills.items()}
+        try:
+            tau2 = float(self.eb_prior_tau2)
+            tau2 = round(max(0.05, min(25.0, tau2 if tau2 == tau2 else 1.0)), 4)
+        except (TypeError, ValueError):
+            tau2 = 1.0
         return DreamExplorationPolicy(
             policy_id=self.policy_id,
             policy_origin=self.policy_origin,
@@ -283,6 +305,11 @@ class DreamExplorationPolicy:
             min_gain_threshold=round(max(0.01, min(5.0, float(self.min_gain_threshold))), 4),
             novelty_weight=round(max(0.0, min(1.5, float(self.novelty_weight))), 4),
             rationale=self.rationale,
+            skill_weights=clean_skills,
+            playbook_version=max(0, int(self.playbook_version)),
+            eb_prior_tau2=tau2,
+            enable_experience_handoff=bool(self.enable_experience_handoff),
+            enable_skill_coevolution=bool(self.enable_skill_coevolution),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -301,6 +328,11 @@ class DreamExplorationPolicy:
             min_gain_threshold=float(data.get("min_gain_threshold", 0.25)),
             novelty_weight=float(data.get("novelty_weight", 0.15)),
             rationale=str(data.get("rationale", "")),
+            skill_weights=dict(data.get("skill_weights") or {}),
+            playbook_version=int(data.get("playbook_version", 0)),
+            eb_prior_tau2=float(data.get("eb_prior_tau2", 1.0)),
+            enable_experience_handoff=bool(data.get("enable_experience_handoff", False)),
+            enable_skill_coevolution=bool(data.get("enable_skill_coevolution", False)),
         ).clamp_safe()
 
 

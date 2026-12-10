@@ -99,6 +99,16 @@ if [[ ! -f "${BIN_DIR}/agentmesh-one${EXE_SUFFIX}" || ! -f "${BIN_DIR}/agentmesh
   else
     if command -v unzip >/dev/null 2>&1; then
       unzip -oq "$DEST" -d "$BIN_DIR"
+    elif [[ -x "/c/Windows/System32/tar.exe" ]]; then
+      WIN_DEST="$(cygpath -w "$DEST" 2>/dev/null || printf '%s' "$DEST")"
+      WIN_BIN_DIR="$(cygpath -w "$BIN_DIR" 2>/dev/null || printf '%s' "$BIN_DIR")"
+      "/c/Windows/System32/tar.exe" -xf "$WIN_DEST" -C "$WIN_BIN_DIR"
+    elif command -v powershell.exe >/dev/null 2>&1; then
+      WIN_DEST="$(cygpath -w "$DEST" 2>/dev/null || printf '%s' "$DEST")"
+      WIN_BIN_DIR="$(cygpath -w "$BIN_DIR" 2>/dev/null || printf '%s' "$BIN_DIR")"
+      powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '${WIN_DEST}' -DestinationPath '${WIN_BIN_DIR}' -Force"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -m zipfile -e "$DEST" "$BIN_DIR"
     else
       tar -xf "$DEST" -C "$BIN_DIR"
     fi

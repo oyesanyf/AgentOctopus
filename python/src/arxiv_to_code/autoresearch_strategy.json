@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "ranking_weights": {
+    "density_per_vector": 9.0,
+    "density_cap": 35.0,
+    "severity_cap": 30.0,
+    "rigor_per_keyword": 4.5,
+    "rigor_cap": 20.0,
+    "recency_2026": 15.0,
+    "code_repo_bonus": 20.0,
+    "min_specific_vectors_for_novelty": 1
+  },
+  "grounding_patterns": [
+    {
+      "pattern": "evasion",
+      "extraction_class": "breakout_vector",
+      "boundary": "Guardrail & Detection Evasion",
+      "severity_weight": 24.0,
+      "severity_label": "HIGH",
+      "target_crate_enhancement": "conformal_guardrail & crates/osoosi-behavioral",
+      "indicator_tokens": [
+        "guardrail_evasion_probe",
+        "adaptive_evasion_sequence"
+      ]
+    }
+  ],
+  "synthesis_priors": {
+    "default_alpha": 0.01,
+    "default_threshold_tau": 0.3,
+    "indicator_max_tokens": 8
+  }
+}

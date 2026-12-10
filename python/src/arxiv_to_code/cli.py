@@ -27,8 +27,10 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+from .autoresearch_engine import run_autoresearch_paper_pipeline
 from .code_repair import auto_repair_generated_code
 from .dream_rsi_engine import run_dream_rsi_rl_optimization
+from .rlvr_dapo_grpo import DAPOConfig
 from .dynarot import DynaRotModelRouter, size_models_by_available_memory
 from .evolve_engine import evaluate_python_candidate, run_combined_shinka_openevolve
 from .formal_papers_verifier import verify_generated_code_with_formal_papers
@@ -118,7 +120,10 @@ EXECUTABLE CLI EXAMPLES (ALL FLAGS VIA python arixv_to_code.py)
   # 12. Optimize generated Python code via Dream-RSI RL (arXiv:2609.14858) + 5-baseline 95% CI benchmark + Panel Verify + Auto-Repair
   python arixv_to_code.py --arxiv-id 2608.15888 --rl --rl-cycles 3 --rl-budget 12 --rl-benchmark --verify-panel --auto-repair --max-repairs 3
 
-  # 13. List all 10 registered MCP tools or start the stdio JSON-RPC MCP server
+  # 13. Run Autonomous Research Loop (--autoresearch) over upstream grounding, ranking & synthesis
+  python arixv_to_code.py --autoresearch --autoresearch-iters 6 --autoresearch-budget-secs 60 --autoresearch-out ./generated/autoresearch
+
+  # 14. List all 12 registered MCP tools or start the stdio JSON-RPC MCP server
   python arixv_to_code.py --list-tools
   python arixv_to_code.py --mcp
 """
@@ -165,6 +170,7 @@ def normalize_cli_argv(argv: Optional[List[str]]) -> List[str]:
         "--repair": "--auto-repair",
         "--fix-code": "--auto-repair",
         "--auto-fix": "--auto-repair",
+        "--auto-research": "--autoresearch",
     }
     for token in raw_list:
         if token.startswith("---"):
@@ -738,6 +744,92 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional shared directory for persistent `trace_pool.jsonl` replay worlds across multiple runs/papers",
     )
+    g_rl.add_argument(
+        "--rl-nextgen",
+        action="store_true",
+        help=(
+            "Enable full Next-Gen RL/RSI layer on top of Dream-RSI: Experience-Handoff RL (ACE-RL, arXiv:2611.16409) "
+            "+ R^2 Flow/RSIPO verifier-gated Skill-Policy Co-Evolution with Empirical Bayes shrinkage + 6-policy 95%% CI benchmark"
+        ),
+    )
+    g_rl.add_argument(
+        "--rl-handoff",
+        action="store_true",
+        help="Enable Experience-Handoff RL (ACE-RL) structured failure/success playbook reflection & held-out curation gate",
+    )
+    g_rl.add_argument(
+        "--rl-skills",
+        action="store_true",
+        help="Enable R^2 Flow + RSIPO verifier-gated Skill Library & Empirical Bayes shrinkage skill-policy co-evolution",
+    )
+    g_rl.add_argument(
+        "--export-rlvr-dapo",
+        dest="export_rlvr_dapo",
+        type=str,
+        default=None,
+        help="Export DAPO / Dr. GRPO RLVR dynamic-sampled trajectory groups to this UTF-8 `.jsonl` path",
+    )
+    g_rl.add_argument(
+        "--dapo-algorithm",
+        type=str,
+        choices=["dapo", "dr_grpo", "grpo"],
+        default="dapo",
+        help="RLVR advantage/clipping algorithm for --export-rlvr-dapo (default: dapo)",
+    )
+    g_rl.add_argument(
+        "--dapo-eps-low",
+        type=float,
+        default=0.20,
+        help="DAPO lower clipping epsilon (default: 0.20)",
+    )
+    g_rl.add_argument(
+        "--dapo-eps-high",
+        type=float,
+        default=0.28,
+        help="DAPO Clip-Higher upper clipping epsilon (default: 0.28)",
+    )
+
+    g_auto = parser.add_argument_group("5c. Autonomous Paper Grounding, Ranking & Synthesis Ratchet (--autoresearch)")
+    g_auto.add_argument(
+        "--autoresearch",
+        "--auto-research",
+        dest="autoresearch",
+        action="store_true",
+        help=(
+            "Run the local autonomous research loop ratcheting upstream Paper Grounding, "
+            "Multi-Factor Ranking & Synthesis Policy (`autoresearch_strategy.json`) over the "
+            "immutable 8-paper corpus and emitting TSV/JSONL keep/discard logs"
+        ),
+    )
+    g_auto.add_argument(
+        "--autoresearch-iters",
+        type=int,
+        default=6,
+        help="Maximum autoresearch candidate iterations after baseline (default: 6)",
+    )
+    g_auto.add_argument(
+        "--autoresearch-budget-secs",
+        type=float,
+        default=60.0,
+        help="Wall-clock budget in seconds for the autoresearch loop (default: 60.0)",
+    )
+    g_auto.add_argument(
+        "--autoresearch-llm",
+        action="store_true",
+        help="Enable optional local loopback Ollama strategy proposer (with 400ms probe & deterministic fallback)",
+    )
+    g_auto.add_argument(
+        "--autoresearch-out",
+        type=str,
+        default="generated/autoresearch",
+        help="Output directory for autoresearch_results.tsv, autoresearch_history.jsonl & best_autoresearch_strategy.json",
+    )
+    g_auto.add_argument(
+        "--autoresearch-seed",
+        type=int,
+        default=42,
+        help="Deterministic PRNG seed for local autoresearch strategy mutations (default: 42)",
+    )
 
     g_swarm = parser.add_argument_group("6. Agentic Swarm, Universal MCP Server & Test Suites")
     g_swarm.add_argument(
@@ -757,12 +849,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mcp-tools",
         dest="list_tools",
         action="store_true",
-        help="Print JSON catalog of all 11 registered Universal MCP Server tools and exit",
+        help="Print JSON catalog of all 12 registered Universal MCP Server tools and exit",
     )
     g_swarm.add_argument(
         "--mcp",
         action="store_true",
-        help="Start the ArXiv-to-Code Universal MCP Server over stdio JSON-RPC 2.0 (11 Tools)",
+        help="Start the ArXiv-to-Code Universal MCP Server over stdio JSON-RPC 2.0 (12 Tools)",
     )
     g_swarm.add_argument(
         "--test",
@@ -920,6 +1012,44 @@ def main(argv: Optional[List[str]] = None) -> int:
                 flush=True,
             )
 
+    has_post_auto_work = bool(
+        args.arxiv_id
+        or args.extract_doc
+        or args.evolve
+        or args.use_rl
+        or args.rl_nextgen
+        or args.rl_handoff
+        or args.rl_skills
+        or args.export_rlvr_dapo
+        or args.generate
+        or args.verify_llm
+        or args.verify_panel
+        or args.auto_repair
+        or args.langgraph
+        or args.dynarot
+        or args.audit
+    )
+    if args.autoresearch and not has_post_auto_work:
+        print("================================================================================", flush=True)
+        print(
+            f"[AUTORESEARCH] Running Paper Pipeline Ratchet "
+            f"(iters={args.autoresearch_iters}, budget={args.autoresearch_budget_secs}s, "
+            f"llm={args.autoresearch_llm}, seed={args.autoresearch_seed})",
+            flush=True,
+        )
+        print("================================================================================", flush=True)
+        with spinner("Running autonomous paper grounding, ranking & synthesis ratchet", enabled=show_ui):
+            auto_res = run_autoresearch_paper_pipeline(
+                max_iterations=args.autoresearch_iters,
+                budget_seconds=args.autoresearch_budget_secs,
+                use_llm=args.autoresearch_llm,
+                out_dir=args.autoresearch_out,
+                seed=args.autoresearch_seed,
+            )
+        summary_out = {k: v for k, v in auto_res.items() if k != "history"}
+        print(json.dumps(summary_out, indent=2), flush=True)
+        return 0 if auto_res.get("invariants_all_satisfied") else 1
+
     with spinner("ModelFusion DynaRot: probing live free RAM, GPU VRAM, disk & Pareto knee-point", enabled=show_ui):
         dynarot_decision = router.route(prompt=args.query, model_family=args.model_family)
 
@@ -962,6 +1092,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if not has_post_audit_work:
             return 0 if audit_res.get("success") else 1
+
+    if args.autoresearch:
+        print("================================================================================", flush=True)
+        print(
+            f"[AUTORESEARCH] Running Paper Pipeline Ratchet "
+            f"(iters={args.autoresearch_iters}, budget={args.autoresearch_budget_secs}s, "
+            f"llm={args.autoresearch_llm}, seed={args.autoresearch_seed})",
+            flush=True,
+        )
+        print("================================================================================", flush=True)
+        with spinner("Running autonomous paper grounding, ranking & synthesis ratchet", enabled=show_ui):
+            auto_res = run_autoresearch_paper_pipeline(
+                max_iterations=args.autoresearch_iters,
+                budget_seconds=args.autoresearch_budget_secs,
+                use_llm=args.autoresearch_llm,
+                out_dir=args.autoresearch_out,
+                seed=args.autoresearch_seed,
+            )
+        summary_out = {k: v for k, v in auto_res.items() if k != "history"}
+        print(json.dumps(summary_out, indent=2), flush=True)
+        has_post_auto_work = bool(
+            args.arxiv_id
+            or args.extract_doc
+            or args.evolve
+            or args.use_rl
+            or args.generate
+            or args.verify_llm
+            or args.verify_panel
+            or args.auto_repair
+            or args.langgraph
+        )
+        if not has_post_auto_work:
+            return 0 if auto_res.get("invariants_all_satisfied") else 1
 
     only_novel = not args.include_implemented
 
@@ -1182,7 +1345,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"    * {ev['direction']} -> {ev}", flush=True)
 
             rl_report = None
-            if args.use_rl:
+            rl_requested = bool(
+                args.use_rl
+                or args.rl_nextgen
+                or args.rl_handoff
+                or args.rl_skills
+                or args.export_rlvr_dapo
+            )
+            if rl_requested:
+                enable_handoff = bool(args.rl_nextgen or args.rl_handoff)
+                enable_skills = bool(args.rl_nextgen or args.rl_skills)
+                dapo_cfg = DAPOConfig(
+                    algorithm=args.dapo_algorithm,
+                    eps_low=args.dapo_eps_low,
+                    eps_high=args.dapo_eps_high,
+                )
                 rl_seed_code = (
                     evo_report["champion_candidate"]["source_code"]
                     if evo_report is not None
@@ -1192,7 +1369,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(
                     f"[DREAM-RSI RL] Optimizing Python code for arXiv:{code_bundle['clean_arxiv_id']} "
                     f"(cycles={args.rl_cycles}, budget={args.rl_budget}, dream_candidates={args.rl_dream_candidates}, "
-                    f"llm_dreaming={args.rl_llm})...",
+                    f"llm_dreaming={args.rl_llm}, nextgen={enable_handoff or enable_skills})...",
                     flush=True,
                 )
                 print("================================================================================", flush=True)
@@ -1207,6 +1384,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     trace_pool_dir=args.rl_trace_pool,
                     dynarot_decision=dynarot_decision,
                     show_progress=show_ui,
+                    enable_experience_handoff=enable_handoff,
+                    enable_skill_coevolution=enable_skills,
+                    export_dapo_jsonl_path=args.export_rlvr_dapo,
+                    dapo_config=dapo_cfg,
                 )
                 rl_pol = rl_report["promoted_policy"]
                 rl_pool = rl_report["replay_world_pool_summary"]
@@ -1235,6 +1416,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"stop_patience={rl_pol['early_stop_patience']}",
                     flush=True,
                 )
+                if rl_report.get("nextgen_rl_enabled"):
+                    pb_d = rl_report.get("experience_handoff_playbook") or {}
+                    sk_d = rl_report.get("r2flow_skill_library") or {}
+                    print(
+                        f"  Next-Gen RL/RSI Layer : ACE-RL Playbook v{pb_d.get('version', 0)} "
+                        f"({len(pb_d.get('lessons') or [])} lessons) | "
+                        f"R^2-Flow/RSIPO Skills={sk_d.get('total_skills', 0)}",
+                        flush=True,
+                    )
+                if rl_report.get("rlvr_dapo_export"):
+                    dx = rl_report["rlvr_dapo_export"]
+                    print(
+                        f"  RLVR DAPO/Dr.GRPO Out : {dx.get('output_jsonl')} | "
+                        f"kept={dx.get('groups_kept')}/{dx.get('groups_total')} groups "
+                        f"(dropped_zero_var={dx.get('groups_dropped_zero_variance')}, "
+                        f"quarantined={dx.get('trajectories_quarantined')})",
+                        flush=True,
+                    )
                 print(
                     f"  95% CI Empirical Proof: OutperformsAll={rl_bench['outperforms_all_baselines']} | "
                     f"Deltas={rl_bench['superiority_deltas']}",

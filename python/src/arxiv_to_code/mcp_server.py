@@ -19,8 +19,17 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .autoresearch_engine import run_autoresearch_paper_pipeline as _run_autoresearch_paper_pipeline_impl
 from .code_repair import auto_repair_generated_code as _auto_repair_generated_code_impl
-from .dream_rsi_engine import run_dream_rsi_rl_optimization as _run_dream_rsi_rl_impl
+from .dream_rsi_engine import (
+    ReplayWorldPool as _ReplayWorldPool,
+    run_dream_rsi_rl_optimization as _run_dream_rsi_rl_impl,
+    run_nextgen_rl_rsi_optimization as _run_nextgen_rl_rsi_impl,
+)
+from .rlvr_dapo_grpo import (
+    DAPOConfig as _DAPOConfig,
+    export_rlvr_dapo_dataset as _export_rlvr_dapo_dataset_impl,
+)
 from .dynarot import DynaRotModelRouter
 from .evolve_engine import run_combined_shinka_openevolve
 from .formal_papers_verifier import (
@@ -796,19 +805,137 @@ async def provision_lean_and_formal_papers(
         return json.dumps({"error": str(exc)}, indent=2)
 
 
+# =============================================================================
+# Tool 12: autoresearch_paper_pipeline
+# =============================================================================
+
+@server.tool()
+async def autoresearch_paper_pipeline(
+    max_iterations: int = 6,
+    budget_seconds: float = 60.0,
+    use_llm: bool = False,
+    output_dir: str = "generated/autoresearch",
+    seed: int = 42,
+    model_id: str = "",
+) -> str:
+    """
+    Runs the local autonomous research loop (`autoresearch`) over the upstream Paper Grounding,
+    Multi-Factor Ranking & Synthesis Policy (`autoresearch_strategy.json`) against the immutable
+    8-paper corpus, enforcing exact CharInterval grounding, strict 2610.09167 novelty gating,
+    and Layer-1 deterministic code verification, and emitting TSV/JSONL keep/discard audit logs.
+    """
+    try:
+        report = _run_autoresearch_paper_pipeline_impl(
+            max_iterations=int(max_iterations),
+            budget_seconds=float(budget_seconds),
+            use_llm=bool(use_llm),
+            out_dir=output_dir.strip() or "generated/autoresearch",
+            seed=int(seed),
+            model_id=model_id.strip() or None,
+        )
+        summary = {k: v for k, v in report.items() if k != "history"}
+        return json.dumps(summary, indent=2)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, indent=2)
+
+
+# =============================================================================
+# Tool 13: run_nextgen_rl_rsi_optimization
+# =============================================================================
+
+@server.tool()
+async def run_nextgen_rl_rsi_optimization(
+    arxiv_id: str = "2608.15888",
+    python_source_code: str = "",
+    rl_cycles: int = 3,
+    rl_budget: int = 10,
+    dream_candidates: int = 18,
+    use_llm_dreaming: bool = False,
+    benchmark_seeds: int = 5,
+    trace_pool_dir: str = "",
+    export_dapo_jsonl_path: str = "",
+) -> str:
+    """
+    Runs Dream-RSI upgraded with Experience-Handoff RL (ACE-RL, arXiv:2611.16409),
+    R^2 Flow + RSIPO verifier-gated Skill-Policy Co-Evolution with Empirical Bayes shrinkage
+    (arXiv:2609.33867 / 2610.15772), 6-policy matched-seed 95% Student-t CI benchmarking,
+    and optional DAPO / Dr. GRPO RLVR trajectory export.
+    """
+    try:
+        clean_id = normalize_arxiv_id(arxiv_id) or "2608.15888"
+        if not python_source_code.strip():
+            paper = fetch_paper_by_id(clean_id)
+            if not paper:
+                return json.dumps({"error": f"Paper not found for arXiv ID: {clean_id}"}, indent=2)
+            extractions, _ = extract_grounded_breakouts(paper)
+            bundle = synthesize_production_python_code(paper, extractions)
+            python_source_code = bundle["production_python_code"]
+
+        report = _run_nextgen_rl_rsi_impl(
+            seed_python_code=python_source_code,
+            arxiv_id=clean_id,
+            rl_cycles=max(1, int(rl_cycles)),
+            rl_budget=max(2, int(rl_budget)),
+            dream_candidates=max(6, int(dream_candidates)),
+            use_llm_dreaming=bool(use_llm_dreaming),
+            benchmark_seeds=max(3, int(benchmark_seeds)),
+            trace_pool_dir=trace_pool_dir.strip() or None,
+            export_dapo_jsonl_path=export_dapo_jsonl_path.strip() or None,
+            show_progress=False,
+        )
+        clean_report = {k: v for k, v in report.items() if k != "replay_worlds_serialized"}
+        return json.dumps(clean_report, indent=2)
+    except Exception as exc:
+        return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
+
+
+# =============================================================================
+# Tool 14: export_rlvr_dapo_trajectories
+# =============================================================================
+
+@server.tool()
+async def export_rlvr_dapo_trajectories(
+    trace_pool_jsonl: str,
+    output_jsonl: str,
+    algorithm: str = "dapo",
+    eps_low: float = 0.20,
+    eps_high: float = 0.28,
+    dynamic_sampling: bool = True,
+) -> str:
+    """
+    Exports frozen Dream-RSI `trace_pool.jsonl` replay worlds into a verifier-scored
+    DAPO / Dr. GRPO RLVR `.jsonl` dataset with Dynamic Group Sampling, Dr. GRPO unbiased
+    group-centered advantages, Clip-Higher asymmetric bounds, and anti-reward-hacking quarantine.
+    """
+    try:
+        pool = _ReplayWorldPool.load_jsonl(Path(trace_pool_jsonl))
+        cfg = _DAPOConfig(
+            algorithm=algorithm,
+            eps_low=float(eps_low),
+            eps_high=float(eps_high),
+            dynamic_sampling=bool(dynamic_sampling),
+            dr_grpo_unbiased=(str(algorithm).strip().lower() != "grpo"),
+        )
+        res = _export_rlvr_dapo_dataset_impl(pool.worlds, Path(output_jsonl), config=cfg)
+        return json.dumps(res, indent=2)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, indent=2)
+
+
 def build_mcp_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arxiv-to-code-mcp",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "ArXiv-to-Code Universal MCP Server (stdio JSON-RPC 2.0)\n"
-            "Exposes 11 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
+            "Exposes 14 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
             "grounding, Paper-to-Python code synthesis, ModelFusion DynaRot hardware-aware routing,\n"
-            "combined ShinkaEvolve + OpenEvolve evolutionary search, Dream-RSI RL optimization,\n"
-            "LLM/Panel code verification, and Lean 4 / google-deepmind/formal-papers validation."
+            "combined ShinkaEvolve + OpenEvolve evolutionary search, Dream-RSI + Next-Gen RL/RSI\n"
+            "(Experience-Handoff + R^2 Flow/RSIPO + DAPO/Dr.GRPO RLVR), LLM/Panel code verification,\n"
+            "Lean 4 / google-deepmind/formal-papers validation, and autonomous paper pipeline ratchet."
         ),
         epilog=(
-            "Registered MCP Tools (11 Tools):\n"
+            "Registered MCP Tools (14 Tools):\n"
             "  1. arxiv_to_code_status              : Health, versions, active DynaRot tier & ranking weights\n"
             "  2. dynarot_hardware_route_and_install: Live free RAM/VRAM probe, Pareto knee-point & ollama pull\n"
             "  3. search_and_rank_arxiv_papers      : Search arXiv, 3-class LangExtract grounding & Python codegen\n"
@@ -820,12 +947,15 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
             "  9. verify_generated_python_code      : Verify generated Python code via Deterministic Gate + LLM/Panel\n"
             " 10. optimize_code_with_dream_rsi_rl   : Dream-RSI RL (Evolving Replay Worlds + Offline Dreaming + 95% CI)\n"
             " 11. provision_lean_and_formal_papers  : Non-interactive Lean 4 (`elan`) & `formal-papers` setup/cache\n"
+            " 12. autoresearch_paper_pipeline       : Local autonomous ratchet for grounding, ranking & synthesis policy\n"
+            " 13. run_nextgen_rl_rsi_optimization   : Dream-RSI + Experience-Handoff + R^2 Flow/RSIPO + 6-policy 95% CI\n"
+            " 14. export_rlvr_dapo_trajectories     : Export DAPO / Dr. GRPO RLVR dynamic-sampled trajectory dataset\n"
         ),
     )
     parser.add_argument(
         "--list-tools",
         action="store_true",
-        help="Print JSON catalog of all 11 registered MCP tools and exit",
+        help="Print JSON catalog of all 14 registered MCP tools and exit",
     )
     parser.add_argument(
         "-V",
@@ -853,12 +983,15 @@ def main(argv: Optional[List[str]] = None) -> None:
             {"name": "verify_generated_python_code", "description": verify_generated_python_code.__doc__.strip()},
             {"name": "optimize_code_with_dream_rsi_rl", "description": optimize_code_with_dream_rsi_rl.__doc__.strip()},
             {"name": "provision_lean_and_formal_papers", "description": provision_lean_and_formal_papers.__doc__.strip()},
+            {"name": "autoresearch_paper_pipeline", "description": autoresearch_paper_pipeline.__doc__.strip()},
+            {"name": "run_nextgen_rl_rsi_optimization", "description": run_nextgen_rl_rsi_optimization.__doc__.strip()},
+            {"name": "export_rlvr_dapo_trajectories", "description": export_rlvr_dapo_trajectories.__doc__.strip()},
         ]
-        print(json.dumps({"server": "arxiv-to-code", "total_tools": 11, "tools": tools_catalog}, indent=2))
+        print(json.dumps({"server": "arxiv-to-code", "total_tools": 14, "tools": tools_catalog}, indent=2))
         return
 
     sys.stderr.write(
-        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI RL + Panel + Lean Verifier MCP Server on stdio (11 Tools Registered)...\n"
+        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI/NextGen RL + Panel + Lean Verifier + Autoresearch MCP Server on stdio (14 Tools Registered)...\n"
     )
     sys.stderr.flush()
     server.run(transport="stdio")

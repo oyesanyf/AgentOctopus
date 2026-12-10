@@ -680,6 +680,7 @@ def run_model_panel_verification(
     dynarot_decision: Optional[DynaRotRoutingDecision] = None,
     timeout_sec: float = 120.0,
     enable_llm: bool = True,
+    precomputed_det_checks: Optional[Dict[str, Any]] = None,
 ) -> CodeVerificationReport:
     """
     Executes ModelFusion's full Panel-of-Models verification pipeline:
@@ -694,8 +695,12 @@ def run_model_panel_verification(
     title = str(paper.get("title", f"arXiv:{clean_id}"))
     endpoint = ollama_endpoint or os.environ.get("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:11434")
 
-    # Stage 0: Layer-1 Deterministic Verification
-    det_checks = run_deterministic_code_verification(source_code=source_code, arxiv_id=clean_id)
+    # Stage 0: Layer-1 Deterministic Verification (reuses pre-screened checks when supplied)
+    det_checks = (
+        dict(precomputed_det_checks)
+        if precomputed_det_checks is not None
+        else run_deterministic_code_verification(source_code=source_code, arxiv_id=clean_id)
+    )
     hw = detect_live_hardware()
     if dynarot_decision is None:
         dynarot_decision = DynaRotModelRouter(endpoint=endpoint).route(
@@ -769,7 +774,7 @@ def run_model_panel_verification(
             "prompt": judge_prompt,
             "stream": False,
             "format": "json",
-            "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 4096},
+            "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
         }
         if any(k in clean_judge.lower() for k in ("deepseek-r1", "qwq", "glm-4.7")):
             judge_body_obj["think"] = False

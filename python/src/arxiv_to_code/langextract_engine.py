@@ -34,7 +34,10 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .autoresearch_engine import PaperPipelineStrategy
 
 socket.setdefaulttimeout(2.5)
 
@@ -1050,6 +1053,7 @@ def extract_grounded_breakouts(
     paper: Dict[str, Any],
     use_llm_extract: bool = False,
     llm_model_id: Optional[str] = None,
+    strategy: Optional["PaperPipelineStrategy"] = None,
 ) -> Tuple[List[Dict[str, Any]], AnnotatedDocument]:
     """
     Extracts structured, source-grounded breakout vectors, mathematical formulations,
@@ -1057,17 +1061,21 @@ def extract_grounded_breakouts(
     Every single extraction is anchored to exact character intervals in `paper["summary"]`.
     When `use_llm_extract=True`, also invokes `langextract.extract()` via Gemini or local Ollama
     and merges the LLM-extracted character spans with the deterministic 3-class spans.
+    Optional `strategy` extends grounding patterns without mutating static defaults.
     """
     text = paper.get("summary", "") or ""
     text_lower = text.lower()
     extractions: List[Dict[str, Any]] = []
     lx_extractions: List[Extraction] = []
+    seen_grounded_keys: set[Tuple[str, int, int]] = set()
 
     clean_id = normalize_arxiv_id(paper.get("arxiv_id", ""))
     is_implemented = clean_id in CODEBASE_IMPLEMENTED_PAPERS
 
-    def match_and_ground(signature: Dict[str, Any], ext_class: str) -> None:
-        pat = signature["pattern"].lower()
+    def match_and_ground(signature: Dict[str, Any], ext_class: str, dedup: bool = False) -> None:
+        pat = str(signature.get("pattern", "")).lower().strip()
+        if not pat:
+            return
         idx = text_lower.find(pat)
         if idx != -1:
             start_pos = idx
@@ -1076,6 +1084,11 @@ def extract_grounded_breakouts(
                 start_pos -= 1
             while end_pos < len(text) and text[end_pos].isalnum():
                 end_pos += 1
+
+            span_key = (ext_class, start_pos, end_pos)
+            if dedup and span_key in seen_grounded_keys:
+                return
+            seen_grounded_keys.add(span_key)
 
             matched_span = text[start_pos:end_pos]
             interval = CharInterval(start_pos=start_pos, end_pos=end_pos)
@@ -1139,6 +1152,36 @@ def extract_grounded_breakouts(
         match_and_ground(sig, "mathematical_formulation")
     for sig in DEFENSE_COUNTERMEASURE_SIGNATURES:
         match_and_ground(sig, "defense_countermeasure")
+
+    if strategy is not None:
+        raw_patterns = (
+            strategy.get("grounding_patterns", [])
+            if isinstance(strategy, dict)
+            else getattr(strategy, "grounding_patterns", [])
+        )
+        for rule in raw_patterns or []:
+            r_dict = rule if isinstance(rule, dict) else vars(rule)
+            r_cls = str(r_dict.get("extraction_class", "breakout_vector"))
+            r_pat = str(r_dict.get("pattern", "")).strip()
+            r_bound = str(r_dict.get("boundary", "Autoresearch Grounded Boundary"))
+            r_weight = float(r_dict.get("severity_weight", 22.0))
+            r_label = str(r_dict.get("severity_label", "HIGH"))
+            r_crate = str(r_dict.get("target_crate_enhancement", "agent_containment"))
+            sig_payload: Dict[str, Any] = {
+                "pattern": r_pat,
+                "boundary": r_bound,
+                "severity_weight": r_weight,
+                "severity_label": r_label,
+                "target_crate_enhancement": r_crate,
+                "codebase_enhancement_proposal": f"Synthesize guard for strategy-grounded span '{r_pat}'.",
+            }
+            if r_cls == "mathematical_formulation":
+                sig_payload["formulation"] = f"Grounded Mathematical Concept: {r_pat} ({r_bound})"
+            elif r_cls == "defense_countermeasure":
+                sig_payload["countermeasure"] = f"Grounded Defense Countermeasure: {r_pat} ({r_bound})"
+            else:
+                sig_payload["vector"] = f"Grounded Vector: {r_pat} ({r_bound})"
+            match_and_ground(sig_payload, r_cls, dedup=True)
 
     if not extractions:
         span = text[: min(80, len(text))]
@@ -1212,21 +1255,42 @@ extract_from_paper = extract_grounded_breakouts
 def compute_article_rank(
     paper: Dict[str, Any],
     extractions: List[Dict[str, Any]],
+    strategy: Optional["PaperPipelineStrategy"] = None,
 ) -> Dict[str, Any]:
     """
     Computes a composite 0-100 ranking score across 4 factors + code repo bonus + strict novelty gating:
-    1. Grounded Vector Density (max 35 pts)
-    2. Severity Tier (max 30 pts)
-    3. Empirical & Mathematical Rigor (max 20 pts)
-    4. Temporal Recency (max 15 pts)
-    5. Code Repository Priority Bonus (+20 pts)
+    1. Grounded Vector Density (max 35 pts by default)
+    2. Severity Tier (max 30 pts by default)
+    3. Empirical & Mathematical Rigor (max 20 pts by default)
+    4. Temporal Recency (max 15 pts by default)
+    5. Code Repository Priority Bonus (+20 pts by default)
+    Optional `strategy` parameterizes the ranking weights while preserving exact defaults when `None`.
     """
+    if strategy is not None:
+        rw_obj = (
+            strategy.get("ranking_weights", {})
+            if isinstance(strategy, dict)
+            else getattr(strategy, "ranking_weights", None)
+        )
+        rw = rw_obj if isinstance(rw_obj, dict) else (vars(rw_obj) if rw_obj is not None else {})
+    else:
+        rw = {}
+
+    density_per_vector = float(rw.get("density_per_vector", 9.0))
+    density_cap = float(rw.get("density_cap", 35.0))
+    severity_cap = float(rw.get("severity_cap", 30.0))
+    rigor_per_keyword = float(rw.get("rigor_per_keyword", 4.5))
+    rigor_cap = float(rw.get("rigor_cap", 20.0))
+    recency_2026 = float(rw.get("recency_2026", 15.0))
+    code_repo_bonus_weight = float(rw.get("code_repo_bonus", 20.0))
+    min_specific_for_novelty = int(rw.get("min_specific_vectors_for_novelty", 1))
+
     text_combined = (paper.get("title", "") + " " + paper.get("summary", "")).lower()
     clean_id = normalize_arxiv_id(paper.get("arxiv_id", ""))
 
     is_novel_to_codebase = clean_id not in CODEBASE_IMPLEMENTED_PAPERS
     specific_vectors = [e for e in extractions if e.get("severity_label") != "LOW"]
-    enhances_codebase = is_novel_to_codebase and (len(specific_vectors) >= 1)
+    enhances_codebase = is_novel_to_codebase and (len(specific_vectors) >= min_specific_for_novelty)
     novelty_delta_score = 15.0 if enhances_codebase else (5.0 if is_novel_to_codebase else 0.0)
 
     target_crates_enhanced = list(
@@ -1242,23 +1306,23 @@ def compute_article_rank(
         for e in extractions
         if e.get("extraction_class") == "breakout_vector" and e.get("severity_label") != "LOW"
     ]
-    density_score = min(35.0, len(breakout_vecs) * 9.0) if breakout_vecs else 5.0
+    density_score = min(density_cap, len(breakout_vecs) * density_per_vector) if breakout_vecs else 5.0
     severity_score = min(
-        30.0, float(max((e.get("severity_weight", 8.0) for e in extractions), default=8.0))
+        severity_cap, float(max((e.get("severity_weight", 8.0) for e in extractions), default=8.0))
     )
 
     rigor_hits = sum(1 for kw in RIGOR_KEYWORDS if kw in text_combined)
-    rigor_score = min(20.0, rigor_hits * 4.5)
+    rigor_score = min(rigor_cap, rigor_hits * rigor_per_keyword)
 
     pub_year = paper.get("published_year", 2025)
     if pub_year >= 2026:
-        recency_score = 15.0
+        recency_score = recency_2026
     elif pub_year == 2025:
-        recency_score = 12.0
+        recency_score = round(recency_2026 * (12.0 / 15.0), 2) if strategy is not None else 12.0
     elif pub_year == 2024:
-        recency_score = 9.0
+        recency_score = round(recency_2026 * (9.0 / 15.0), 2) if strategy is not None else 9.0
     else:
-        recency_score = 5.0
+        recency_score = round(recency_2026 * (5.0 / 15.0), 2) if strategy is not None else 5.0
 
     has_code_repo = paper.get("has_code_repo")
     code_repo_url = paper.get("code_repo_url", "")
@@ -1276,7 +1340,7 @@ def compute_article_rank(
         paper["has_code_repo"] = has_code_repo
         paper["code_repo_url"] = code_repo_url
 
-    code_repo_bonus = 20.0 if has_code_repo else 0.0
+    code_repo_bonus = code_repo_bonus_weight if has_code_repo else 0.0
     total_score = round(
         min(100.0, density_score + severity_score + rigor_score + recency_score + code_repo_bonus),
         1,
@@ -1327,6 +1391,7 @@ def search_and_rank_articles(
     return_filtered: bool = False,
     use_llm_extract: bool = False,
     llm_model_id: Optional[str] = None,
+    strategy: Optional["PaperPipelineStrategy"] = None,
 ) -> Any:
     """Searches arXiv, runs 3-class Google LangExtract source grounding (deterministic + optional open-weight Ollama LLM), and ranks highest-first."""
     fetch_k = max_results * 2 if only_novel_enhancements else max_results
@@ -1339,8 +1404,9 @@ def search_and_rank_articles(
             paper,
             use_llm_extract=use_llm_extract,
             llm_model_id=llm_model_id,
+            strategy=strategy,
         )
-        rank_info = compute_article_rank(paper, extractions)
+        rank_info = compute_article_rank(paper, extractions, strategy=strategy)
 
         if only_novel_enhancements:
             if not rank_info["is_novel_to_codebase"] or not rank_info["enhances_codebase"]:

@@ -8,6 +8,7 @@ from arxiv_to_code.cli import build_arg_parser, main as cli_main
 from arxiv_to_code.mcp_server import (
     arxiv_to_code_status,
     audit_defense_coverage,
+    autoresearch_paper_pipeline,
     build_mcp_arg_parser,
     dynarot_hardware_route_and_install,
     evolve_python_code,
@@ -32,16 +33,18 @@ def test_cli_and_mcp_help_documentation(capsys) -> None:
     assert "--install-models" in cli_help
     assert "--install-lean" in cli_help
     assert "--formal-papers" in cli_help
+    assert "--autoresearch" in cli_help
 
     mcp_help = build_mcp_arg_parser().format_help()
     assert "arxiv_to_code_status" in mcp_help
     assert "dynarot_hardware_route_and_install" in mcp_help
     assert "evolve_python_code" in mcp_help
+    assert "autoresearch_paper_pipeline" in mcp_help
 
     mcp_main(["--list-tools"])
     captured = capsys.readouterr().out
     catalog = json.loads(captured)
-    assert catalog["total_tools"] == 11
+    assert catalog["total_tools"] == 14
 
 
 def test_cli_flags_evolve_and_dynarot(tmp_path: Path) -> None:
@@ -207,3 +210,17 @@ def test_all_8_mcp_tools(tmp_path: Path) -> None:
         "official_google_research_dream_rsi",
     )
     assert rl_data["champion_metrics"]["tests_passed"] == 7
+
+    # Tool 12: autoresearch_paper_pipeline
+    ar_raw = asyncio.run(
+        autoresearch_paper_pipeline(
+            max_iterations=2,
+            budget_seconds=30.0,
+            use_llm=False,
+            output_dir=str(tmp_path / "mcp_autoresearch"),
+            seed=42,
+        )
+    )
+    ar_data = json.loads(ar_raw)
+    assert ar_data["status"] == "completed"
+    assert ar_data["invariants_all_satisfied"] is True
