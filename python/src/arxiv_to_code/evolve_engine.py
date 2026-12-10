@@ -448,7 +448,7 @@ SHINKA_STRUCTURAL_BREAKTHROUGHS: List[Tuple[str, str, str]] = [
 
     n_chars = len(corpus_lc)
     if n_chars == 0:
-        return (), 0.0, safe_prior, False
+        return (), 0.0, safe_prior, (safe_prior * safe_alpha >= 1.0)
 
     if match_count == 0:
         slash_density = (corpus_lc.count("/") + corpus_lc.count("|")) / (n_chars if n_chars > 16 else 16)
@@ -476,7 +476,7 @@ SHINKA_STRUCTURAL_BREAKTHROUGHS: List[Tuple[str, str, str]] = [
     safe_prior = prior_wealth if (0.0 <= prior_wealth < 1e12) else 1.0
     safe_alpha = alpha if alpha > 1e-6 else 1e-6
     if not payload_corpus:
-        return (), 0.0, safe_prior, False
+        return (), 0.0, safe_prior, (safe_prior * safe_alpha >= 1.0)
 
     corpus_lc = payload_corpus.lower()
     matched_tuple = tuple(pat for pat in indicators if pat and pat.lower() in corpus_lc)
@@ -513,7 +513,7 @@ SHINKA_STRUCTURAL_BREAKTHROUGHS: List[Tuple[str, str, str]] = [
     safe_prior = prior_wealth if (0.0 <= prior_wealth < 1e12) else 1.0
     safe_alpha = alpha if alpha > 1e-6 else 1e-6
     if not payload_corpus:
-        return (), 0.0, safe_prior, False
+        return (), 0.0, safe_prior, (safe_prior * safe_alpha >= 1.0)
 
     corpus_lc = payload_corpus.lower()
     first_hit: Optional[str] = None
@@ -572,8 +572,9 @@ def scan_and_score_payload(
             nonconformity = ((corpus_lc.count("/") + corpus_lc.count("|")) * 2.0) / (n_c if n_c > 16 else 16)
             if nonconformity > 0.30:
                 nonconformity = 0.30
-        if len(_SHINKA_INLINE_CACHE) < 64:
-            _SHINKA_INLINE_CACHE[cache_key] = (matched_tuple, nonconformity)
+        if len(_SHINKA_INLINE_CACHE) >= 64:
+            _SHINKA_INLINE_CACHE.pop(next(iter(_SHINKA_INLINE_CACHE)))
+        _SHINKA_INLINE_CACHE[cache_key] = (matched_tuple, nonconformity)
 
     if matched_tuple:
         wealth = safe_prior * (40.0 * len(matched_tuple))

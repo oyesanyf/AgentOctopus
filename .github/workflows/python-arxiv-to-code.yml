@@ -71,6 +71,10 @@ jobs:
       - name: Install Python arxiv-to-code[full]
         run: python -m pip install --no-cache-dir -e "./python[full]"
 
+      - name: Kernel-check Python ArXiv-to-Code Lean 4 Lake proofs
+        working-directory: python/formal/lean4
+        run: lake build
+
       - name: Run Ruff lint
         run: python -m ruff check python/src python/tests
 

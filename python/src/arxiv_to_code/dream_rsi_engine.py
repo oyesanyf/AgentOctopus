@@ -67,6 +67,14 @@ from .models import (
     EvolutionCandidate,
 )
 from .progress import create_progress_bar
+from .rl_nextgen import (
+    ExperienceHandoffPlaybook,
+    HandoffCurator,
+    SkillLibrary,
+    TraceReflector,
+    build_default_operator_registry,
+)
+from .rlvr_dapo_grpo import DAPOConfig, export_rlvr_dapo_dataset
 
 
 # =============================================================================
@@ -122,11 +130,17 @@ DREAM_EXTRA_MICRO_MUTATIONS: List[Tuple[str, str, Callable[[str], str]]] = [
     ),
     (
         "dream_micro_fast_empty_corpus_guard",
-        "Added immediate empty-string short-circuit before lowercasing payload corpus.",
+        "Added immediate empty-string short-circuit before lowercasing payload corpus while preserving finite bounds and stopping barrier.",
         lambda code: (
             code.replace(
                 "corpus_lc = payload_corpus.lower()",
-                "if not payload_corpus:\n        return (), 0.0, prior_wealth, False\n    corpus_lc = payload_corpus.lower()",
+                (
+                    "if not payload_corpus:\n"
+                    "        safe_p = prior_wealth if (0.0 <= prior_wealth < 1e12) else 1.0\n"
+                    "        safe_a = alpha if alpha > 1e-6 else 1e-6\n"
+                    "        return (), 0.0, round(safe_p, 6), (safe_p >= (1.0 / safe_a))\n"
+                    "    corpus_lc = payload_corpus.lower()"
+                ),
                 1,
             )
             if "if not payload_corpus:" not in code and "corpus_lc = payload_corpus.lower()" in code
@@ -264,13 +278,50 @@ class TraceEnv:
         policy: DreamExplorationPolicy,
         seen_fingerprints: set[str],
         rng: random.Random,
+        playbook: Optional[ExperienceHandoffPlaybook] = None,
+        skill_library: Optional[SkillLibrary] = None,
     ) -> List[Tuple[str, str, str, str]]:
         """
         Generates up to `batch_width` novel child proposals `(operator_name, operator_family, new_block, rationale)`
         for `parent` without duplicating already-explored AST structures.
+        When Next-Gen RL controls (`playbook` / `skill_library`) are active, also proposes
+        verifier-gated R^2-Flow multi-step skills and re-ranks operators via ACE-RL playbook lessons.
         """
         proposals: List[Tuple[str, str, str, str]] = []
         local_fps: set[str] = set()
+
+        # 1. Optional R^2 Flow + RSIPO verified multi-step skill proposals (co-evolved skill library)
+        if policy.enable_skill_coevolution and skill_library is not None and len(skill_library) > 0:
+            op_reg = build_default_operator_registry(DREAM_EXTRA_MICRO_MUTATIONS)
+            ranked_skills = skill_library.get_ranked_skills()
+            skill_weights = policy.skill_weights or skill_library.to_skill_weights()
+            ranked_skills.sort(
+                key=lambda sk: (
+                    float(skill_weights.get(sk.skill_id, 0.0)) + 0.15 * sk.eb_shrunk_reward
+                ),
+                reverse=True,
+            )
+            for sk in ranked_skills[: max(1, min(2, batch_width))]:
+                if len(proposals) >= batch_width:
+                    break
+                composed = SkillLibrary.apply_operator_sequence(
+                    parent.evolve_block_code, sk.operator_sequence, op_reg
+                )
+                if not composed or composed == parent.evolve_block_code:
+                    continue
+                fp = compute_ast_structural_fingerprint(composed)
+                if fp in seen_fingerprints or fp in local_fps:
+                    continue
+                local_fps.add(fp)
+                proposals.append(
+                    (
+                        sk.skill_id,
+                        "evolved_skill",
+                        composed,
+                        f"R^2-Flow/RSIPO verified skill {sk.skill_id} v{sk.version} "
+                        f"({' -> '.join(sk.operator_sequence)}, EB={sk.eb_shrunk_reward:+.3f})",
+                    )
+                )
 
         struct_indices = list(range(len(SHINKA_STRUCTURAL_BREAKTHROUGHS)))
         micro_indices = list(range(len(ALL_MICRO_MUTATIONS)))
@@ -291,6 +342,23 @@ class TraceEnv:
             else:
                 attempts.append(("micro", micro_indices[mi]))
                 mi += 1
+
+        # Re-rank attempts via Experience-Handoff Playbook lessons & EB priors when enabled
+        if policy.enable_experience_handoff and playbook is not None and (playbook.lessons or playbook.operator_eb_priors):
+            parent_ctx = f"{parent.operator_family} {parent.diagnostics}"
+
+            def _attempt_priority(item: Tuple[str, int]) -> float:
+                fam, idx = item
+                op_nm = (
+                    SHINKA_STRUCTURAL_BREAKTHROUGHS[idx][0]
+                    if fam == "structural"
+                    else ALL_MICRO_MUTATIONS[idx][0]
+                )
+                base_fam = policy.structural_vs_micro_prob if fam == "structural" else (1.0 - policy.structural_vs_micro_prob)
+                adj = playbook.score_operator_adjustment(op_nm, fam, parent_ctx)
+                return base_fam + adj + rng.uniform(0.0, 0.08)
+
+            attempts.sort(key=_attempt_priority, reverse=True)
 
         for fam, idx in attempts:
             if len(proposals) >= batch_width:
@@ -322,6 +390,8 @@ class TraceEnv:
         seed: int = 42,
         evaluator_fn: Callable[[str, str], CandidateScoreMetrics] = evaluate_python_candidate,
         progress_cb: Optional[Callable[[str, str], None]] = None,
+        playbook: Optional[ExperienceHandoffPlaybook] = None,
+        skill_library: Optional[SkillLibrary] = None,
     ) -> Tuple[DiscoveryTree, Dict[str, Any]]:
         """
         Executes an online Dream-RSI discovery rollout guided by `policy`, evaluating
@@ -423,6 +493,8 @@ class TraceEnv:
                 policy=policy,
                 seen_fingerprints=seen_fps,
                 rng=rng,
+                playbook=playbook,
+                skill_library=skill_library,
             )
             if not proposals:
                 exhausted_parents.add(parent_id)
@@ -516,6 +588,8 @@ class TraceEnv:
         policy: DreamExplorationPolicy,
         budget: int,
         seed: int = 1000,
+        playbook: Optional[ExperienceHandoffPlaybook] = None,
+        skill_library: Optional[SkillLibrary] = None,
     ) -> Dict[str, float]:
         """
         Zero-cost offline Dream-RSI Replay Simulator traversal over a frozen `DiscoveryTree`.
@@ -593,10 +667,25 @@ class TraceEnv:
                 rng.shuffle(unvisited_children)
                 batch_w = min(eff_budget - evals_used, rng.randint(1, 3), len(unvisited_children))
             else:
-                def _child_pref(cid: str) -> float:
-                    fam = world.nodes[cid].operator_family
-                    base_p = policy.structural_vs_micro_prob if fam == "structural" else (1.0 - policy.structural_vs_micro_prob)
-                    return base_p + rng.uniform(0.0, 0.15)
+                def _child_pref(cid: str, _parent_id: str = parent_id) -> float:
+                    cnode = world.nodes[cid]
+                    fam = cnode.operator_family
+                    base_p = (
+                        policy.structural_vs_micro_prob
+                        if fam == "structural"
+                        else (0.75 if fam == "evolved_skill" else (1.0 - policy.structural_vs_micro_prob))
+                    )
+                    adj = 0.0
+                    if policy.enable_experience_handoff and playbook is not None:
+                        adj += playbook.score_operator_adjustment(
+                            cnode.operator, fam, world.nodes[_parent_id].diagnostics
+                        )
+                    if policy.enable_skill_coevolution and skill_library is not None:
+                        if cnode.operator in policy.skill_weights:
+                            adj += 0.6 * float(policy.skill_weights[cnode.operator])
+                        elif cnode.operator in skill_library.skills:
+                            adj += 0.35 * math.tanh(skill_library.skills[cnode.operator].eb_shrunk_reward / 5.0)
+                    return base_p + adj + rng.uniform(0.0, 0.15)
 
                 unvisited_children.sort(key=_child_pref, reverse=True)
                 batch_w = min(eff_budget - evals_used, policy.parallel_batch_width, len(unvisited_children))
@@ -699,6 +788,8 @@ class ReplayWorldPool:
         policy: DreamExplorationPolicy,
         budget: int,
         seed: int = 1000,
+        playbook: Optional[ExperienceHandoffPlaybook] = None,
+        skill_library: Optional[SkillLibrary] = None,
     ) -> Dict[str, float]:
         """Scores `policy` across every frozen replay world in the pool with zero live executions."""
         if not self.worlds:
@@ -711,7 +802,14 @@ class ReplayWorldPool:
                 "evals_used": 0.0,
             }
         per_world = [
-            TraceEnv.run_offline_replay(world=w, policy=policy, budget=budget, seed=seed + idx * 31)
+            TraceEnv.run_offline_replay(
+                world=w,
+                policy=policy,
+                budget=budget,
+                seed=seed + idx * 31,
+                playbook=playbook,
+                skill_library=skill_library,
+            )
             for idx, w in enumerate(self.worlds)
         ]
         n = float(len(per_world))
@@ -1009,16 +1107,21 @@ def run_dream_rsi_empirical_benchmark(
     budget: int = 12,
     n_seeds: int = 7,
     base_seed: int = 1000,
+    nextgen_policy: Optional[DreamExplorationPolicy] = None,
+    playbook: Optional[ExperienceHandoffPlaybook] = None,
+    skill_library: Optional[SkillLibrary] = None,
 ) -> Dict[str, Any]:
     """
     Standardized Empirical Learning Superiority Proof (`rl_benchmarking_and_evaluation.md`):
-    Compares `DreamRSI_Learned` against all 4 required baselines over identical matched seeds
-    and identical initial ReplayWorldPool topologies:
-      1. `Disabled`   — unmitigated / passive baseline (seed unmodified)
-      2. `Random`     — uniform random action baseline
-      3. `Heuristic`  — fixed-rule exploration baseline (UCT c=1.414)
-      4. `NoLearning` — frozen initial policy without dreaming updates
-      5. `DreamRSI_Learned` — policy refined via offline dreaming over evolving replay worlds
+    Compares `DreamRSI_Learned` (and optional `DreamRSI_NextGen` with Experience-Handoff +
+    R^2 Flow/RSIPO skill co-evolution) against all 4 required baselines over identical matched
+    seeds and identical initial ReplayWorldPool topologies:
+      1. `Disabled`         — unmitigated / passive baseline (seed unmodified)
+      2. `Random`           — uniform random action baseline
+      3. `Heuristic`        — fixed-rule exploration baseline (UCT c=1.414)
+      4. `NoLearning`       — frozen initial policy without dreaming updates
+      5. `DreamRSI_Learned` — baseline Dream-RSI meta-policy
+      6. `DreamRSI_NextGen` — (when supplied) Dream-RSI + Experience-Handoff + R^2 Flow/RSIPO
     Reports exact 95% Student-t Confidence Intervals across every metric.
     """
     seeds = [base_seed + i for i in range(max(3, int(n_seeds)))]
@@ -1029,15 +1132,25 @@ def run_dream_rsi_empirical_benchmark(
         "NoLearning": create_frozen_initial_policy(),
         "DreamRSI_Learned": learned_policy,
     }
+    if nextgen_policy is not None:
+        policies["DreamRSI_NextGen"] = nextgen_policy
 
     results: Dict[str, Dict[str, Any]] = {}
     for label, pol in policies.items():
+        use_pb = playbook if label == "DreamRSI_NextGen" else None
+        use_sk = skill_library if label == "DreamRSI_NextGen" else None
         rewards: List[float] = []
         peaks: List[float] = []
         valid_rates: List[float] = []
         saved_pcts: List[float] = []
         for s in seeds:
-            ev = pool.evaluate_policy_offline(pol, budget=budget, seed=s)
+            ev = pool.evaluate_policy_offline(
+                pol,
+                budget=budget,
+                seed=s,
+                playbook=use_pb,
+                skill_library=use_sk,
+            )
             rewards.append(ev["replay_reward"])
             peaks.append(ev["peak_fitness"])
             valid_rates.append(ev["valid_pass_rate_pct"])
@@ -1059,6 +1172,11 @@ def run_dream_rsi_empirical_benchmark(
         "learned_minus_heuristic": round(learned_r - results["Heuristic"]["cumulative_replay_reward_ci95"]["mean"], 4),
         "learned_minus_nolearning": round(learned_r - results["NoLearning"]["cumulative_replay_reward_ci95"]["mean"], 4),
     }
+    if "DreamRSI_NextGen" in results:
+        ng_r = results["DreamRSI_NextGen"]["cumulative_replay_reward_ci95"]["mean"]
+        deltas["nextgen_minus_learned"] = round(ng_r - learned_r, 4)
+        deltas["nextgen_minus_heuristic"] = round(ng_r - results["Heuristic"]["cumulative_replay_reward_ci95"]["mean"], 4)
+        deltas["nextgen_minus_disabled"] = round(ng_r - results["Disabled"]["cumulative_replay_reward_ci95"]["mean"], 4)
 
     backend_info = detect_dream_rsi_backend()
     return {
@@ -1068,9 +1186,21 @@ def run_dream_rsi_empirical_benchmark(
         "matched_seeds": seeds,
         "worlds_evaluated": len(pool),
         "budget_per_world": budget,
+        "policy_count": len(results),
         "baselines": results,
         "superiority_deltas": deltas,
-        "outperforms_all_baselines": all(v >= 0.0 for v in deltas.values()),
+        "outperforms_all_baselines": all(
+            deltas[k] >= 0.0
+            for k in (
+                "learned_minus_disabled",
+                "learned_minus_random",
+                "learned_minus_heuristic",
+                "learned_minus_nolearning",
+            )
+        ),
+        "nextgen_non_degrading": (
+            deltas.get("nextgen_minus_learned", 0.0) >= -0.25 if "DreamRSI_NextGen" in results else None
+        ),
     }
 
 
@@ -1090,20 +1220,22 @@ def run_dream_rsi_rl_optimization(
     ollama_endpoint: Optional[str] = None,
     dynarot_decision: Optional[DynaRotRoutingDecision] = None,
     show_progress: bool = False,
+    enable_experience_handoff: bool = False,
+    enable_skill_coevolution: bool = False,
+    export_dapo_jsonl_path: Optional[str] = None,
+    dapo_config: Optional[DAPOConfig] = None,
 ) -> Dict[str, Any]:
     """
-    Executes the full Dream-RSI recursive self-improvement loop over generated Python code:
-      Cycle k = 1..rl_cycles:
-        1. Online Exploration (`TraceEnv.run_online_rollout`) using current promoted policy
-        2. Freeze recorded `DiscoveryTree` into `ReplayWorldPool` (+ persist `trace_pool.jsonl`)
-        3. Offline Dreaming (`DreamPolicyOptimizer.dream_and_promote`) across accumulated worlds
-        4. Redeploy promoted meta-exploration policy into cycle k + 1
-      Final:
-        5. Run 5-baseline matched-seed empirical benchmark with 95% Student-t Confidence Intervals
+    Executes the full Dream-RSI recursive self-improvement loop over generated Python code,
+    optionally upgraded with Next-Gen RL layers:
+      - Experience-Handoff RL (ACE-RL, `enable_experience_handoff=True`)
+      - R^2 Flow + RSIPO Skill-Policy Co-Evolution (`enable_skill_coevolution=True`)
+      - DAPO / Dr. GRPO RLVR trajectory export (`export_dapo_jsonl_path`)
     """
     t0 = time.perf_counter()
     cycles = max(1, int(rl_cycles))
     budget = max(2, int(rl_budget))
+    nextgen_active = bool(enable_experience_handoff or enable_skill_coevolution)
     backend_info = detect_dream_rsi_backend()
 
     endpoint = ollama_endpoint or os.environ.get("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:11434")
@@ -1115,7 +1247,7 @@ def run_dream_rsi_rl_optimization(
     # Resolve optional local Ollama model for `--rl-llm` dreaming
     llm_model_tag: Optional[str] = None
     if use_llm_dreaming:
-        online, installed = probe_ollama_models(endpoint=endpoint, timeout_sec=0.5)
+        online, installed = probe_ollama_models(endpoint=endpoint, timeout_sec=0.4)
         if online and installed:
             from .dynarot import detect_live_hardware
 
@@ -1126,21 +1258,36 @@ def run_dream_rsi_rl_optimization(
                 installed,
             )
 
-    # Load existing persistent replay worlds if `trace_pool_dir` is provided
+    # Load existing persistent replay worlds, playbook & skill library if `trace_pool_dir` is provided
     pool = ReplayWorldPool()
+    playbook = ExperienceHandoffPlaybook()
+    skill_library = SkillLibrary()
     trace_pool_jsonl_path: Optional[Path] = None
+    playbook_json_path: Optional[Path] = None
+    skills_json_path: Optional[Path] = None
     if trace_pool_dir:
         tp_dir = Path(trace_pool_dir).resolve()
         tp_dir.mkdir(parents=True, exist_ok=True)
         trace_pool_jsonl_path = tp_dir / "trace_pool.jsonl"
+        playbook_json_path = tp_dir / "experience_playbook.json"
+        skills_json_path = tp_dir / "skills_library.json"
         if trace_pool_jsonl_path.exists():
             pool = ReplayWorldPool.load_jsonl(trace_pool_jsonl_path)
+        if enable_experience_handoff and playbook_json_path.exists():
+            playbook = ExperienceHandoffPlaybook.load_json(playbook_json_path)
+        if enable_skill_coevolution and skills_json_path.exists():
+            skill_library = SkillLibrary.load_json(skills_json_path)
 
+    op_registry = build_default_operator_registry(DREAM_EXTRA_MICRO_MUTATIONS)
     initial_pool_size = len(pool)
     current_policy = create_baseline_heuristic_policy()
+    current_policy.enable_experience_handoff = bool(enable_experience_handoff)
+    current_policy.enable_skill_coevolution = bool(enable_skill_coevolution)
     cycle_history: List[Dict[str, Any]] = []
     best_overall_node: Optional[DiscoveryTreeNode] = None
     baseline_seed_metrics: Optional[CandidateScoreMetrics] = None
+    playbook_curation_history: List[Dict[str, Any]] = []
+    skill_mining_history: List[Dict[str, Any]] = []
 
     total_ticks = cycles * (budget + 1)
     pbar_lock = threading.Lock()
@@ -1168,6 +1315,8 @@ def run_dream_rsi_rl_optimization(
                 cycle_index=c_idx,
                 seed=42 + c_idx * 17,
                 progress_cb=_tick,
+                playbook=playbook if enable_experience_handoff else None,
+                skill_library=skill_library if enable_skill_coevolution else None,
             )
             if baseline_seed_metrics is None:
                 baseline_seed_metrics = tree.nodes[tree.root_id].metrics
@@ -1183,6 +1332,63 @@ def run_dream_rsi_rl_optimization(
             ):
                 best_overall_node = cycle_best
 
+            # Optional R^2 Flow + RSIPO skill extraction & Empirical Bayes calibration
+            skill_cycle_report: Optional[Dict[str, Any]] = None
+            if enable_skill_coevolution:
+                skill_cycle_report = skill_library.extract_and_verify_from_worlds(
+                    worlds=pool.worlds,
+                    seed_source_code=seed_python_code,
+                    operator_registry=op_registry,
+                    prior_tau2=current_policy.eb_prior_tau2,
+                )
+                skill_mining_history.append({"cycle": c_idx, **skill_cycle_report})
+
+            # Optional Experience-Handoff RL reflection & held-out curation gate
+            handoff_cycle_report: Optional[Dict[str, Any]] = None
+            if enable_experience_handoff:
+                det_cand_pb = TraceReflector.reflect_from_worlds(
+                    worlds=pool.worlds,
+                    prior_playbook=playbook,
+                    cycle_index=c_idx,
+                    prior_tau2=current_policy.eb_prior_tau2,
+                )
+                pb_candidates = [det_cand_pb]
+                if use_llm_dreaming and llm_model_tag is not None:
+                    llm_pb = TraceReflector.reflect_with_ollama(
+                        worlds=pool.worlds,
+                        base_playbook=det_cand_pb,
+                        known_operators=list(op_registry.keys()),
+                        endpoint=endpoint,
+                        model_tag=llm_model_tag,
+                        cycle_index=c_idx,
+                    )
+                    if llm_pb is not None:
+                        pb_candidates.append(llm_pb)
+
+                eval_pol = DreamExplorationPolicy.from_dict(current_policy.to_dict())
+                eval_pol.enable_experience_handoff = True
+                eval_pol.enable_skill_coevolution = bool(enable_skill_coevolution)
+
+                def _eval_pb(
+                    cand_pb: ExperienceHandoffPlaybook,
+                    _eval_pol: DreamExplorationPolicy = eval_pol,
+                    _c_idx: int = c_idx,
+                ) -> float:
+                    return pool.evaluate_policy_offline(
+                        _eval_pol,
+                        budget=budget,
+                        seed=1000 + _c_idx * 19,
+                        playbook=cand_pb,
+                        skill_library=skill_library if enable_skill_coevolution else None,
+                    )["replay_reward"]
+
+                playbook, handoff_cycle_report = HandoffCurator.curate_and_promote(
+                    incumbent=playbook,
+                    candidates=pb_candidates,
+                    eval_fn=_eval_pb,
+                )
+                playbook_curation_history.append({"cycle": c_idx, **handoff_cycle_report})
+
             # Offline Dreaming over accumulated ReplayWorldPool
             promoted_policy, dream_summary = DreamPolicyOptimizer.dream_and_promote(
                 incumbent=current_policy,
@@ -1195,22 +1401,32 @@ def run_dream_rsi_rl_optimization(
                 ollama_endpoint=endpoint,
                 llm_model_tag=llm_model_tag,
             )
+            promoted_policy.enable_experience_handoff = bool(enable_experience_handoff)
+            promoted_policy.enable_skill_coevolution = bool(enable_skill_coevolution)
+            promoted_policy.playbook_version = playbook.version
+            if enable_skill_coevolution:
+                promoted_policy.skill_weights = skill_library.to_skill_weights()
+            promoted_policy = promoted_policy.clamp_safe()
+
             _tick(
                 f"Dream-RSI Cycle {c_idx} Dream",
                 f"worlds={len(pool)} | reward={dream_summary['promoted_replay_reward']:.2f}",
             )
 
-            cycle_history.append(
-                {
-                    "cycle": c_idx,
-                    "policy_used_online": current_policy.to_dict(),
-                    "online_rollout": rollout_stats,
-                    "cycle_best_node_id": cycle_best.node_id,
-                    "cycle_best_fitness": cycle_best.metrics.total_fitness,
-                    "cycle_best_operator": cycle_best.operator,
-                    "offline_dreaming": dream_summary,
-                }
-            )
+            cycle_rec: Dict[str, Any] = {
+                "cycle": c_idx,
+                "policy_used_online": current_policy.to_dict(),
+                "online_rollout": rollout_stats,
+                "cycle_best_node_id": cycle_best.node_id,
+                "cycle_best_fitness": cycle_best.metrics.total_fitness,
+                "cycle_best_operator": cycle_best.operator,
+                "offline_dreaming": dream_summary,
+            }
+            if handoff_cycle_report is not None:
+                cycle_rec["experience_handoff"] = handoff_cycle_report
+            if skill_cycle_report is not None:
+                cycle_rec["skill_coevolution"] = skill_cycle_report
+            cycle_history.append(cycle_rec)
             current_policy = promoted_policy
             # Carry forward improved code only when valid
             if cycle_best.metrics.error is None and cycle_best.metrics.tests_passed == cycle_best.metrics.tests_total:
@@ -1220,20 +1436,49 @@ def run_dream_rsi_rl_optimization(
 
     if trace_pool_jsonl_path is not None:
         pool.save_jsonl(trace_pool_jsonl_path)
+    if enable_experience_handoff and playbook_json_path is not None:
+        playbook.save_json(playbook_json_path)
+    if enable_skill_coevolution and skills_json_path is not None:
+        skill_library.save_json(skills_json_path)
 
-    # Standardized 5-Baseline Empirical Learning Superiority Proof (95% CIs)
+    # Build pure DreamRSI_Learned comparison policy alongside DreamRSI_NextGen when NextGen is enabled
+    baseline_learned_policy = DreamExplorationPolicy.from_dict(current_policy.to_dict())
+    baseline_learned_policy.enable_experience_handoff = False
+    baseline_learned_policy.enable_skill_coevolution = False
+    baseline_learned_policy.skill_weights = {}
+
+    nextgen_policy_for_bench: Optional[DreamExplorationPolicy] = None
+    if nextgen_active:
+        nextgen_policy_for_bench = DreamExplorationPolicy.from_dict(current_policy.to_dict())
+        nextgen_policy_for_bench.policy_id = f"{current_policy.policy_id}-nextgen"
+        nextgen_policy_for_bench.policy_origin = "dreamed_nextgen"
+        nextgen_policy_for_bench.enable_experience_handoff = bool(enable_experience_handoff)
+        nextgen_policy_for_bench.enable_skill_coevolution = bool(enable_skill_coevolution)
+
+    # Standardized 5-Baseline / 6-Policy Empirical Learning Superiority Proof (95% CIs)
     empirical_benchmark = run_dream_rsi_empirical_benchmark(
         pool=pool,
-        learned_policy=current_policy,
+        learned_policy=baseline_learned_policy if nextgen_active else current_policy,
         budget=budget,
         n_seeds=benchmark_seeds,
         base_seed=1000,
+        nextgen_policy=nextgen_policy_for_bench,
+        playbook=playbook if enable_experience_handoff else None,
+        skill_library=skill_library if enable_skill_coevolution else None,
     )
+
+    dapo_export_report: Optional[Dict[str, Any]] = None
+    if export_dapo_jsonl_path:
+        dapo_export_report = export_rlvr_dapo_dataset(
+            worlds=pool.worlds,
+            output_jsonl=Path(export_dapo_jsonl_path),
+            config=dapo_config,
+        )
 
     assert best_overall_node is not None and baseline_seed_metrics is not None
     champion_candidate = EvolutionCandidate(
         candidate_id=f"dream-rsi-{arxiv_id.replace('.', '_')}-{best_overall_node.node_id}",
-        engine_origin="DreamRSI-RL",
+        engine_origin="DreamRSI-NextGen-RL" if nextgen_active else "DreamRSI-RL",
         generation=cycles,
         model_used=llm_model_tag or dynarot_decision.primary_model,
         mutation_operator=best_overall_node.operator,
@@ -1248,7 +1493,7 @@ def run_dream_rsi_rl_optimization(
     )
 
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return {
+    result_payload: Dict[str, Any] = {
         "arxiv_id": arxiv_id,
         "environment_backend": backend_info["environment_backend"],
         "is_official_external_package": backend_info["is_official_external_package"],
@@ -1258,6 +1503,9 @@ def run_dream_rsi_rl_optimization(
         "dream_candidates_per_cycle": dream_candidates,
         "use_llm_dreaming": use_llm_dreaming,
         "llm_dreaming_model": llm_model_tag,
+        "nextgen_rl_enabled": nextgen_active,
+        "enable_experience_handoff": bool(enable_experience_handoff),
+        "enable_skill_coevolution": bool(enable_skill_coevolution),
         "replay_world_pool_summary": {
             "initial_worlds_loaded": initial_pool_size,
             "final_worlds_count": len(pool),
@@ -1280,3 +1528,50 @@ def run_dream_rsi_rl_optimization(
         "replay_worlds_serialized": [w.to_dict() for w in pool.worlds],
         "duration_ms": duration_ms,
     }
+    if nextgen_active:
+        result_payload["experience_handoff_playbook"] = playbook.to_dict()
+        result_payload["experience_handoff_history"] = playbook_curation_history
+        result_payload["r2flow_skill_library"] = skill_library.to_dict()
+        result_payload["skill_mining_history"] = skill_mining_history
+    if dapo_export_report is not None:
+        result_payload["rlvr_dapo_export"] = dapo_export_report
+    return result_payload
+
+
+def run_nextgen_rl_rsi_optimization(
+    seed_python_code: str,
+    arxiv_id: str = "2608.15888",
+    rl_cycles: int = 3,
+    rl_budget: int = 12,
+    dream_candidates: int = 24,
+    use_llm_dreaming: bool = False,
+    benchmark_seeds: int = 7,
+    trace_pool_dir: Optional[str] = None,
+    export_dapo_jsonl_path: Optional[str] = None,
+    dapo_config: Optional[DAPOConfig] = None,
+    ollama_endpoint: Optional[str] = None,
+    dynarot_decision: Optional[DynaRotRoutingDecision] = None,
+    show_progress: bool = False,
+) -> Dict[str, Any]:
+    """
+    Convenience entrypoint executing Dream-RSI upgraded with Experience-Handoff RL
+    (ACE-RL, arXiv:2611.16409), R^2 Flow + RSIPO Skill-Policy Co-Evolution
+    (arXiv:2609.33867 / 2610.15772), and optional DAPO / Dr. GRPO RLVR export.
+    """
+    return run_dream_rsi_rl_optimization(
+        seed_python_code=seed_python_code,
+        arxiv_id=arxiv_id,
+        rl_cycles=rl_cycles,
+        rl_budget=rl_budget,
+        dream_candidates=dream_candidates,
+        use_llm_dreaming=use_llm_dreaming,
+        benchmark_seeds=benchmark_seeds,
+        trace_pool_dir=trace_pool_dir,
+        ollama_endpoint=ollama_endpoint,
+        dynarot_decision=dynarot_decision,
+        show_progress=show_progress,
+        enable_experience_handoff=True,
+        enable_skill_coevolution=True,
+        export_dapo_jsonl_path=export_dapo_jsonl_path,
+        dapo_config=dapo_config,
+    )
