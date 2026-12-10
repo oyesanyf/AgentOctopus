@@ -141,6 +141,7 @@ jobs:
   # ── 4. macOS Universal Architecture Check (x86_64 + aarch64) ────────────────
   macos-universal-check:
     name: macOS Dual-Architecture Check (Apple Silicon & Intel)
+    needs: [test-matrix]
     runs-on: macos-latest
     permissions:
       contents: read
