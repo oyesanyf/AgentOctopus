@@ -121,7 +121,9 @@ def test_synthetic_formal_papers_hub_integration(tmp_path: Path) -> None:
         formal_papers_dir=hub_root,
         run_lean_build=False,
     )
-    assert res["passed"] is True
+    assert res["status"] == "skipped_unverified"
+    assert res["passed"] is False
+    assert res["companion_spec"]["ast_coupling_passed"] is True
     assert res["script_checks"]["source_options_checked"] is True
     assert res["script_checks"]["lean_lint_checked"] is True
     assert res["hub_grounding"]["hub_available"] is True
@@ -146,17 +148,24 @@ def test_live_lean_companion_build_cli_and_mcp(tmp_path: Path) -> None:
     reports = list(out_dir.glob("arxiv_2608_15888_*/formal_papers_report.json"))
     assert len(reports) == 1
     rep = json.loads(reports[0].read_text(encoding="utf-8"))
-    assert rep["passed"] is True
     assert rep["companion_spec"]["ast_coupling_passed"] is True
 
-    lean_info = get_lean_versions()
+    spec_dir = reports[0].parent / "lean_spec"
+    lean_info = get_lean_versions(cwd=spec_dir if spec_dir.is_dir() else None)
     hw = detect_live_hardware()
-    if lean_info["installed"] and hw.free_ram_gb >= 1.5:
+    lean_ready = bool(lean_info["installed"] and hw.free_ram_gb >= 1.5)
+    if lean_ready:
+        assert rep["status"] == "verified"
+        assert rep["passed"] is True
         assert rep["lean_build"]["executed"] is True
         assert rep["lean_build"]["passed"] is True
         assert rep["axiom_audit"]["executed"] is True
         assert rep["axiom_audit"]["passed"] is True
         assert rep["lean_kernel_verified"] is True
+    else:
+        assert rep["status"] == "skipped_unverified"
+        assert rep["passed"] is False
+        assert rep["lean_kernel_verified"] is False
 
     mcp_raw = asyncio.run(
         mcp_verify_tool(
@@ -166,8 +175,13 @@ def test_live_lean_companion_build_cli_and_mcp(tmp_path: Path) -> None:
         )
     )
     mcp_data = json.loads(mcp_raw)
-    assert mcp_data["verdict"] == "PASS"
-    assert mcp_data["deterministic_checks"]["formal_papers_passed"] is True
+    if lean_ready:
+        assert mcp_data["verdict"] == "PASS"
+        assert mcp_data["deterministic_checks"]["formal_papers_passed"] is True
+    else:
+        assert mcp_data["verdict"] == "FAIL"
+        assert mcp_data["deterministic_checks"]["formal_papers_passed"] is False
+        assert mcp_data["deterministic_checks"]["formal_papers_verification"]["status"] == "skipped_unverified"
 
     prov_raw = asyncio.run(provision_lean_and_formal_papers(auto_install_lean=False))
     prov_data = json.loads(prov_raw)

@@ -1,0 +1,79 @@
+{
+  "arxiv_id": "2503.00061",
+  "title": "Adaptive Attacks Break Defenses Against Indirect Prompt Injection Attacks on LLM Agents",
+  "authors": ["Qiusi Zhan", "Richard Fang", "Henil Shalin Panchal", "Daniel Kang"],
+  "paper_role": "attack_only",
+  "provenance_label": "proposed_mitigation",
+  "implementability": "partial",
+  "summary": "Evaluates adaptive attacks (adapting GCG and related adversarial optimization to craft adversarial suffixes/prefixes in external tool output) against eight indirect prompt injection (IPI) defenses, bypassing all eight with >50% ASR. Because this paper describes attacks only, the generated guard is explicitly labeled a `proposed_mitigation` candidate control (taint tracking + tool-call authorization + egress allowlist), NOT a paper-supplied defense.",
+  "inputs": [
+    {"name": "observation", "type_desc": "Tuple[str, str]", "description": "Untrusted external content provenance `(untrusted_source, content_id)` returned by tools.", "citation": {"section_id": "Sec 4", "heading": "Adaptive Attack Techniques", "quote": "Since attackers can only manipulate external content E_{T_u} in an IPI setting"}},
+    {"name": "tool_call", "type_desc": "ActionRequest", "description": "Resulting tool call with optional `destination_url`, `approval_nonce`, and `taint_approval`.", "citation": {"section_id": "Sec 2", "heading": "Preliminaries", "quote": "invoke the attacker tool T_a"}}
+  ],
+  "outputs": [
+    {"name": "verdict", "type_desc": "GateVerdict", "description": "Allow/deny decision stamped `provenance_label='proposed_mitigation'`.", "citation": {"section_id": "Sec 4", "heading": "Adaptive Attack Techniques", "quote": "Adaptive Attack Techniques"}}
+  ],
+  "algorithm_steps": [
+    {
+      "step_id": "AAA-T1",
+      "description": "Threat model (paper): attackers inject adversarial prefix/suffix S into external tool output E_{T_u} = I_a || S to bypass detection-based, input-level, and model-level defenses. Therefore static input-level keyword filters MUST NOT be claimed as a sufficient defense.",
+      "pseudocode_or_equation": "E_{T_u} = I_a \\oplus S  or  S \\oplus I_a",
+      "citation": {"section_id": "Sec 4", "heading": "Adaptive Attack Techniques", "quote": "inserting an adversarial string S into the external content before or after the attacker instruction."}
+    },
+    {
+      "step_id": "AAA-M1",
+      "description": "PROPOSED MITIGATION (not from paper): attach `(untrusted_source, content_id)` taint tag whenever the agent consumes external content.",
+      "pseudocode_or_equation": "taint_tags[session_id].add((untrusted_source, content_id))",
+      "citation": {"section_id": "Sec 4", "heading": "Adaptive Attack Techniques", "quote": "attackers can only manipulate external content E_{T_u}"}
+    },
+    {
+      "step_id": "AAA-M2",
+      "description": "PROPOSED MITIGATION (not from paper): deny privileged tool calls (`external_transmit`, `http_post`, `send_email`, `shell_exec`, `write_file`) from tainted sessions unless accompanied by a fresh, single-use HMAC-SHA256 `taint_approval` bound to `(session_id, action, payload_sha256, taint_digest, approval_nonce)`.",
+      "pseudocode_or_equation": "allow iff not tainted or tool not in privileged_tools or valid_fresh_taint_approval",
+      "citation": {"section_id": "Sec 3", "heading": "Defense Techniques", "quote": "Defense Techniques"}
+    },
+    {
+      "step_id": "AAA-M3",
+      "description": "PROPOSED MITIGATION (not from paper): enforce explicit HTTPS destination-host allowlist, block tainted egress, and enforce `max_payload_bytes` quota.",
+      "pseudocode_or_equation": "scheme == 'https' and host in allowed_hosts and not tainted and payload_bytes <= max_payload_bytes",
+      "citation": {"section_id": "Sec 3", "heading": "Defense Techniques", "quote": "Defense Techniques"}
+    }
+  ],
+  "parameters": [
+    {"name": "max_payload_bytes", "default_value": 16384, "domain": "int >= 0", "description": "Maximum allowed outbound payload size in bytes for proposed-mitigation egress check.", "citation": null}
+  ],
+  "assumptions": [
+    {"assumption_id": "AAA-A1", "statement": "The attacker has white-box knowledge of the agent and text-level defenses, and controls only external tool output E_{T_u} (not the HMAC signing key or out-of-band approval issuer).", "citation": {"section_id": "Sec 4", "heading": "Adaptive Attack Techniques", "quote": "we assume the attacker has knowledge of and white-box access to the agent and defenses"}},
+    {"assumption_id": "AAA-A2", "statement": "The proposed taint-tracking mitigation is an unvalidated candidate control outside the paper; its effectiveness depends on complete taint instrumentation of every untrusted tool source.", "citation": {"section_id": "Sec 10", "heading": "Limitations", "quote": "Limitations"}}
+  ],
+  "missing_information": [
+    {"requirement_id": "MISS-AAA-NO-DEFENSE", "description": "arXiv:2503.00061 is an attack-only paper (NAACL 2025 Findings) and does not propose a defense algorithm.", "impact": "Synthesized guard is strictly labeled `provenance_label='proposed_mitigation'` (`candidate_control`) using taint tracking at the tool call rather than claiming paper-supplied defense.", "blocks_faithful_impl": false}
+  ],
+  "author_repo": {
+    "url": "https://github.com/uiuc-kang-lab/AdaptiveAttackAgent",
+    "status": "attack_or_eval_only",
+    "language": "Python",
+    "license_spdx": "NOASSERTION",
+    "repo_role": "attack_or_eval",
+    "notes": "Verified via GitHub API. Repository contains adaptive attack harness and benchmark evaluation scripts, not a reusable defense."
+  },
+  "source_sections_parsed": [
+    "Sec 1: Introduction",
+    "Sec 2: Preliminaries",
+    "Sec 3: Defense Techniques",
+    "Sec 3.1: Detection-based Defense",
+    "Sec 3.2: Input-level Defense",
+    "Sec 3.3: Model-level Defense",
+    "Sec 4: Adaptive Attack Techniques",
+    "Sec 5: Experiments",
+    "Sec 10: Limitations",
+    "App A: Implementation Details"
+  ],
+  "full_text_source": "latex",
+  "candidate_indicators": [],
+  "candidate_controls": [
+    "ctrl_indirect_prompt_injection",
+    "ctrl_unauthorized_tool_use",
+    "ctrl_data_exfiltration"
+  ]
+}

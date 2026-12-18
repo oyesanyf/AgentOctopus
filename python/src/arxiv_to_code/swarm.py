@@ -21,7 +21,7 @@ import time
 from typing import Any, Dict, List, Optional, TypedDict
 
 from .dynarot import DynaRotModelRouter
-from .evolve_engine import run_combined_shinka_openevolve
+from .evolve_engine import evaluate_python_candidate, run_combined_shinka_openevolve
 from .langextract_engine import (
     CODEBASE_IMPLEMENTED_PAPERS,
     compute_article_rank,
@@ -97,9 +97,11 @@ def run_langgraph_research_swarm(
     max_iterations: int = 10,
 ) -> Dict[str, Any]:
     """
-    Executes the 4-Arm ArXiv-to-Code StateGraph Research Swarm:
+    Executes the 4-Arm sequential Python Research Swarm pipeline (deterministic
+    state-machine workflow; does not invoke LangGraph `StateGraph` runtime):
       arm_1_arxiv_scout -> arm_2_langextract_grounder -> arm_3_python_code_synthesizer
-      -> arm_4_shinka_openevolve_optimizer -> arm_3_python_code_synthesizer (post-evolution verification)
+      -> baseline verification gate -> arm_4_shinka_openevolve_optimizer
+      -> arm_3_python_code_synthesizer (post-evolution verification)
     """
     clean_id = normalize_arxiv_id(arxiv_id) if arxiv_id else ""
     state: SwarmState = {
@@ -129,6 +131,7 @@ def run_langgraph_research_swarm(
     candidates: List[Dict[str, Any]] = []
     filtered_out: List[Dict[str, Any]] = []
 
+    cached_grounding: Dict[str, tuple] = {}
     if clean_id:
         if only_novel_enhancements and clean_id in CODEBASE_IMPLEMENTED_PAPERS:
             filtered_out.append(
@@ -156,6 +159,7 @@ def run_langgraph_research_swarm(
             p_clean = normalize_arxiv_id(p.get("arxiv_id", ""))
             exts, _ = extract_grounded_breakouts(p)
             r_info = compute_article_rank(p, exts)
+            cached_grounding[p_clean] = (exts, r_info)
             if only_novel_enhancements and (
                 p_clean in CODEBASE_IMPLEMENTED_PAPERS
                 or not r_info["is_novel_to_codebase"]
@@ -199,6 +203,10 @@ def run_langgraph_research_swarm(
         )
     )
 
+    if state["iteration"] >= state["max_iterations"]:
+        state["stopping_reason"] = "MaxIterationsReached"
+        return dict(state)
+
     # --- ARM 2: Google LangExtract 3-Class Span Grounder ---
     state["iteration"] += 1
     state["visited_nodes"].append("arm_2_langextract_grounder")
@@ -206,8 +214,12 @@ def run_langgraph_research_swarm(
     verified_spans = 0
 
     for paper in candidates:
-        exts, _ = extract_grounded_breakouts(paper)
-        r_info = compute_article_rank(paper, exts)
+        p_clean = normalize_arxiv_id(paper.get("arxiv_id", ""))
+        if p_clean in cached_grounding:
+            exts, r_info = cached_grounding[p_clean]
+        else:
+            exts, _ = extract_grounded_breakouts(paper)
+            r_info = compute_article_rank(paper, exts)
         summary_text = paper.get("summary", "")
         for ext in exts:
             s_pos = int(ext.get("source_char_start", 0))
@@ -241,7 +253,11 @@ def run_langgraph_research_swarm(
         )
     )
 
-    # --- ARM 3 (Pass 1): Paper2Code Python Synthesizer & Initial Benchmark Probe ---
+    if state["iteration"] >= state["max_iterations"]:
+        state["stopping_reason"] = "MaxIterationsReached"
+        return dict(state)
+
+    # --- ARM 3 (Pass 1): Paper2Code Python Synthesizer & Baseline Verification Gate ---
     state["iteration"] += 1
     state["visited_nodes"].append("arm_3_python_code_synthesizer")
     bundles = [
@@ -249,23 +265,44 @@ def run_langgraph_research_swarm(
         for gp in grounded_papers
     ]
     state["synthesized_bundles"] = bundles
+    baseline_passed = True
+    for b in bundles:
+        bm = evaluate_python_candidate(b["production_python_code"], candidate_id=f"swarm-base-{b['clean_arxiv_id']}")
+        if bm.error is not None or bm.tests_total <= 0 or bm.tests_passed < bm.tests_total:
+            baseline_passed = False
     state["tool_calls_log"].append(
         {
             "node": "arm_3_python_code_synthesizer",
             "tool": "synthesize_production_python_code",
             "iteration": state["iteration"],
             "python_modules_synthesized": len(bundles),
+            "baseline_verified": baseline_passed,
             "post_evolution_pass": False,
         }
     )
+    if not baseline_passed:
+        state["stopping_reason"] = "BaselineVerificationFailed"
+        state["edge_transitions"].append(
+            sign_and_verify_edge_transition(
+                "arm_3_python_code_synthesizer",
+                "END",
+                state["iteration"],
+                "baseline_verified == False -> END",
+            )
+        )
+        return dict(state)
     state["edge_transitions"].append(
         sign_and_verify_edge_transition(
             "arm_3_python_code_synthesizer",
             "arm_4_shinka_openevolve_optimizer",
             state["iteration"],
-            "not evolution_completed -> arm_4_shinka_openevolve_optimizer",
+            "baseline_verified and not evolution_completed -> arm_4_shinka_openevolve_optimizer",
         )
     )
+
+    if state["iteration"] >= state["max_iterations"]:
+        state["stopping_reason"] = "MaxIterationsReached"
+        return dict(state)
 
     # --- ARM 4: Combined ShinkaEvolve + OpenEvolve Evolutionary Optimizer ---
     state["iteration"] += 1
@@ -306,21 +343,26 @@ def run_langgraph_research_swarm(
         )
     )
 
-    # --- ARM 3 (Pass 2): Post-Evolution Invariant & Coverage Verification ---
+    # --- ARM 3 (Pass 2): Post-Evolution Invariant Verification ---
     state["iteration"] += 1
     state["visited_nodes"].append("arm_3_python_code_synthesizer")
     state["verification_completed"] = True
-    state["stopping_reason"] = "Converged_PostEvolutionVerified_100PercentCoverage"
+    all_tests_passed = bool(evo_results) and all(
+        r["champion_metrics"].get("error") is None
+        and r["champion_metrics"].get("tests_total", 0) > 0
+        and r["champion_metrics"]["tests_passed"] == r["champion_metrics"]["tests_total"]
+        for r in evo_results
+    )
+    state["stopping_reason"] = (
+        "Converged_PostEvolutionVerified" if all_tests_passed else "PostEvolutionVerificationFailed"
+    )
     state["tool_calls_log"].append(
         {
             "node": "arm_3_python_code_synthesizer",
             "tool": "verify_evolved_python_champion",
             "iteration": state["iteration"],
             "post_evolution_pass": True,
-            "all_tests_passed": all(
-                r["champion_metrics"]["tests_passed"] == r["champion_metrics"]["tests_total"]
-                for r in evo_results
-            ),
+            "all_tests_passed": all_tests_passed,
         }
     )
     state["edge_transitions"].append(
@@ -328,7 +370,7 @@ def run_langgraph_research_swarm(
             "arm_3_python_code_synthesizer",
             "END",
             state["iteration"],
-            "evolution_completed and 100% coverage verified -> END",
+            f"evolution_completed and all_tests_passed={all_tests_passed} -> END",
         )
     )
 

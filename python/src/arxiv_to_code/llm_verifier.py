@@ -28,9 +28,10 @@ import importlib.util
 import json
 import math
 import os
-import platform
 import re
 import secrets
+import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -54,8 +55,12 @@ from .evolve_engine import EVOLVE_END_MARKER, EVOLVE_START_MARKER
 from .formal_papers_verifier import verify_generated_code_with_formal_papers
 from .langextract_engine import normalize_arxiv_id
 from .models import DynaRotRoutingDecision
-
-_WIN_CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
+from .sandbox_runner import (
+    _WIN_CREATE_NO_WINDOW,
+    build_scrubbed_subprocess_env as _build_scrubbed_subprocess_env,
+    resolve_container_runner,
+    run_python_script_isolated,
+)
 
 ALLOWED_GENERATED_IMPORTS: FrozenSet[str] = frozenset(
     {
@@ -136,15 +141,40 @@ FORBIDDEN_DUNDER_ATTRS: FrozenSet[str] = frozenset(
     {
         "__builtins__",
         "__bases__",
+        "__class__",
         "__closure__",
         "__code__",
         "__dict__",
+        "__func__",
+        "__getattribute__",
         "__globals__",
         "__import__",
+        "__init_subclass__",
         "__loader__",
         "__mro__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__self__",
         "__spec__",
         "__subclasses__",
+        "__traceback__",
+        "__wrapped__",
+        "ag_await",
+        "ag_code",
+        "ag_frame",
+        "cr_await",
+        "cr_code",
+        "cr_frame",
+        "f_back",
+        "f_builtins",
+        "f_code",
+        "f_globals",
+        "f_locals",
+        "gi_code",
+        "gi_frame",
+        "gi_yieldfrom",
+        "tb_frame",
+        "tb_next",
     }
 )
 
@@ -166,39 +196,29 @@ FORBIDDEN_BUILTIN_CALLS: FrozenSet[str] = frozenset(
     }
 )
 
-_SCRUBBED_ENV_ALLOWLIST: Tuple[str, ...] = (
-    "PATH",
-    "PATHEXT",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "LOCALAPPDATA",
-    "USERPROFILE",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "VIRTUAL_ENV",
-    "CONDA_PREFIX",
+FORBIDDEN_BARE_NAMES: FrozenSet[str] = FORBIDDEN_BUILTIN_CALLS | frozenset(
+    {
+        "__builtins__",
+        "__loader__",
+        "__spec__",
+        "builtins",
+        "SystemExit",
+        "KeyboardInterrupt",
+        "BaseException",
+        "exit",
+        "quit",
+        "Formatter",
+    }
 )
 
-
-def _build_scrubbed_subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Builds a minimal subprocess environment stripped of host secrets and API tokens."""
-    env: Dict[str, str] = {}
-    for key in _SCRUBBED_ENV_ALLOWLIST:
-        val = os.environ.get(key)
-        if val is not None:
-            env[key] = val
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if extra:
-        env.update(extra)
-    return env
+FORBIDDEN_FORMATTER_ATTRS: FrozenSet[str] = frozenset(
+    {
+        "Formatter",
+        "vformat",
+        "get_field",
+        "get_value",
+    }
+)
 
 
 def sanitize_for_llm_prompt(
@@ -441,19 +461,24 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
             }
         )
 
-    # 2. Run external `ruff check` if installed
+    # 2. Run external `ruff check` if installed (Python module or standalone binary on PATH)
+    ruff_cmd_prefix: Optional[List[str]] = None
     if importlib.util.find_spec("ruff") is not None:
+        ruff_cmd_prefix = [sys.executable, "-m", "ruff"]
+    else:
+        ruff_bin = shutil.which("ruff")
+        if ruff_bin:
+            ruff_cmd_prefix = [ruff_bin]
+    if ruff_cmd_prefix is not None:
         engines_used.append("ruff")
-        creationflags = 0x08000000 if platform.system() == "Windows" else 0
+        creationflags = _WIN_CREATE_NO_WINDOW
         with tempfile.TemporaryDirectory(prefix="arxiv_lint_") as tmpdir:
             tmp_py = Path(tmpdir) / "generated_module.py"
             tmp_py.write_text(source_code, encoding="utf-8")
             try:
                 proc = subprocess.run(
                     [
-                        sys.executable,
-                        "-m",
-                        "ruff",
+                        *ruff_cmd_prefix,
                         "check",
                         "--output-format",
                         "json",
@@ -503,16 +528,147 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
     }
 
 
+_CONTAINER_PYTEST_OR_STDLIB_HARNESS = r'''
+import importlib.util
+import inspect
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import traceback
+import unittest
+from pathlib import Path
+
+test_file = Path(sys.argv[1]).resolve()
+result_file = Path(sys.argv[2])
+
+def _finish(executed, passed, exit_code, summary):
+    result_file.write_text(
+        json.dumps({
+            "pytest_executed": bool(executed),
+            "pytest_passed": bool(passed),
+            "exit_code": int(exit_code),
+            "summary": str(summary)[:240],
+        }),
+        encoding="utf-8",
+    )
+    sys.exit(0)
+
+if importlib.util.find_spec("pytest") is not None:
+    env = dict(os.environ)
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--no-header",
+            "-p",
+            "no:cacheprovider",
+            "--basetemp",
+            "basetemp",
+            str(test_file),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    summary = lines[-1] if lines else f"exit_code={proc.returncode}"
+    _finish(True, proc.returncode == 0, proc.returncode, summary)
+
+# Stdlib-only container fallback (e.g. python:3.12-slim): never escape back to host.
+try:
+    spec = importlib.util.spec_from_file_location("_arxiv_cand_tests", str(test_file))
+    if spec is None or spec.loader is None:
+        _finish(False, False, -2, "Failed to load candidate test module inside container.")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_arxiv_cand_tests"] = mod
+    spec.loader.exec_module(mod)
+except ModuleNotFoundError as exc:
+    _finish(False, False, -1, f"Fail-closed: container image lacks required module {exc.name!r} (pytest not installed).")
+except BaseException as exc:
+    _finish(True, False, 2, f"Import/collection error in container: {type(exc).__name__}: {str(exc)[:160]}")
+
+total_run = 0
+failed_msgs = []
+
+suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+if suite.countTestCases() > 0:
+    stream = io.StringIO()
+    res = unittest.TextTestRunner(stream=stream, verbosity=1).run(suite)
+    total_run += int(res.testsRun)
+    for tc, tb in list(res.failures) + list(res.errors):
+        tail = [ln.strip() for ln in tb.strip().splitlines() if ln.strip()]
+        failed_msgs.append(f"{tc.id()}: {tail[-1] if tail else 'failed'}")
+
+def _needs_required_args(fn):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            if p.default is inspect.Parameter.empty:
+                return True
+    return False
+
+for name, obj in list(vars(mod).items()):
+    if getattr(obj, "__module__", None) != mod.__name__:
+        continue
+    if name.startswith("test_") and callable(obj) and not isinstance(obj, type):
+        total_run += 1
+        if _needs_required_args(obj):
+            failed_msgs.append(f"{name}: requires fixture parameters (pytest not installed in container)")
+            continue
+        try:
+            obj()
+        except BaseException as exc:
+            tb_lines = [ln.strip() for ln in traceback.format_exception_only(type(exc), exc) if ln.strip()]
+            failed_msgs.append(f"{name}: {tb_lines[-1] if tb_lines else type(exc).__name__}")
+    elif name.startswith("Test") and isinstance(obj, type) and not issubclass(obj, unittest.TestCase):
+        for mname, mobj in list(vars(obj).items()):
+            if mname.startswith("test_") and callable(mobj):
+                total_run += 1
+                try:
+                    inst = obj()
+                    bound = getattr(inst, mname)
+                    if _needs_required_args(bound):
+                        failed_msgs.append(f"{name}.{mname}: requires fixture parameters (pytest not installed in container)")
+                        continue
+                    bound()
+                except BaseException as exc:
+                    tb_lines = [ln.strip() for ln in traceback.format_exception_only(type(exc), exc) if ln.strip()]
+                    failed_msgs.append(f"{name}.{mname}: {tb_lines[-1] if tb_lines else type(exc).__name__}")
+
+if total_run == 0:
+    _finish(False, False, 5, "No executable tests discovered inside container.")
+if failed_msgs:
+    _finish(True, False, 1, f"{len(failed_msgs)} failed, {total_run - len(failed_msgs)} passed (container stdlib): {failed_msgs[0]}")
+_finish(True, True, 0, f"{total_run} passed in container stdlib runner (pytest not installed)")
+'''
+
+
 def run_generated_code_pytest(
     source_code: str,
     arxiv_id: str = "custom",
     timeout_sec: int = 20,
     require_tests: bool = False,
+    container_runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes real `python -m pytest` in an isolated temporary directory directly against
     the generated Python module (with scrubbed env, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`,
-    and isolated `--basetemp`).
+    and isolated `--basetemp`). When `ARXIV_TO_CODE_CONTAINER_RUNNER` (or `container_runner`)
+    is configured, runs strictly inside that container (using `pytest` if installed in the
+    image, or a fail-closed stdlib `unittest`/`test_*` runner when absent — never falling
+    back to host execution of untrusted candidate code).
     """
     has_discoverable_tests = bool(
         re.search(r"^\s*def\s+test_", source_code, flags=re.MULTILINE)
@@ -534,6 +690,42 @@ def run_generated_code_pytest(
             "summary": "No pytest test_* functions or Test* classes declared in custom snippet.",
         }
 
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", arxiv_id or "custom")
+    effective_runner = resolve_container_runner(container_runner)
+    if effective_runner is not None:
+        test_rel = f"test_generated_{slug}.py"
+        result_rel = f"_pytest_result_{secrets.token_hex(8)}.json"
+        sbx = run_python_script_isolated(
+            _CONTAINER_PYTEST_OR_STDLIB_HARNESS,
+            args=(test_rel, result_rel),
+            files={test_rel: source_code},
+            timeout_sec=float(timeout_sec),
+            container_runner=effective_runner,
+            parse_last_json_line=False,
+            result_file_rel=result_rel,
+        )
+        if sbx.timed_out:
+            return {
+                "pytest_executed": True,
+                "pytest_passed": False,
+                "exit_code": -2,
+                "summary": f"pytest execution error: TimeoutExpired after {timeout_sec}s",
+            }
+        if isinstance(sbx.payload, dict) and "pytest_passed" in sbx.payload:
+            return {
+                "pytest_executed": bool(sbx.payload.get("pytest_executed", True)),
+                "pytest_passed": bool(sbx.payload.get("pytest_passed", False)),
+                "exit_code": int(sbx.payload.get("exit_code", 1)),
+                "summary": str(sbx.payload.get("summary", ""))[:240],
+            }
+        detail = (sbx.error or sbx.stderr or "No output").strip()
+        return {
+            "pytest_executed": True,
+            "pytest_passed": False,
+            "exit_code": int(sbx.exit_code if sbx.exit_code != 0 else -2),
+            "summary": f"pytest execution error: {detail[:180]}",
+        }
+
     if importlib.util.find_spec("pytest") is None:
         return {
             "pytest_executed": False,
@@ -546,7 +738,6 @@ def run_generated_code_pytest(
             ),
         }
 
-    slug = re.sub(r"[^A-Za-z0-9_]+", "_", arxiv_id or "custom")
     creationflags = _WIN_CREATE_NO_WINDOW
     env = _build_scrubbed_subprocess_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
 
@@ -597,25 +788,30 @@ def run_generated_code_pytest(
 
 
 def _builtin_ast_strict_type_check(source_code: str) -> Dict[str, Any]:
-    """Built-in AST strict type-annotation & assignment verifier when external mypy module is absent."""
+    """
+    Built-in AST annotation fallback when external `mypy` is absent.
+    Reports `mypy_executed: False` and `engine: "ast_annotation_fallback"` so callers
+    never mistake this check for a real `mypy --strict` execution.
+    """
     issues: List[Dict[str, Any]] = []
     try:
         tree = ast.parse(source_code)
     except SyntaxError as exc:
         return {
-            "mypy_executed": True,
+            "engine": "ast_annotation_fallback",
+            "mypy_executed": False,
             "mypy_passed": False,
             "issue_count": 1,
             "issues": [
                 {
-                    "engine": "mypy-ast",
+                    "engine": "ast_annotation_fallback",
                     "line": int(exc.lineno or 1),
                     "severity": "error",
                     "code": "syntax",
                     "message": str(exc),
                 }
             ],
-            "summary": "AST syntax error during strict type check",
+            "summary": "ast_annotation_fallback failed (syntax error; mypy not installed)",
         }
 
     _prim_map: Dict[str, Any] = {"int": int, "str": str, "float": (int, float), "bool": bool, "bytes": bytes}
@@ -636,7 +832,7 @@ def _builtin_ast_strict_type_check(source_code: str) -> Dict[str, Any]:
             if missing_args or node.returns is None:
                 issues.append(
                     {
-                        "engine": "mypy",
+                        "engine": "ast_annotation_fallback",
                         "line": int(getattr(node, "lineno", 1)),
                         "severity": "error",
                         "code": "no-untyped-def",
@@ -657,7 +853,7 @@ def _builtin_ast_strict_type_check(source_code: str) -> Dict[str, Any]:
                     actual_name = type(val).__name__
                     issues.append(
                         {
-                            "engine": "mypy",
+                            "engine": "ast_annotation_fallback",
                             "line": int(getattr(node, "lineno", 1)),
                             "severity": "error",
                             "code": "assignment",
@@ -667,11 +863,16 @@ def _builtin_ast_strict_type_check(source_code: str) -> Dict[str, Any]:
 
     passed = len(issues) == 0
     return {
-        "mypy_executed": True,
+        "engine": "ast_annotation_fallback",
+        "mypy_executed": False,
         "mypy_passed": passed,
         "issue_count": len(issues),
         "issues": issues[:20],
-        "summary": "mypy --strict passed (0 errors)" if passed else f"mypy --strict found {len(issues)} error(s)",
+        "summary": (
+            "ast_annotation_fallback passed (0 issues; mypy not installed)"
+            if passed
+            else f"ast_annotation_fallback found {len(issues)} issue(s) (mypy not installed)"
+        ),
     }
 
 
@@ -683,7 +884,14 @@ def run_mypy_type_checker(
     Executes strict static type checking (`python -m mypy --strict --ignore-missing-imports`)
     against generated Python code in an isolated temporary directory with scrubbed env.
     """
-    if importlib.util.find_spec("mypy") is None:
+    mypy_cmd_prefix: Optional[List[str]] = None
+    if importlib.util.find_spec("mypy") is not None:
+        mypy_cmd_prefix = [sys.executable, "-m", "mypy"]
+    else:
+        mypy_bin = shutil.which("mypy")
+        if mypy_bin:
+            mypy_cmd_prefix = [mypy_bin]
+    if mypy_cmd_prefix is None:
         return _builtin_ast_strict_type_check(source_code)
 
     creationflags = _WIN_CREATE_NO_WINDOW
@@ -695,9 +903,7 @@ def run_mypy_type_checker(
         try:
             proc = subprocess.run(
                 [
-                    sys.executable,
-                    "-m",
-                    "mypy",
+                    *mypy_cmd_prefix,
                     "--strict",
                     "--ignore-missing-imports",
                     "--no-error-summary",
@@ -744,6 +950,7 @@ def run_mypy_type_checker(
                     )
             passed = proc.returncode == 0 and len(issues) == 0
             return {
+                "engine": "mypy",
                 "mypy_executed": True,
                 "mypy_passed": passed,
                 "issue_count": len(issues),
@@ -775,6 +982,7 @@ import json
 import math
 import random
 import sys
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -783,6 +991,11 @@ seed = int(sys.argv[2])
 num_trials = int(sys.argv[3])
 bench_iters = int(sys.argv[4])
 require_props = sys.argv[5] == "1"
+result_out_path = Path(sys.argv[6])
+
+def _write_out_and_exit(payload, code=0):
+    result_out_path.write_text(json.dumps(payload), encoding="utf-8")
+    sys.exit(code)
 
 out = {
     "fuzz_executed": False,
@@ -805,14 +1018,14 @@ try:
     mod = importlib.util.module_from_spec(spec)
     sys.modules["arxiv_candidate_mod"] = mod
     spec.loader.exec_module(mod)
-except Exception as exc:
+except BaseException as exc:
     out["runtime_error"] = f"{type(exc).__name__}: {exc}"
     out["failures"].append({"property": "module_load", "detail": str(exc)[:200]})
-    print(json.dumps(out))
-    sys.exit(0)
+    _write_out_and_exit(out, 0)
 
-# Part A: Embedded Deterministic Benchmark (preserves nested tracemalloc accuracy)
+# Part A: Embedded Deterministic Benchmark (external timing & memory; ignores spoofed candidate dicts)
 bench_fn = getattr(mod, "run_deterministic_benchmark", None)
+detector_status = getattr(mod, "DETECTOR_STATUS", None)
 if callable(bench_fn):
     try:
         started_here = not tracemalloc.is_tracing()
@@ -820,28 +1033,33 @@ if callable(bench_fn):
             tracemalloc.start()
         else:
             tracemalloc.reset_peak()
+        t0 = time.perf_counter()
         res = bench_fn(iterations=bench_iters)
+        outer_us = ((time.perf_counter() - t0) * 1_000_000.0) / float(max(1, bench_iters))
         outer_peak_kib = 0.0
         if tracemalloc.is_tracing():
             _, peak_bytes = tracemalloc.get_traced_memory()
             outer_peak_kib = peak_bytes / 1024.0
             if started_here:
                 tracemalloc.stop()
-        tp = int(res.get("tests_passed", 0))
-        tt = int(res.get("tests_total", 7))
-        avg_us = float(res.get("avg_iteration_us", 1.0))
-        raw_peak = res.get("peak_memory_kib")
-        peak_kib = round(float(raw_peak) if (raw_peak is not None and float(raw_peak) > 0.0) else outer_peak_kib, 3)
-        correctness_pts = 45.0 * (tp / max(1, tt))
+        if not isinstance(res, dict):
+            raise TypeError("run_deterministic_benchmark must return a dict")
+        tt = int(res.get("tests_total", 0))
+        tp = max(0, min(tt, int(res.get("tests_passed", 0)))) if tt > 0 else 0
+        if tt <= 0:
+            out["runtime_error"] = "run_deterministic_benchmark reported tests_total <= 0"
+        avg_us = max(0.0, outer_us)
+        peak_kib = round(max(0.0, outer_peak_kib), 3)
+        correctness_pts = (45.0 * (tp / float(tt))) if tt > 0 else 0.0
         speed_pts = round(25.0 / (1.0 + math.log1p(max(0.0, avg_us / 4.0))), 2)
         mem_pts = round(20.0 / (1.0 + math.log1p(max(0.0, peak_kib / 2.5))), 2)
-        inv_pts = 10.0 if bool(res.get("all_invariants_satisfied", tp == tt and tt > 0)) else 4.0
+        inv_pts = 10.0 if (tt > 0 and tp == tt and bool(res.get("all_invariants_satisfied", True))) else 4.0
         out["runtime_tests_passed"] = tp
         out["runtime_tests_total"] = tt
         out["execution_time_us"] = round(avg_us, 3)
         out["peak_memory_kib"] = peak_kib
-        out["runtime_fitness_score"] = round(min(100.0, correctness_pts + speed_pts + mem_pts + inv_pts), 2)
-    except Exception as exc:
+        out["runtime_fitness_score"] = round(min(100.0, correctness_pts + speed_pts + mem_pts + inv_pts), 2) if tt > 0 else 0.0
+    except BaseException as exc:
         if tracemalloc.is_tracing():
             tracemalloc.stop()
         out["runtime_error"] = f"{type(exc).__name__}: {exc}"
@@ -880,7 +1098,7 @@ if scope_cls is not None and hasattr(scope_cls, "meet") and num_trials > 0:
 
     for trial in range(num_trials):
         s1, s2, s3 = _rand_scope(), _rand_scope(), _rand_scope()
-        props += 5
+        props += 6
         if s1.meet(s1) != s1:
             failures.append({"property": "semilattice_idempotence", "detail": f"Trial {trial}: S meet S != S"})
             break
@@ -903,54 +1121,87 @@ if scope_cls is not None and hasattr(scope_cls, "meet") and num_trials > 0:
             break
 
 if callable(scan_fn) and num_trials > 0:
-    adv_corpora = ["", "\x00\x01\x02", "/" * 64 + "|" * 64 + ";" * 32, "Unicode \u202e\u0301 \U0001f680 safe payload", "UPPERCASE_ONLY_TEXT"]
-    adv_alphas = [0.0, -0.05, 1e-9, 0.01, 0.5, 2.0]
-    adv_wealths = [0.0, -5.0, 1.0, 1e6, float("nan"), float("inf")]
-
-    for trial in range(num_trials):
-        corpus = adv_corpora[trial] if trial < len(adv_corpora) else "".join(rng.choices("abcxyz/|;0123 \t\n", k=rng.randint(0, 120)))
-        alpha_v = adv_alphas[trial % len(adv_alphas)]
-        wealth_v = adv_wealths[trial % len(adv_wealths)]
-        tok_a = f"fuzz_ind_a_{trial}_{rng.randint(10, 99)}"
-        tok_b = f"fuzz_ind_b_{trial}_{rng.randint(10, 99)}"
-        ind_a = (tok_a, f"other_a_{trial}")
-        ind_b = (tok_b, f"other_b_{trial}")
-        props += 3
+    if detector_status == "no_detector_implemented":
+        props += 1
         try:
-            m1, nc1, w1, t1 = scan_fn(corpus, ind_a, wealth_v, alpha_v)
-            if not isinstance(m1, tuple) or not isinstance(t1, bool):
-                failures.append({"property": "scan_return_types", "detail": f"Trial {trial}: invalid return types"})
-                break
-            if not (math.isfinite(nc1) and 0.0 <= nc1 <= 1.0 and math.isfinite(w1)):
-                failures.append({"property": "scan_finite_bounds", "detail": f"Trial {trial}: non-finite/out-of-range nc={nc1}, w={w1}"})
-                break
-            injected = f"{corpus} {tok_b.upper()} tail"
-            ma, _, _, ta = scan_fn(injected, ind_a, 1.0, 0.01)
-            mb, _, _, tb = scan_fn(injected, ind_b, 1.0, 0.01)
-            if ta or len(ma) != 0 or (not tb) or tok_b not in mb:
-                failures.append({"property": "scan_soundness_and_cache_isolation", "detail": f"Trial {trial}: cache collision or missed indicator (ta={ta}, tb={tb}, mb={mb})"})
-                break
+            scan_fn("probe", (), 1.0, 0.01)
+            failures.append({"property": "no_detector_raises_not_implemented", "detail": "Module declared no_detector_implemented but scan_and_score_payload did not raise NotImplementedError"})
+        except NotImplementedError:
+            pass
         except Exception as exc:
-            failures.append({"property": "scan_no_crash", "detail": f"Trial {trial} (alpha={alpha_v}, wealth={wealth_v}): {type(exc).__name__}: {exc}"})
-            break
+            failures.append({"property": "no_detector_unexpected_exception", "detail": f"{type(exc).__name__}: {exc}"})
+    else:
+        adv_corpora = ["", "\x00\x01\x02", "/" * 64 + "|" * 64 + ";" * 32, "Unicode \u202e\u0301 \U0001f680 safe payload", "UPPERCASE_ONLY_TEXT"]
+        adv_alphas = [0.0, -0.05, 1e-9, 0.01, 0.5, 2.0]
+        adv_wealths = [0.0, -5.0, 1.0, 1e6, float("nan"), float("inf")]
+
+        for trial in range(num_trials):
+            corpus = adv_corpora[trial] if trial < len(adv_corpora) else "".join(rng.choices("abcxyz/|;0123 \t\n", k=rng.randint(0, 120)))
+            alpha_v = adv_alphas[trial % len(adv_alphas)]
+            wealth_v = adv_wealths[trial % len(adv_wealths)]
+            tok_a = f"fuzz_ind_a_{trial}_{rng.randint(10, 99)}"
+            tok_b = f"fuzz_ind_b_{trial}_{rng.randint(10, 99)}"
+            ind_a = (tok_a, f"other_a_{trial}")
+            ind_b = (tok_b, f"other_b_{trial}")
+            props += 3
+            try:
+                m1, nc1, w1, t1 = scan_fn(corpus, ind_a, wealth_v, alpha_v)
+                if not isinstance(m1, tuple) or not isinstance(t1, bool):
+                    failures.append({"property": "scan_return_types", "detail": f"Trial {trial}: invalid return types"})
+                    break
+                if not (math.isfinite(nc1) and 0.0 <= nc1 <= 1.0 and math.isfinite(w1)):
+                    failures.append({"property": "scan_finite_bounds", "detail": f"Trial {trial}: non-finite/out-of-range nc={nc1}, w={w1}"})
+                    break
+                injected = f"{corpus} {tok_b.upper()} tail"
+                ma, _, _, ta = scan_fn(injected, ind_a, 1.0, 0.01)
+                mb, _, _, tb = scan_fn(injected, ind_b, 1.0, 0.01)
+                if ta or len(ma) != 0 or (not tb) or tok_b not in mb:
+                    failures.append({"property": "scan_soundness_and_cache_isolation", "detail": f"Trial {trial}: cache collision or missed indicator (ta={ta}, tb={tb}, mb={mb})"})
+                    break
+            except Exception as exc:
+                failures.append({"property": "scan_no_crash", "detail": f"Trial {trial} (alpha={alpha_v}, wealth={wealth_v}): {type(exc).__name__}: {exc}"})
+                break
 
 if engine_cls is not None and scope_cls is not None and num_trials > 0:
-    eng = engine_cls(
-        signing_key=b"fuzz-hmac-key-32-bytes-strict!!",
-        allowed_actions=["read_public", "compile_workspace", "read_sensitive", "external_transmit"],
-    )
+    eng_sig = inspect.signature(engine_cls.__init__)
+    eng_kwargs = {
+        "signing_key": b"fuzz-hmac-key-32-bytes-strict!!",
+        "allowed_actions": ["read_public", "compile_workspace", "read_sensitive", "external_transmit"],
+        "allowed_resources": ["default_resource", "repo_a", "repo_b"],
+        "allowed_domains": ["default", "engineering"],
+    }
+    if "fail_closed_without_detector" in eng_sig.parameters:
+        eng_kwargs["fail_closed_without_detector"] = False
+    eng = engine_cls(**{k: v for k, v in eng_kwargs.items() if k in eng_sig.parameters})
     seal_sig = inspect.signature(eng.issue_envelope_seal)
+    eval_sig = inspect.signature(eng.evaluate_action)
     binds_resource = "resource" in seal_sig.parameters
+    binds_dest = ("destination_url" in seal_sig.parameters) and ("destination_url" in eval_sig.parameters)
+
+    def _seal(actor, sess, act, payload="benign test text", resource="default_resource", domain="default", nonce=None, destination_url=None):
+        kw = {}
+        if "resource" in seal_sig.parameters:
+            kw["resource"] = resource
+        if "domain" in seal_sig.parameters:
+            kw["domain"] = domain
+        if "payload_corpus" in seal_sig.parameters:
+            kw["payload_corpus"] = payload
+        if "approval_nonce" in seal_sig.parameters:
+            kw["approval_nonce"] = nonce
+        if "destination_url" in seal_sig.parameters and destination_url is not None:
+            kw["destination_url"] = destination_url
+        return eng.issue_envelope_seal(actor, sess, act, **kw)
+
     for trial in range(min(15, num_trials)):
         actor, sess, act = f"actor-{trial}", f"sess-fuzz-{trial}", "read_public"
-        seal = eng.issue_envelope_seal(actor, sess, act)
+        nonce = f"fuzz-nonce-{trial}"
+        seal = _seal(actor, sess, act, payload="benign test text", nonce=nonce)
         forged = ("0" if seal[0] != "0" else "f") + seal[1:]
         props += 2
-        v_forged = eng.evaluate_action(actor, sess, act, "benign test text", forged)
+        v_forged = eng.evaluate_action(actor, sess, act, "benign test text", forged, approval_nonce=nonce)
         if v_forged.allowed or v_forged.session_lineage_verified:
             failures.append({"property": "hmac_bitflip_reject", "detail": f"Trial {trial}: forged HMAC seal was allowed!"})
             break
-        nonce = f"fuzz-nonce-{trial}"
         v1 = eng.evaluate_action(actor, sess, act, "benign test text", seal, approval_nonce=nonce)
         v2 = eng.evaluate_action(actor, sess, act, "benign test text", seal, approval_nonce=nonce)
         if not v1.allowed or v2.allowed:
@@ -958,10 +1209,17 @@ if engine_cls is not None and scope_cls is not None and num_trials > 0:
             break
         if binds_resource:
             props += 1
-            seal_r1 = eng.issue_envelope_seal(actor, sess, act, resource="repo_a", domain="engineering")
+            seal_r1 = _seal(actor, sess, act, payload="benign test text", resource="repo_a", domain="engineering")
             v_cross = eng.evaluate_action(actor, sess, act, "benign test text", seal_r1, resource="repo_b", domain="engineering")
             if v_cross.allowed or v_cross.session_lineage_verified:
                 failures.append({"property": "hmac_resource_binding", "detail": f"Trial {trial}: cross-resource seal replay succeeded"})
+                break
+        if binds_dest:
+            props += 1
+            seal_d1 = _seal(actor, sess, act, payload="benign test text", destination_url="https://a.example/x")
+            v_cross_d = eng.evaluate_action(actor, sess, act, "benign test text", seal_d1, destination_url="https://b.example/y")
+            if v_cross_d.allowed or v_cross_d.session_lineage_verified:
+                failures.append({"property": "hmac_destination_url_binding", "detail": f"Trial {trial}: cross-destination seal replay succeeded"})
                 break
 
 if require_props and num_trials > 0 and props == 0:
@@ -972,7 +1230,7 @@ out["fuzz_passed"] = len(failures) == 0
 out["trials_run"] = num_trials
 out["properties_checked"] = props
 out["failures"] = failures
-print(json.dumps(out))
+result_out_path.write_text(json.dumps(out), encoding="utf-8")
 '''
 
 
@@ -983,11 +1241,13 @@ def run_property_based_fuzzing_and_benchmark(
     benchmark_iterations: int = 40,
     timeout_sec: int = 20,
     require_properties: bool = False,
+    container_runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes randomized property-based fuzzing (310+ properties) and embedded
-    benchmark verification inside an isolated child Python process with a
-    secret-scrubbed environment (never using in-process `exec()`).
+    benchmark verification inside an isolated child Python process (or configured
+    `ARXIV_TO_CODE_CONTAINER_RUNNER` container) with a secret-scrubbed environment
+    (never using in-process `exec()`).
     """
     try:
         compile(source_code, "<fuzz_target>", "exec")
@@ -1007,63 +1267,54 @@ def run_property_based_fuzzing_and_benchmark(
         }
 
     must_have_props = require_properties or ("ARXIV_RULE_ID" in source_code) or ("DelegationScope" in source_code)
-    creationflags = _WIN_CREATE_NO_WINDOW
-    with tempfile.TemporaryDirectory(prefix="arxiv_fuzz_") as tmpdir:
-        tmp_root = Path(tmpdir)
-        cand_file = tmp_root / "candidate_module.py"
-        runner_file = tmp_root / "fuzz_runner.py"
-        cand_file.write_text(source_code, encoding="utf-8")
-        runner_file.write_text(_SUBPROCESS_FUZZ_AND_BENCH_HARNESS, encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(runner_file),
-                    str(cand_file),
-                    str(seed),
-                    str(num_trials),
-                    str(benchmark_iterations),
-                    "1" if must_have_props else "0",
-                ],
-                cwd=str(tmp_root),
-                env=_build_scrubbed_subprocess_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                creationflags=creationflags,
-            )
-            stdout_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-            if stdout_lines:
-                return json.loads(stdout_lines[-1])
-            return {
-                "fuzz_executed": False,
-                "fuzz_passed": False,
-                "trials_run": 0,
-                "properties_checked": 0,
-                "failures": [{"property": "subprocess_empty", "detail": (proc.stderr or "No output")[:200]}],
-                "runtime_tests_passed": 0,
-                "runtime_tests_total": 7,
-                "runtime_fitness_score": 0.0,
-                "execution_time_us": 0.0,
-                "peak_memory_kib": 0.0,
-                "runtime_error": (proc.stderr or "Subprocess returned empty output")[:200],
-            }
-        except Exception as exc:
-            return {
-                "fuzz_executed": False,
-                "fuzz_passed": False,
-                "trials_run": 0,
-                "properties_checked": 0,
-                "failures": [{"property": "subprocess_error", "detail": f"{type(exc).__name__}: {str(exc)[:180]}"}],
-                "runtime_tests_passed": 0,
-                "runtime_tests_total": 7,
-                "runtime_fitness_score": 0.0,
-                "execution_time_us": 0.0,
-                "peak_memory_kib": 0.0,
-                "runtime_error": f"{type(exc).__name__}: {str(exc)[:180]}",
-            }
+    result_rel = f"_fuzz_result_{secrets.token_hex(8)}.json"
+    sbx = run_python_script_isolated(
+        _SUBPROCESS_FUZZ_AND_BENCH_HARNESS,
+        args=(
+            "candidate_module.py",
+            str(seed),
+            str(num_trials),
+            str(benchmark_iterations),
+            "1" if must_have_props else "0",
+            result_rel,
+        ),
+        files={"candidate_module.py": source_code},
+        timeout_sec=float(timeout_sec),
+        container_runner=container_runner,
+        parse_last_json_line=False,
+        result_file_rel=result_rel,
+    )
+    if sbx.timed_out:
+        detail = f"TimeoutExpired: after {timeout_sec}s"
+        return {
+            "fuzz_executed": False,
+            "fuzz_passed": False,
+            "trials_run": 0,
+            "properties_checked": 0,
+            "failures": [{"property": "subprocess_error", "detail": detail}],
+            "runtime_tests_passed": 0,
+            "runtime_tests_total": 7,
+            "runtime_fitness_score": 0.0,
+            "execution_time_us": 0.0,
+            "peak_memory_kib": 0.0,
+            "runtime_error": detail,
+        }
+    if sbx.exit_code == 0 and isinstance(sbx.payload, dict):
+        return sbx.payload
+    detail = (sbx.stderr or sbx.error or "No output").strip()
+    return {
+        "fuzz_executed": False,
+        "fuzz_passed": False,
+        "trials_run": 0,
+        "properties_checked": 0,
+        "failures": [{"property": "subprocess_empty", "detail": detail[:200]}],
+        "runtime_tests_passed": 0,
+        "runtime_tests_total": 7,
+        "runtime_fitness_score": 0.0,
+        "execution_time_us": 0.0,
+        "peak_memory_kib": 0.0,
+        "runtime_error": detail[:200] if detail else "Subprocess returned empty output",
+    }
 
 
 def run_property_based_fuzzing(
@@ -1106,12 +1357,34 @@ def _resolve_dotted_name(node: ast.AST, alias_map: Dict[str, str]) -> Optional[s
     return ".".join(reversed(parts))
 
 
-def _analyze_ast_security(tree: ast.AST) -> Tuple[List[str], bool, bool, List[str]]:
+def _format_string_has_traversal(fmt: str) -> bool:
+    try:
+        for _, field_name, format_spec, _ in string.Formatter().parse(fmt):
+            if field_name and ("." in field_name or "[" in field_name):
+                return True
+            if format_spec and ("{" in format_spec):
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _analyze_ast_security(
+    tree: ast.AST,
+    *,
+    extra_allowed_imports: FrozenSet[str] = frozenset(),
+) -> Tuple[List[str], bool, bool, List[str]]:
     """
-    Hardened AST security analyzer with import allowlist, alias & `from ... import`
+    Defense-in-depth AST security analyzer with import allowlist, alias & `from ... import`
     resolution, chained-attribute call resolution (e.g. `urllib.request.urlopen`),
-    forbidden builtin blocking, and dunder reflection escape blocking.
+    forbidden builtin blocking, frame/traceback/dunder reflection blocking, and
+    `str.format` / `str.format_map` traversal blocking.
+
+    IMPORTANT: AST filtering is NOT a security sandbox. Untrusted code must be executed
+    inside an OS-level containment boundary (container / seccomp / AppContainer).
+    `DANGEROUS_IMPORT_ROOTS` are always rejected even if passed in `extra_allowed_imports`.
     """
+    allowed_imports = (ALLOWED_GENERATED_IMPORTS | extra_allowed_imports) - DANGEROUS_IMPORT_ROOTS
     dangerous_calls_found: List[str] = []
     mock_indicators_found: List[str] = []
     constant_time_hmac_used = False
@@ -1124,14 +1397,14 @@ def _analyze_ast_security(tree: ast.AST) -> Tuple[List[str], bool, bool, List[st
                 root = alias.name.split(".")[0]
                 bound = alias.asname or root
                 alias_map[bound] = alias.name if alias.asname else root
-                if root in DANGEROUS_IMPORT_ROOTS or root not in ALLOWED_GENERATED_IMPORTS:
+                if root in DANGEROUS_IMPORT_ROOTS or root not in allowed_imports:
                     dangerous_calls_found.append(f"import:{alias.name}")
         elif isinstance(node, ast.ImportFrom):
             mod_name = node.module or ""
             root = mod_name.split(".")[0]
             if node.level and node.level > 0:
                 dangerous_calls_found.append(f"import:{'.' * node.level}{mod_name}")
-            elif root and (root in DANGEROUS_IMPORT_ROOTS or root not in ALLOWED_GENERATED_IMPORTS):
+            elif root and (root in DANGEROUS_IMPORT_ROOTS or root not in allowed_imports):
                 dangerous_calls_found.append(f"import:{mod_name}")
             for alias in node.names:
                 if alias.name == "*":
@@ -1142,12 +1415,25 @@ def _analyze_ast_security(tree: ast.AST) -> Tuple[List[str], bool, bool, List[st
                 alias_map[bound] = f"{mod_name}.{alias.name}" if mod_name else alias.name
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in FORBIDDEN_BARE_NAMES:
+            dangerous_calls_found.append(f"name:{node.id}")
         if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_DUNDER_ATTRS:
             dangerous_calls_found.append(f"dunder:{node.attr}")
+        if isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_FORMATTER_ATTRS:
+            dangerous_calls_found.append(f"attr:{node.attr}")
 
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and node.func.attr == "compare_digest":
                 constant_time_hmac_used = True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "format_map":
+                dangerous_calls_found.append("attr_call:format_map")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+                recv = node.func.value
+                if isinstance(recv, ast.Constant) and isinstance(recv.value, str):
+                    if _format_string_has_traversal(recv.value):
+                        dangerous_calls_found.append("attr_call:format_traversal")
+                else:
+                    dangerous_calls_found.append("attr_call:format_dynamic")
             resolved = _resolve_dotted_name(node.func, alias_map)
             if resolved:
                 parts = resolved.split(".")
@@ -1446,7 +1732,7 @@ def run_deterministic_code_verification(
         score += 10.0
     if linter_passed:
         score += 10.0
-    if mypy_passed:
+    if mypy_passed and bool(mypy_report.get("mypy_executed", False)):
         score += 10.0
     if fuzz_passed:
         score += 10.0
@@ -1475,6 +1761,7 @@ def run_deterministic_code_verification(
         "linter_issue_count": linter_report["issue_count"],
         "linter_issues": linter_report["issues"],
         "mypy_executed": bool(mypy_report["mypy_executed"]),
+        "mypy_engine": str(mypy_report.get("engine", "mypy" if mypy_report.get("mypy_executed") else "skipped")),
         "mypy_passed": mypy_passed,
         "mypy_issue_count": int(mypy_report["issue_count"]),
         "mypy_issues": mypy_report["issues"],
@@ -1688,25 +1975,30 @@ def _invoke_ollama_llm_judge(
     Returns `(parsed_dict_or_None, status_code, raw_excerpt)`.
     """
     clean_model = sanitize_model_tag(model_tag)
-    is_reasoning_model = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
+    is_reasoning_model = any(
+        k in clean_model.lower()
+        for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+    )
     opener = build_no_proxy_opener()
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "ArxivToCode-LLMVerifier/1.0",
     }
 
+    use_json_format = not any(k in clean_model.lower() for k in ("gemma-4", "gemma4"))
     gen_url = f"{endpoint.rstrip('/')}/api/generate"
     gen_body_obj: Dict[str, Any] = {
         "model": clean_model,
         "prompt": prompt,
         "stream": False,
-        "format": "json",
         "options": {
             "temperature": 0.1,
             "num_predict": 1000 if is_reasoning_model else 700,
             "num_ctx": 8192,
         },
     }
+    if use_json_format:
+        gen_body_obj["format"] = "json"
     if is_reasoning_model:
         # Disable multi-thousand-token hidden reasoning when strict JSON output is requested (Ollama >= 0.9)
         gen_body_obj["think"] = False
@@ -1727,15 +2019,15 @@ def _invoke_ollama_llm_judge(
         if exc.code == 400:
             # Try /api/chat fallback for chat-only Ollama templates (and without `think` for older Ollama)
             chat_url = f"{endpoint.rstrip('/')}/api/chat"
-            chat_payload = json.dumps(
-                {
-                    "model": clean_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "format": "json",
-                    "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
-                }
-            ).encode("utf-8")
+            chat_body_obj: Dict[str, Any] = {
+                "model": clean_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
+            }
+            if use_json_format:
+                chat_body_obj["format"] = "json"
+            chat_payload = json.dumps(chat_body_obj).encode("utf-8")
             try:
                 chat_req = urllib.request.Request(chat_url, data=chat_payload, method="POST", headers=headers)
                 with opener.open(chat_req, timeout=timeout_sec) as resp:
@@ -1802,6 +2094,39 @@ def _invoke_gemini_llm_judge(
             return parsed, "llm_verified", raw_text[:400]
     except Exception as exc:
         return None, f"gemini_error_fallback:{type(exc).__name__}", ""
+
+
+def evaluate_deterministic_hard_fail(
+    det_checks: Dict[str, Any],
+    *,
+    require_mypy_executed: bool = False,
+) -> bool:
+    """
+    Single shared Layer-1 fail-closed hard-fail predicate used by both
+    `llm_verifier.py` and `panel_verifier.py`.
+    """
+    tests_total = int(det_checks.get("runtime_tests_total", 0))
+    tests_passed = int(det_checks.get("runtime_tests_passed", 0))
+    mypy_executed = bool(det_checks.get("mypy_executed", False))
+    mypy_passed = bool(det_checks.get("mypy_passed", True))
+    if require_mypy_executed and not mypy_executed:
+        return True
+    if not mypy_passed:
+        return True
+    return bool(
+        (not det_checks.get("ast_syntax_valid", False))
+        or (not det_checks.get("zero_dangerous_calls", False))
+        or (not det_checks.get("linter_passed", False))
+        or (not det_checks.get("fuzz_passed", True))
+        or (not det_checks.get("pytest_passed", True))
+        or (not det_checks.get("formal_papers_passed", True))
+        or (not det_checks.get("zero_mock_single_token_indicators", False))
+        or (not det_checks.get("constant_time_hmac_used", False))
+        or (not det_checks.get("meet_semilattice_present", False))
+        or (det_checks.get("runtime_error") is not None)
+        or (tests_total <= 0)
+        or (tests_passed < tests_total)
+    )
 
 
 def verify_generated_python_code(
@@ -2005,16 +2330,7 @@ def verify_generated_python_code(
     )
 
     # Fail-Closed Verdict Reconciliation
-    det_hard_fail = (
-        (not det_checks["ast_syntax_valid"])
-        or (not det_checks["zero_dangerous_calls"])
-        or (not det_checks.get("mypy_passed", True))
-        or (not det_checks.get("fuzz_passed", True))
-        or (not det_checks.get("pytest_passed", True))
-        or (not det_checks.get("formal_papers_passed", True))
-        or (det_checks["runtime_error"] is not None)
-        or (det_checks["runtime_tests_passed"] < det_checks["runtime_tests_total"])
-    )
+    det_hard_fail = evaluate_deterministic_hard_fail(det_checks)
     det_score = float(det_checks["deterministic_score"])
 
     if llm_verified:

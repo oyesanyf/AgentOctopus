@@ -773,10 +773,14 @@ def run_model_panel_verification(
             "model": clean_judge,
             "prompt": judge_prompt,
             "stream": False,
-            "format": "json",
             "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
         }
-        if any(k in clean_judge.lower() for k in ("deepseek-r1", "qwq", "glm-4.7")):
+        if not any(k in clean_judge.lower() for k in ("gemma-4", "gemma4")):
+            judge_body_obj["format"] = "json"
+        if any(
+            k in clean_judge.lower()
+            for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+        ):
             judge_body_obj["think"] = False
         judge_body = json.dumps(judge_body_obj).encode("utf-8")
         try:
@@ -823,15 +827,8 @@ def run_model_panel_verification(
         dict.fromkeys(f["recommendation"] for f in combined_findings if f.get("recommendation"))
     )
 
-    det_hard_fail = (
-        (not det_checks["ast_syntax_valid"])
-        or (not det_checks["zero_dangerous_calls"])
-        or (not det_checks.get("mypy_passed", True))
-        or (not det_checks.get("fuzz_passed", True))
-        or (not det_checks.get("pytest_passed", True))
-        or (det_checks["runtime_error"] is not None)
-        or (det_checks["runtime_tests_passed"] < det_checks["runtime_tests_total"])
-    )
+    from .llm_verifier import evaluate_deterministic_hard_fail
+    det_hard_fail = evaluate_deterministic_hard_fail(det_checks)
     det_score = float(det_checks["deterministic_score"])
 
     llm_verified = len(succeeded_panelists) > 0

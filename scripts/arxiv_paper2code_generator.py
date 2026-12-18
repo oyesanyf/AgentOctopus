@@ -60,6 +60,7 @@ def validate_paper_with_formal_papers(
             verify_generated_code_with_formal_papers,
         )
         from arxiv_to_code.python_code_generator import synthesize_production_python_code
+        from arxiv_to_code.spec_extractor import extract_paper_specification
     except Exception as exc:
         return {"available": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
@@ -69,14 +70,24 @@ def validate_paper_with_formal_papers(
     hub = FormalPapersHubIndex(fp_root if fp_root.is_dir() else None)
     route = registry.route_paper(clean_id)
     grounding = hub.ground_mathematical_extractions(clean_id, extractions)
+    spec = extract_paper_specification(paper, fetch_full_text=False)
     result: Dict[str, Any] = {
         "available": True,
         "formal_papers_hub_present": hub.available,
         "period_route": route,
         "hub_grounding": grounding,
+        "paper_specification": {
+            "paper_role": spec.paper_role,
+            "provenance_label": spec.provenance_label,
+            "implementability": spec.implementability,
+            "algorithm_steps_count": len(spec.algorithm_steps),
+            "missing_information_count": len(spec.missing_information),
+            "candidate_controls": list(spec.candidate_controls),
+        },
     }
     if verify_lean:
-        py_bundle = synthesize_production_python_code(paper, extractions)
+        py_bundle = synthesize_production_python_code(paper, extractions, spec=spec)
+        result["detector_status"] = py_bundle.get("detector_status")
         result["lean_companion_verification"] = verify_generated_code_with_formal_papers(
             source_code=py_bundle["production_python_code"],
             arxiv_id=clean_id,

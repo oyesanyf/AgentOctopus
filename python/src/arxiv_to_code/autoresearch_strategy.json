@@ -10,20 +10,7 @@
     "code_repo_bonus": 20.0,
     "min_specific_vectors_for_novelty": 1
   },
-  "grounding_patterns": [
-    {
-      "pattern": "evasion",
-      "extraction_class": "breakout_vector",
-      "boundary": "Guardrail & Detection Evasion",
-      "severity_weight": 24.0,
-      "severity_label": "HIGH",
-      "target_crate_enhancement": "conformal_guardrail & crates/osoosi-behavioral",
-      "indicator_tokens": [
-        "guardrail_evasion_probe",
-        "adaptive_evasion_sequence"
-      ]
-    }
-  ],
+  "grounding_patterns": [],
   "synthesis_priors": {
     "default_alpha": 0.01,
     "default_threshold_tau": 0.3,

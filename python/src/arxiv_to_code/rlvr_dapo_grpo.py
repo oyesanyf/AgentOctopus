@@ -140,6 +140,7 @@ def compute_verifiable_code_reward(
     config: Optional[DAPOConfig] = None,
     *,
     seed_contract: Optional[Dict[str, Any]] = None,
+    cand_det: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, bool, Dict[str, Any]]:
     """
     Computes a strictly verifiable RLVR reward from deterministic oracles:
@@ -167,12 +168,17 @@ def compute_verifiable_code_reward(
     structural_ok = True
     structural_issues: List[str] = []
     if seed_contract is not None and src.strip():
-        cand_det = {
-            "runtime_tests_total": int(node.metrics.tests_total),
-            "pytest_executed": bool(node.metrics.tests_total > 0),
-            "fuzz_properties_checked": int(seed_contract.get("min_fuzz_properties", 0)),
-        }
-        structural_ok, structural_issues = check_structural_preservation(seed_contract, src, cand_det)
+        # Pass real verifier dict when supplied; NEVER fabricate pytest_executed or fuzz_properties_checked
+        effective_det: Dict[str, Any] = (
+            dict(cand_det)
+            if cand_det is not None
+            else {
+                "runtime_tests_total": int(node.metrics.tests_total),
+                "pytest_executed": False,
+                "fuzz_properties_checked": 0,
+            }
+        )
+        structural_ok, structural_issues = check_structural_preservation(seed_contract, src, effective_det)
 
     if not ast_safe or not structural_ok:
         return (
@@ -188,11 +194,16 @@ def compute_verifiable_code_reward(
         )
 
     m = node.metrics
-    tests_total = max(1, int(m.tests_total))
-    pass_ratio = max(0.0, min(1.0, float(m.tests_passed) / float(tests_total)))
+    raw_tests_total = int(m.tests_total)
+    tests_total = max(1, raw_tests_total)
+    pass_ratio = (
+        max(0.0, min(1.0, float(m.tests_passed) / float(raw_tests_total)))
+        if raw_tests_total > 0
+        else 0.0
+    )
     overlong_pen = compute_soft_overlong_penalty(len(node.evolve_block_code or src), cfg)
 
-    if m.error is not None or m.tests_passed < m.tests_total:
+    if m.error is not None or raw_tests_total <= 0 or m.tests_passed < raw_tests_total:
         raw_reward = -0.35 + 0.25 * pass_ratio - overlong_pen
         reward = max(-0.85, min(0.0, raw_reward))
         return (
@@ -202,8 +213,8 @@ def compute_verifiable_code_reward(
                 "ast_safe": True,
                 "structural_ok": True,
                 "tests_passed": int(m.tests_passed),
-                "tests_total": tests_total,
-                "error": str(m.error or "unit_test_failure")[:120],
+                "tests_total": raw_tests_total,
+                "error": str(m.error or ("zero_tests_executed" if raw_tests_total <= 0 else "unit_test_failure"))[:120],
                 "overlong_penalty": overlong_pen,
             },
         )
@@ -350,6 +361,9 @@ def compute_dapo_surrogate_loss(
 def build_rlvr_groups_from_worlds(
     worlds: Sequence[DiscoveryTree],
     config: Optional[DAPOConfig] = None,
+    *,
+    baseline_det_by_world: Optional[Dict[str, Dict[str, Any]]] = None,
+    candidate_det_by_node: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[RLVRGroup], Dict[str, Any]]:
     """
     Converts recorded Dream-RSI `DiscoveryTree` rollouts into DAPO / Dr. GRPO
@@ -362,8 +376,9 @@ def build_rlvr_groups_from_worlds(
 
     for world in worlds:
         root_node = world.nodes.get(world.root_id)
+        base_det = (baseline_det_by_world or {}).get(world.tree_id)
         seed_contract = (
-            extract_structural_contract(root_node.source_code)
+            extract_structural_contract(root_node.source_code, baseline_det=base_det)
             if root_node is not None and root_node.source_code
             else None
         )
@@ -382,11 +397,15 @@ def build_rlvr_groups_from_worlds(
             )
             trajs: List[RLVRTrajectory] = []
             for child in children:
+                node_det = (candidate_det_by_node or {}).get(f"{world.tree_id}:{child.node_id}") or (
+                    (candidate_det_by_node or {}).get(child.node_id)
+                )
                 rw, quar, breakdown = compute_verifiable_code_reward(
                     child,
                     seed_fitness=world.seed_fitness,
                     config=cfg,
                     seed_contract=seed_contract,
+                    cand_det=node_det,
                 )
                 if quar:
                     quarantined_total += 1

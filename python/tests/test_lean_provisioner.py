@@ -74,6 +74,7 @@ def test_ensure_lean_installed_opt_out_and_ps1_non_modify_path(tmp_path: Path, m
     disabled_res = ensure_lean_installed(auto_install=True, elan_home=empty_home)
     assert disabled_res["action"] == "manual_install_required"
     monkeypatch.delenv("ARXIV_TO_CODE_DISABLE_LEAN_AUTOPROVISION", raising=False)
+    monkeypatch.delenv("ARXIV_TO_CODE_DISABLE_AUTOPROVISION", raising=False)
 
     captured_cmds: List[List[str]] = []
 
@@ -156,7 +157,7 @@ def test_hydrate_formal_papers_cache_low_ram_guard_and_bounds(tmp_path: Path, mo
     monkeypatch.setattr("arxiv_to_code.lean_provisioner.detect_live_hardware", lambda: ok_hw)
     monkeypatch.setattr(
         "arxiv_to_code.lean_provisioner.get_lean_versions",
-        lambda elan_home=None: {
+        lambda elan_home=None, cwd=None: {
             "installed": True,
             "binaries": {"elan": "elan", "lean": "lean", "lake": "lake"},
             "versions": {"elan": "4.5.0", "lean": "4.36.0", "lake": "5.0.0"},

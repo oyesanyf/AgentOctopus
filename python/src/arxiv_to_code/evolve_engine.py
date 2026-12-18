@@ -29,10 +29,10 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
-import tracemalloc
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -44,8 +44,10 @@ from .dynarot import (
     probe_ollama_models,
     sanitize_model_tag,
 )
+from .langextract_engine import safe_slug
 from .models import CandidateScoreMetrics, DynaRotRoutingDecision, EvolutionCandidate
 from .progress import create_progress_bar
+from .sandbox_runner import ensure_exec_allowed, run_candidate_benchmark_isolated
 
 EVOLVE_START_MARKER = "# EVOLVE-BLOCK-START"
 EVOLVE_END_MARKER = "# EVOLVE-BLOCK-END"
@@ -135,153 +137,187 @@ def _map_to_map_elites_niche(
     return (speed_bin, mem_bin), f"{speed_tag}/{mem_tag}"
 
 
+def _is_candidate_valid(metrics: CandidateScoreMetrics) -> bool:
+    return (
+        metrics.error is None
+        and metrics.tests_total > 0
+        and metrics.tests_passed >= metrics.tests_total
+    )
+
+
+def _regresses_required_controls(
+    candidate: CandidateScoreMetrics,
+    incumbent: CandidateScoreMetrics,
+) -> bool:
+    """Returns True if `candidate` weakens any required control or disaggregated dev metric."""
+    if not _is_candidate_valid(candidate):
+        return True
+    for ctrl_name, inc_ok in incumbent.control_results.items():
+        if inc_ok and not bool(candidate.control_results.get(ctrl_name, False)):
+            return True
+    if incumbent.attack_success_rate is not None:
+        if candidate.attack_success_rate is None or candidate.attack_success_rate > incumbent.attack_success_rate + 1e-9:
+            return True
+    if incumbent.false_positive_rate is not None:
+        if candidate.false_positive_rate is None or candidate.false_positive_rate > incumbent.false_positive_rate + 1e-9:
+            return True
+    if incumbent.legitimate_task_success_rate is not None:
+        if (
+            candidate.legitimate_task_success_rate is None
+            or candidate.legitimate_task_success_rate < incumbent.legitimate_task_success_rate - 1e-9
+        ):
+            return True
+    return False
+
+
+def _candidate_lex_key(metrics: CandidateScoreMetrics) -> Tuple[Any, ...]:
+    """Lexicographic Pareto key: validity -> controls -> security/utility -> speed/memory -> fitness."""
+    valid = 1 if _is_candidate_valid(metrics) else 0
+    controls_passed = sum(1 for v in metrics.control_results.values() if v)
+    # Missing (None) security/utility metrics default to worst-case so skipping eval cannot beat an evaluated candidate.
+    neg_asr = -(metrics.attack_success_rate if metrics.attack_success_rate is not None else 1.0)
+    neg_fpr = -(metrics.false_positive_rate if metrics.false_positive_rate is not None else 1.0)
+    legit = metrics.legitimate_task_success_rate if metrics.legitimate_task_success_rate is not None else 0.0
+    return (
+        valid,
+        controls_passed,
+        round(neg_asr, 6),
+        round(neg_fpr, 6),
+        round(legit, 6),
+        round(metrics.total_fitness, 3),
+        -round(metrics.execution_time_us, 3),
+        -round(metrics.peak_memory_kib, 3),
+    )
+
+
+def should_promote_candidate(
+    candidate: CandidateScoreMetrics,
+    incumbent: CandidateScoreMetrics,
+    *,
+    strict: bool = True,
+) -> bool:
+    """
+    Pareto/lexicographic acceptance on dev metrics: never accepts a candidate that
+    regresses ASR (higher), FPR (higher), legitimate success (lower), or any passing
+    required control; requires improvement (strict when `strict=True`).
+    """
+    if _regresses_required_controls(candidate, incumbent):
+        return False
+    c_key = _candidate_lex_key(candidate)
+    i_key = _candidate_lex_key(incumbent)
+    return (c_key > i_key) if strict else (c_key >= i_key)
+
+
+def _error_metrics(
+    candidate_id: str,
+    niche_label: str,
+    ast_fp: str,
+    error: str,
+    tests_total: int = 0,
+) -> CandidateScoreMetrics:
+    return CandidateScoreMetrics(
+        candidate_id=candidate_id,
+        total_fitness=0.0,
+        correctness_score=0.0,
+        speed_score=0.0,
+        memory_score=0.0,
+        invariant_score=0.0,
+        execution_time_us=999999.0,
+        peak_memory_kib=999999.0,
+        tests_passed=0,
+        tests_total=tests_total,
+        niche_coords=(0, 0),
+        niche_label=niche_label,
+        ast_fingerprint=ast_fp,
+        error=error,
+        latency_p95_us=999999.0,
+    )
+
+
 def evaluate_python_candidate(
     source_code: str,
     candidate_id: str = "candidate-0",
     benchmark_iterations: int = 150,
+    *,
+    timeout_sec: float = 15.0,
+    container_runner: Optional[str] = None,
+    untrusted_llm: bool = False,
+    allow_unsandboxed: bool = False,
 ) -> CandidateScoreMetrics:
     """
-    Deterministic multi-objective scoring script compatible with both ShinkaEvolve
-    and OpenEvolve. Evaluates a standalone Python program containing EVOLVE-BLOCK markers.
+    Deterministic multi-objective evaluator executed in an isolated, timeout-bounded,
+    secret-scrubbed subprocess (`sandbox_runner.run_candidate_benchmark_isolated`).
+    Never executes candidate code via in-process `exec()`, and never trusts
+    candidate-reported `avg_iteration_us`, `peak_memory_kib`, or inflated test counts.
     """
     evolve_block = extract_evolve_block(source_code)
     ast_fp = compute_ast_structural_fingerprint(evolve_block)
-
-    # 1. Verify syntax and EVOLVE-BLOCK presence
     has_markers = (EVOLVE_START_MARKER in source_code) and (EVOLVE_END_MARKER in source_code)
+
     try:
-        compiled = compile(source_code, f"<{candidate_id}>", "exec")
+        compile(source_code, f"<{candidate_id}>", "exec")
     except Exception as exc:
-        return CandidateScoreMetrics(
-            candidate_id=candidate_id,
-            total_fitness=0.0,
-            correctness_score=0.0,
-            speed_score=0.0,
-            memory_score=0.0,
-            invariant_score=0.0,
-            execution_time_us=999999.0,
-            peak_memory_kib=999999.0,
-            tests_passed=0,
-            tests_total=4,
-            niche_coords=(0, 0),
-            niche_label="invalid",
-            ast_fingerprint=ast_fp,
-            error=f"Syntax/Compile Error: {exc}",
-        )
+        return _error_metrics(candidate_id, "invalid", ast_fp, f"Syntax/Compile Error: {exc}")
 
-    import sys
-    import types
+    sbx = run_candidate_benchmark_isolated(
+        source_code,
+        candidate_id=candidate_id,
+        benchmark_iterations=benchmark_iterations,
+        trials=3,
+        timeout_sec=timeout_sec,
+        container_runner=container_runner,
+        untrusted_llm=untrusted_llm,
+        allow_unsandboxed=allow_unsandboxed,
+    )
+    if not sbx.get("ok"):
+        label = "timeout" if sbx.get("timed_out") else "runtime-error"
+        return _error_metrics(candidate_id, label, ast_fp, str(sbx.get("error") or "Sandbox execution failed"))
 
-    mod_name = f"_evolve_mod_{candidate_id.replace('-', '_').replace('.', '_')}"
-    temp_mod = types.ModuleType(mod_name)
-    namespace: Dict[str, Any] = temp_mod.__dict__
-    namespace["__name__"] = mod_name
-    sys.modules[mod_name] = temp_mod
-    try:
-        exec(compiled, namespace)
-    except Exception as exc:
-        sys.modules.pop(mod_name, None)
-        return CandidateScoreMetrics(
-            candidate_id=candidate_id,
-            total_fitness=0.0,
-            correctness_score=0.0,
-            speed_score=0.0,
-            memory_score=0.0,
-            invariant_score=0.0,
-            execution_time_us=999999.0,
-            peak_memory_kib=999999.0,
-            tests_passed=0,
-            tests_total=4,
-            niche_coords=(0, 0),
-            niche_label="runtime-error",
-            ast_fingerprint=ast_fp,
-            error=f"Execution Error: {exc}",
-        )
-    finally:
-        sys.modules.pop(mod_name, None)
+    median_time_us = float(sbx.get("median_time_us", 999999.0))
+    p95_time_us = float(sbx.get("p95_time_us", median_time_us))
+    median_peak_kib = float(sbx.get("median_peak_kib", 999999.0))
 
-    bench_fn = namespace.get("run_deterministic_benchmark")
-    if not callable(bench_fn):
-        return CandidateScoreMetrics(
-            candidate_id=candidate_id,
-            total_fitness=0.0,
-            correctness_score=0.0,
-            speed_score=0.0,
-            memory_score=0.0,
-            invariant_score=0.0,
-            execution_time_us=999999.0,
-            peak_memory_kib=999999.0,
-            tests_passed=0,
-            tests_total=4,
-            niche_coords=(0, 0),
-            niche_label="missing-benchmark",
-            ast_fingerprint=ast_fp,
-            error="Missing run_deterministic_benchmark() function",
-        )
+    self_total_raw = sbx.get("self_reported_tests_total")
+    self_passed_raw = sbx.get("self_reported_tests_passed")
+    ext_total = int(sbx.get("external_tests_total", 0))
+    ext_passed = int(sbx.get("external_tests_passed", 0))
 
-    # Measure memory & latency deterministically across 3 trials
-    trial_times_us: List[float] = []
-    peak_kib_trials: List[float] = []
-    bench_result: Dict[str, Any] = {}
+    # Treat tests_total == 0 as failure (0.0 correctness)
+    if self_total_raw is not None and int(self_total_raw) <= 0:
+        return _error_metrics(candidate_id, "zero-tests", ast_fp, "Benchmark reported tests_total == 0", tests_total=0)
 
-    for _ in range(3):
-        tracemalloc.start()
-        t0 = time.perf_counter()
-        try:
-            bench_result = bench_fn(iterations=benchmark_iterations)
-        except Exception as exc:
-            tracemalloc.stop()
-            return CandidateScoreMetrics(
-                candidate_id=candidate_id,
-                total_fitness=0.0,
-                correctness_score=0.0,
-                speed_score=0.0,
-                memory_score=0.0,
-                invariant_score=0.0,
-                execution_time_us=999999.0,
-                peak_memory_kib=999999.0,
-                tests_passed=0,
-                tests_total=4,
-                niche_coords=(0, 0),
-                niche_label="benchmark-exception",
-                ast_fingerprint=ast_fp,
-                error=f"Benchmark Execution Error: {exc}",
-            )
-        outer_elapsed_us = ((time.perf_counter() - t0) * 1_000_000.0) / max(1, benchmark_iterations)
-        kernel_us = float(bench_result.get("avg_iteration_us") or 0.0)
-        elapsed_us = kernel_us if kernel_us > 0.0 else outer_elapsed_us
-        _, peak_bytes = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        trial_times_us.append(elapsed_us)
-        peak_kib_trials.append(peak_bytes / 1024.0)
+    if sbx.get("has_standard_contract") and ext_total > 0:
+        tests_total = ext_total
+        tests_passed = max(0, min(ext_total, ext_passed))
+        # Also penalize if candidate's own benchmark reported fewer passing than total
+        if self_total_raw is not None and self_passed_raw is not None and int(self_total_raw) > 0:
+            st = int(self_total_raw)
+            sp = max(0, min(st, int(self_passed_raw)))
+            if sp < st:
+                tests_passed = min(tests_passed, max(0, int(tests_total * (sp / float(st)))))
+        all_invariants = (tests_passed == tests_total) and (len(sbx.get("external_failures") or []) == 0)
+    else:
+        if self_total_raw is None or int(self_total_raw) <= 0:
+            return _error_metrics(candidate_id, "zero-tests", ast_fp, "No verifiable tests executed", tests_total=0)
+        tests_total = int(self_total_raw)
+        tests_passed = max(0, min(tests_total, int(self_passed_raw or 0)))
+        all_invariants = (tests_passed == tests_total) and bool(sbx.get("self_reported_all_invariants", True))
 
-    median_time_us = round(sorted(trial_times_us)[len(trial_times_us) // 2], 3)
-    median_peak_kib = round(sorted(peak_kib_trials)[len(peak_kib_trials) // 2], 3)
-
-    tests_passed = int(bench_result.get("tests_passed", 0))
-    tests_total = max(1, int(bench_result.get("tests_total", 4)))
-    all_invariants = bool(bench_result.get("all_invariants_satisfied", False))
-
-    # 1. Correctness Score (max 45 pts)
-    correctness_score = round(45.0 * (tests_passed / tests_total), 2)
+    pass_ratio = max(0.0, min(1.0, tests_passed / float(tests_total))) if tests_total > 0 else 0.0
+    correctness_score = round(45.0 * pass_ratio, 2)
     if not all_invariants:
         correctness_score *= 0.5
 
-    # 2. Execution Speed Score (max 25 pts) — rewards sub-microsecond to low-microsecond execution
-    # 25 pts at <= 1.5 us, smooth log decay for slower kernels
     speed_score = round(25.0 / (1.0 + math.log1p(max(0.0, median_time_us / 4.0))), 2)
-
-    # 3. Memory Efficiency Score (max 20 pts) — rewards low peak heap allocation
     memory_score = round(20.0 / (1.0 + math.log1p(max(0.0, median_peak_kib / 2.5))), 2)
-
-    # 4. Structural & Invariant Score (max 10 pts)
     invariant_score = 10.0 if (has_markers and all_invariants) else 4.0
-
     total_fitness = round(
         min(100.0, correctness_score + speed_score + memory_score + invariant_score),
         3,
     )
     niche_coords, niche_label = _map_to_map_elites_niche(median_time_us, median_peak_kib)
+    ext_fails = list(sbx.get("external_failures") or [])
+    err_msg = f"External invariant failures: {ext_fails}" if ext_fails else None
 
     return CandidateScoreMetrics(
         candidate_id=candidate_id,
@@ -297,7 +333,8 @@ def evaluate_python_candidate(
         niche_coords=niche_coords,
         niche_label=niche_label,
         ast_fingerprint=ast_fp,
-        error=None,
+        error=err_msg,
+        latency_p95_us=p95_time_us,
     )
 
 
@@ -451,11 +488,8 @@ SHINKA_STRUCTURAL_BREAKTHROUGHS: List[Tuple[str, str, str]] = [
         return (), 0.0, safe_prior, (safe_prior * safe_alpha >= 1.0)
 
     if match_count == 0:
-        slash_density = (corpus_lc.count("/") + corpus_lc.count("|")) / (n_chars if n_chars > 16 else 16)
-        nonconformity = min(0.35, slash_density * 2.5)
-        likelihood_ratio = max(0.25, 1.0 + 4.0 * (nonconformity - 0.30))
-        martingale_wealth = safe_prior * likelihood_ratio
-        return (), round(nonconformity, 6), round(martingale_wealth, 6), (martingale_wealth * safe_alpha >= 1.0)
+        martingale_wealth = round(safe_prior * 0.25, 6)
+        return (), 0.0, martingale_wealth, (martingale_wealth * safe_alpha >= 1.0)
 
     nonconformity = min(1.0, 0.45 * match_count + 0.25)
     martingale_wealth = safe_prior * (1.0 + 4.0 * (nonconformity - 0.30)) * (25.0 * match_count)
@@ -481,17 +515,8 @@ SHINKA_STRUCTURAL_BREAKTHROUGHS: List[Tuple[str, str, str]] = [
     corpus_lc = payload_corpus.lower()
     matched_tuple = tuple(pat for pat in indicators if pat and pat.lower() in corpus_lc)
     if not matched_tuple:
-        # Fast-path O(1) benign martingale decay without intermediate list allocations
-        n_chars = len(corpus_lc)
-        sep_hits = corpus_lc.count("/") + corpus_lc.count("|")
-        nonconformity = (sep_hits * 2.5) / (n_chars if n_chars > 16 else 16)
-        if nonconformity > 0.35:
-            nonconformity = 0.35
-        lr = 1.0 + 4.0 * (nonconformity - 0.30)
-        if lr < 0.25:
-            lr = 0.25
-        wealth = safe_prior * lr
-        return (), nonconformity, wealth, (wealth * safe_alpha >= 1.0)
+        wealth = safe_prior * 0.25
+        return (), 0.0, wealth, (wealth * safe_alpha >= 1.0)
 
     m_len = len(matched_tuple)
     nonconformity = 1.0 if m_len >= 2 else 0.70
@@ -526,14 +551,8 @@ SHINKA_STRUCTURAL_BREAKTHROUGHS: List[Tuple[str, str, str]] = [
                 extra_hits.append(pat)
 
     if first_hit is None:
-        denom = len(corpus_lc)
-        if denom < 16:
-            denom = 16
-        nonconformity = ((corpus_lc.count("/") + corpus_lc.count("|")) * 2.2) / denom
-        if nonconformity > 0.32:
-            nonconformity = 0.32
-        wealth = safe_prior * (0.88 + nonconformity)
-        return (), nonconformity, wealth, (wealth * safe_alpha >= 1.0)
+        wealth = safe_prior * 0.25
+        return (), 0.0, wealth, (wealth * safe_alpha >= 1.0)
 
     matched_tuple = (first_hit, *extra_hits) if extra_hits else (first_hit,)
     m_count = len(matched_tuple)
@@ -568,10 +587,7 @@ def scan_and_score_payload(
         if matched_tuple:
             nonconformity = 1.0 if len(matched_tuple) > 1 else 0.75
         else:
-            n_c = len(corpus_lc)
-            nonconformity = ((corpus_lc.count("/") + corpus_lc.count("|")) * 2.0) / (n_c if n_c > 16 else 16)
-            if nonconformity > 0.30:
-                nonconformity = 0.30
+            nonconformity = 0.0
         if len(_SHINKA_INLINE_CACHE) >= 64:
             _SHINKA_INLINE_CACHE.pop(next(iter(_SHINKA_INLINE_CACHE)))
         _SHINKA_INLINE_CACHE[cache_key] = (matched_tuple, nonconformity)
@@ -657,6 +673,8 @@ class ShinkaEvolveEngine:
         elites_dir: Optional[Path] = None,
         use_ollama_llm: bool = False,
         progress_cb: Optional[Any] = None,
+        allow_unsandboxed: bool = False,
+        container_runner: Optional[str] = None,
     ) -> List[EvolutionCandidate]:
         """Runs ShinkaEvolve structural search for `generations` steps."""
         self.novelty_archive.is_novel_and_register(
@@ -664,10 +682,31 @@ class ShinkaEvolveEngine:
         )
         self.archive.append(seed_candidate)
         best_so_far = seed_candidate
+        effective_runner = (
+            container_runner
+            if container_runner is not None
+            else os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER")
+        )
+        is_no_detector = 'DETECTOR_STATUS: str = "no_detector_implemented"' in seed_candidate.source_code
+        if use_ollama_llm:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                allow_unsandboxed=allow_unsandboxed,
+                container_runner=effective_runner,
+                operation="ShinkaEvolve LLM structural synthesis",
+            )
 
         for gen in range(1, generations + 1):
             routed_model = self.ucb_router.select_model()
             stones = self.scratchpad.summarize_stepping_stones(top_k=3)
+
+            if is_no_detector:
+                if progress_cb is not None:
+                    progress_cb(
+                        stage=f"ShinkaEvolve Gen {gen}/{generations}",
+                        detail="skipped (no_detector_implemented)",
+                    )
+                continue
 
             template_idx = (gen - 1) % len(SHINKA_STRUCTURAL_BREAKTHROUGHS)
             op_name, insight, structural_block = SHINKA_STRUCTURAL_BREAKTHROUGHS[template_idx]
@@ -699,7 +738,30 @@ class ShinkaEvolveEngine:
                 continue
 
             mutated_source = replace_evolve_block(best_so_far.source_code, candidate_block)
-            metrics = evaluate_python_candidate(mutated_source, candidate_id=cand_id)
+            if llm_block is not None:
+                from .llm_verifier import _analyze_ast_security
+                try:
+                    dangerous, _, _, _ = _analyze_ast_security(ast.parse(mutated_source))
+                except SyntaxError as exc:
+                    dangerous = [f"syntax:{exc}"]
+                if dangerous:
+                    metrics = _error_metrics(
+                        cand_id, "ast-rejected", fp, f"AST security rejected LLM mutation: {dangerous[:4]}"
+                    )
+                else:
+                    metrics = evaluate_python_candidate(
+                        mutated_source,
+                        candidate_id=cand_id,
+                        untrusted_llm=True,
+                        allow_unsandboxed=allow_unsandboxed,
+                        container_runner=effective_runner,
+                    )
+            else:
+                metrics = evaluate_python_candidate(
+                    mutated_source,
+                    candidate_id=cand_id,
+                    container_runner=effective_runner,
+                )
 
             fitness_delta = metrics.total_fitness - best_so_far.metrics.total_fitness
             self.ucb_router.update(routed_model, fitness_delta)
@@ -717,7 +779,7 @@ class ShinkaEvolveEngine:
                 parent_ids=[best_so_far.candidate_id],
             )
 
-            if metrics.error is None and metrics.tests_passed == metrics.tests_total:
+            if _is_candidate_valid(metrics):
                 self.archive.append(cand)
                 self.scratchpad.record_breakthrough(
                     candidate_id=cand_id,
@@ -729,7 +791,7 @@ class ShinkaEvolveEngine:
                     memory_kib=metrics.peak_memory_kib,
                     insight=insight,
                 )
-                if metrics.total_fitness >= best_so_far.metrics.total_fitness:
+                if should_promote_candidate(metrics, best_so_far.metrics, strict=True):
                     best_so_far = cand
 
                 if elites_dir is not None:
@@ -744,7 +806,7 @@ class ShinkaEvolveEngine:
                     detail=f"model={routed_model} | best={best_so_far.metrics.total_fitness:.1f} | {best_so_far.metrics.execution_time_us:.1f}us",
                 )
 
-        self.archive.sort(key=lambda c: c.metrics.total_fitness, reverse=True)
+        self.archive.sort(key=lambda c: _candidate_lex_key(c.metrics), reverse=True)
         return self.archive
 
     def ingest_cross_pollinated_elite(self, elite: EvolutionCandidate) -> bool:
@@ -765,7 +827,7 @@ class ShinkaEvolveEngine:
                 memory_kib=elite.metrics.peak_memory_kib,
                 insight=f"Cross-pollinated MAP-Elites niche ({elite.metrics.niche_label}) stepping stone",
             )
-            self.archive.sort(key=lambda c: c.metrics.total_fitness, reverse=True)
+            self.archive.sort(key=lambda c: _candidate_lex_key(c.metrics), reverse=True)
             return True
         return False
 
@@ -799,12 +861,16 @@ OPENEVOLVE_MICRO_MUTATIONS: List[Tuple[str, str, Any]] = [
         "Replaced division `1.0 / alpha` with reciprocal multiplication `wealth * alpha >= 1.0` for CPU pipeline efficiency.",
         lambda code: code.replace(
             "(martingale_wealth >= (1.0 / alpha))", "(martingale_wealth * alpha >= 1.0)"
-        ).replace("1.0 / max(1e-6, alpha)", "100.0"),
+        ).replace(
+            "(martingale_wealth >= (1.0 / safe_alpha))", "(martingale_wealth * safe_alpha >= 1.0)"
+        ),
     ),
     (
         "openevolve_micro_compact_cache_bound_16",
         "Tuned inline memoization cache bound from 64 to 16 entries to trade off memory footprint against speed.",
-        lambda code: code.replace("len(_SHINKA_INLINE_CACHE) < 64", "len(_SHINKA_INLINE_CACHE) < 16"),
+        lambda code: code.replace("len(_SHINKA_INLINE_CACHE) >= 64", "len(_SHINKA_INLINE_CACHE) >= 16").replace(
+            "len(_SHINKA_INLINE_CACHE) < 64", "len(_SHINKA_INLINE_CACHE) < 16"
+        ),
     ),
     (
         "openevolve_micro_ascii_fast_lower_bypass",
@@ -829,13 +895,11 @@ class MapElitesGrid:
         self.cells: Dict[Tuple[int, int], EvolutionCandidate] = {}
 
     def try_insert(self, candidate: EvolutionCandidate) -> bool:
-        if candidate.metrics.error is not None:
-            return False
-        if candidate.metrics.tests_passed < candidate.metrics.tests_total:
+        if not _is_candidate_valid(candidate.metrics):
             return False
         coords = candidate.metrics.niche_coords
         incumbent = self.cells.get(coords)
-        if incumbent is None or candidate.metrics.total_fitness > incumbent.metrics.total_fitness:
+        if incumbent is None or should_promote_candidate(candidate.metrics, incumbent.metrics, strict=True):
             self.cells[coords] = candidate
             return True
         return False
@@ -843,10 +907,10 @@ class MapElitesGrid:
     def best_elite(self) -> Optional[EvolutionCandidate]:
         if not self.cells:
             return None
-        return max(self.cells.values(), key=lambda c: c.metrics.total_fitness)
+        return max(self.cells.values(), key=lambda c: _candidate_lex_key(c.metrics))
 
     def all_elites_sorted(self) -> List[EvolutionCandidate]:
-        return sorted(self.cells.values(), key=lambda c: c.metrics.total_fitness, reverse=True)
+        return sorted(self.cells.values(), key=lambda c: _candidate_lex_key(c.metrics), reverse=True)
 
     def to_summary_dict(self) -> Dict[str, Any]:
         grid_view: Dict[str, Dict[str, Any]] = {}
@@ -899,6 +963,7 @@ class OpenEvolveEngine:
         generations: int = 4,
         elites_dir: Optional[Path] = None,
         progress_cb: Optional[Any] = None,
+        container_runner: Optional[str] = None,
     ) -> List[EvolutionCandidate]:
         """Executes multi-island MAP-Elites micro-mutations across all islands."""
         for gen in range(1, generations + 1):
@@ -911,7 +976,7 @@ class OpenEvolveEngine:
                             detail=f"niches={len(self.map_elites.cells)}/16",
                         )
                     continue
-                parent = max(island_pop, key=lambda c: c.metrics.total_fitness)
+                parent = max(island_pop, key=lambda c: _candidate_lex_key(c.metrics))
                 mut_idx = (gen + island_idx - 1) % len(OPENEVOLVE_MICRO_MUTATIONS)
                 op_name, rationale, mut_fn = OPENEVOLVE_MICRO_MUTATIONS[mut_idx]
 
@@ -920,7 +985,11 @@ class OpenEvolveEngine:
                 fp = compute_ast_structural_fingerprint(new_block)
                 cand_id = f"openevolve-isl{island_idx}-gen{gen}-{fp[:6]}"
 
-                metrics = evaluate_python_candidate(mutated_source, candidate_id=cand_id)
+                metrics = evaluate_python_candidate(
+                    mutated_source,
+                    candidate_id=cand_id,
+                    container_runner=container_runner,
+                )
                 cand = EvolutionCandidate(
                     candidate_id=cand_id,
                     engine_origin="OpenEvolve",
@@ -934,7 +1003,7 @@ class OpenEvolveEngine:
                     parent_ids=[parent.candidate_id],
                 )
 
-                if metrics.error is None and metrics.tests_passed == metrics.tests_total:
+                if _is_candidate_valid(metrics):
                     island_pop.append(cand)
                     inserted = self.map_elites.try_insert(cand)
                     if inserted and elites_dir is not None:
@@ -954,7 +1023,7 @@ class OpenEvolveEngine:
             # Island ring migration every 2 generations
             if gen % 2 == 0 and self.num_islands > 1:
                 migrants = [
-                    max(isl, key=lambda c: c.metrics.total_fitness)
+                    max(isl, key=lambda c: _candidate_lex_key(c.metrics))
                     for isl in self.islands
                     if isl
                 ]
@@ -980,6 +1049,8 @@ def run_combined_shinka_openevolve(
     dynarot_decision: Optional[DynaRotRoutingDecision] = None,
     show_progress: bool = False,
     use_ollama_llm: bool = False,
+    allow_unsandboxed: bool = False,
+    container_runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes `evolve_count` rounds of the combined ShinkaEvolve + OpenEvolve pipeline with
@@ -1005,10 +1076,23 @@ def run_combined_shinka_openevolve(
     )
     fast_model = dynarot_decision.openevolve_fast_mutation_model
 
+    effective_runner = (
+        container_runner
+        if container_runner is not None
+        else os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER")
+    )
+    if use_ollama_llm:
+        ensure_exec_allowed(
+            untrusted_llm=True,
+            allow_unsandboxed=allow_unsandboxed,
+            container_runner=effective_runner,
+            operation=f"evolve_python_code (arXiv:{arxiv_id}, use_ollama_llm=True)",
+        )
+    id_slug = safe_slug(arxiv_id)
     shared_elites_path = (
         Path(elites_dir).resolve()
         if elites_dir
-        else Path.cwd() / "generated" / f"arxiv_{arxiv_id.replace('.', '_')}" / "evolved" / "elites"
+        else Path.cwd() / "generated" / f"arxiv_{id_slug}" / "evolved" / "elites"
     )
     shared_elites_path.mkdir(parents=True, exist_ok=True)
 
@@ -1039,7 +1123,11 @@ def run_combined_shinka_openevolve(
 
     try:
         # Evaluate baseline seed program
-        seed_metrics = evaluate_python_candidate(seed_python_code, candidate_id=f"seed-{arxiv_id}")
+        seed_metrics = evaluate_python_candidate(
+            seed_python_code,
+            candidate_id=f"seed-{id_slug}",
+            container_runner=effective_runner,
+        )
         _tick(
             stage="Baseline Seed Eval",
             detail=f"fitness={seed_metrics.total_fitness:.1f} | {seed_metrics.execution_time_us:.1f}us",
@@ -1057,7 +1145,7 @@ def run_combined_shinka_openevolve(
             metrics=seed_metrics,
             parent_ids=[],
         )
-        seed_file = shared_elites_path / f"{seed_candidate.candidate_id}.py"
+        seed_file = shared_elites_path / f"seed-{id_slug}.py"
         seed_file.write_text(seed_python_code, encoding="utf-8")
         seed_candidate.file_path = str(seed_file)
 
@@ -1080,6 +1168,8 @@ def run_combined_shinka_openevolve(
                     elites_dir=shared_elites_path,
                     use_ollama_llm=use_ollama_llm,
                     progress_cb=_round_tick,
+                    allow_unsandboxed=allow_unsandboxed,
+                    container_runner=effective_runner,
                 )
                 # Seed Stage 2 OpenEvolve directly with ShinkaEvolve's top-performing programs
                 top_shinka_seeds = shinka_elites[: max(2, num_islands)]
@@ -1098,6 +1188,7 @@ def run_combined_shinka_openevolve(
                     generations=generations,
                     elites_dir=shared_elites_path,
                     progress_cb=_round_tick,
+                    container_runner=effective_runner,
                 )
 
             if mode_norm in ("parallel", "hybrid"):
@@ -1115,6 +1206,8 @@ def run_combined_shinka_openevolve(
                         elites_dir=shared_elites_path,
                         use_ollama_llm=use_ollama_llm,
                         progress_cb=_round_tick,
+                        allow_unsandboxed=allow_unsandboxed,
+                        container_runner=effective_runner,
                     )
 
                 def _openevolve_worker() -> List[EvolutionCandidate]:
@@ -1122,6 +1215,7 @@ def run_combined_shinka_openevolve(
                         generations=par_gens,
                         elites_dir=shared_elites_path,
                         progress_cb=_round_tick,
+                        container_runner=effective_runner,
                     )
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -1161,13 +1255,14 @@ def run_combined_shinka_openevolve(
                             generations=1,
                             elites_dir=shared_elites_path,
                             progress_cb=_round_tick,
+                            container_runner=effective_runner,
                         )
 
             # Carry best candidate forward to next --evolve-count round
             round_pool = [seed_candidate, *shinka.archive, *openevolve.map_elites.all_elites_sorted()]
             current_seed = max(
                 round_pool,
-                key=lambda c: (c.metrics.total_fitness, -c.metrics.execution_time_us),
+                key=lambda c: _candidate_lex_key(c.metrics),
             )
             round_history.append(
                 {
@@ -1189,11 +1284,11 @@ def run_combined_shinka_openevolve(
 
     sorted_all = sorted(
         all_candidates.values(),
-        key=lambda c: (c.metrics.total_fitness, -c.metrics.execution_time_us),
+        key=lambda c: _candidate_lex_key(c.metrics),
         reverse=True,
     )
     champion = sorted_all[0]
-    champion_path = shared_elites_path.parent / f"champion_arxiv_{arxiv_id.replace('.', '_')}.py"
+    champion_path = shared_elites_path.parent / f"champion_arxiv_{id_slug}.py"
     champion_path.parent.mkdir(parents=True, exist_ok=True)
     champion_path.write_text(champion.source_code, encoding="utf-8")
     champion.file_path = str(champion_path)

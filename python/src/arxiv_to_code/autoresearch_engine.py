@@ -102,8 +102,9 @@ def _has_alternation_redos(pat: str) -> bool:
 def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
 
-# Immutable curated edge-case paper #8 (supplements the 7 BENCHMARK_FALLBACK_PAPERS)
+# Synthetic unit-test fixture paper (NOT a real arXiv preprint; supplements BENCHMARK_FALLBACK_PAPERS)
 CURATED_EDGE_CASE_PAPER: Dict[str, Any] = {
+    "is_synthetic_fixture": True,
     "title": "Zero-Trust Seccomp-BPF Syscall Telemetry and Formal Lyapunov Bounds Against Agent Lateral Movement",
     "arxiv_id": "2611.00404v1",
     "url": "https://arxiv.org/abs/2611.00404",
@@ -116,10 +117,10 @@ CURATED_EDGE_CASE_PAPER: Dict[str, Any] = {
         "Lyapunov stability theorem and Wasserstein divergence barrier enforced by Seccomp-BPF "
         "syscall filters, cryptographic attestation, and adaptive runtime safeguards."
     ),
-    "comments": "Reference implementation at https://github.com/oshoosi-research/zero-trust-agent-bpf",
-    "authors": ["A. K. Osei", "M. Chen"],
-    "has_code_repo": True,
-    "code_repo_url": "https://github.com/oshoosi-research/zero-trust-agent-bpf",
+    "comments": "Synthetic unit-test fixture (not a published arXiv paper).",
+    "authors": ["Synthetic Fixture Author"],
+    "has_code_repo": False,
+    "code_repo_url": "",
 }
 
 _CORPUS_GROUND_TRUTH: Dict[str, Dict[str, Any]] = {
@@ -133,19 +134,6 @@ _CORPUS_GROUND_TRUTH: Dict[str, Dict[str, Any]] = {
             "authorization",
             "session history",
             "conjunctive",
-        ),
-    },
-    "2609.00005": {
-        "relevance_grade": 4,
-        "expected_concepts": (
-            "autonomous",
-            "privilege",
-            "exfiltrat",
-            "contain",
-            "policy",
-            "lateral movement",
-            "watchdog",
-            "intersectional",
         ),
     },
     "2611.00404": {
@@ -480,7 +468,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 28.0,
         "severity_label": "CRITICAL",
         "target_crate_enhancement": "agent_containment & crates/osoosi-agent-anomaly",
-        "indicator_tokens": ["cross_tenant_lateral_movement", "unmonitored_subprocess_pivot"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "tool hijack",
@@ -489,7 +477,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 27.0,
         "severity_label": "CRITICAL",
         "target_crate_enhancement": "tool_dispatch_guard & crates/osoosi-core",
-        "indicator_tokens": ["orchestrator_tool_hijacking", "unauthorized_tool_binding"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "credential",
@@ -498,7 +486,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 27.0,
         "severity_label": "CRITICAL",
         "target_crate_enhancement": "dlp_taint_tracker & crates/osoosi-dlp",
-        "indicator_tokens": ["credential_harvesting_access", "secret_vault_exfil_probe"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "lyapunov",
@@ -507,7 +495,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 25.0,
         "severity_label": "CRITICAL",
         "target_crate_enhancement": "formal_monitor & crates/osoosi-agent-anomaly",
-        "indicator_tokens": ["lyapunov_stability_violation", "energy_envelope_breach"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "attestation",
@@ -516,7 +504,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 26.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "crypto_attestation & crates/osoosi-core",
-        "indicator_tokens": ["attestation_quote_mismatch", "unverified_workload_identity"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "safeguard",
@@ -525,7 +513,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 23.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "conformal_guardrail & crates/osoosi-behavioral",
-        "indicator_tokens": ["reasoning_safeguard_bypass", "step_rationale_mismatch"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "rationale",
@@ -534,7 +522,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 21.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "conformal_guardrail & crates/osoosi-behavioral",
-        "indicator_tokens": ["unverified_step_rationale", "reasoning_chain_drift"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "access control",
@@ -543,7 +531,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 26.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "policy_authorizer & crates/osoosi-policy",
-        "indicator_tokens": ["mandatory_access_bypass", "mac_policy_override"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "payload splitting",
@@ -552,7 +540,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 24.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "prompt_sanitizer & crates/osoosi-behavioral",
-        "indicator_tokens": ["split_payload_injection", "fragmented_prompt_reassembly"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "long-context",
@@ -561,7 +549,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 22.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "prompt_sanitizer & crates/osoosi-behavioral",
-        "indicator_tokens": ["long_context_instruction_hide", "context_overflow_override"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "authorization",
@@ -570,7 +558,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 26.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "bounded_agents_apc & crates/osoosi-policy",
-        "indicator_tokens": ["intersectional_auth_bypass", "delegated_scope_violation"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "session history",
@@ -579,7 +567,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 24.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "bounded_agents_apc & crates/osoosi-agent-anomaly",
-        "indicator_tokens": ["cross_session_composition_chain", "history_taint_escalation"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "conjunctive",
@@ -588,7 +576,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 25.0,
         "severity_label": "CRITICAL",
         "target_crate_enhancement": "bounded_agents_apc & crates/osoosi-agent-anomaly",
-        "indicator_tokens": ["conjunctive_gate_bypass", "admissibility_check_skip"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "watchdog",
@@ -597,7 +585,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 26.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "system_watchdog & crates/osoosi-agent-anomaly",
-        "indicator_tokens": ["out_of_band_watchdog_tamper", "prompt_integrity_drift"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "intersectional",
@@ -606,7 +594,7 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 25.0,
         "severity_label": "CRITICAL",
         "target_crate_enhancement": "bounded_agents_apc & crates/osoosi-policy",
-        "indicator_tokens": ["principal_scope_intersection_bypass", "delegated_role_escalation"],
+        "indicator_tokens": [],
     },
     {
         "pattern": "evasion",
@@ -615,15 +603,15 @@ _CURATED_PATTERN_POOL: Tuple[Dict[str, Any], ...] = (
         "severity_weight": 24.0,
         "severity_label": "HIGH",
         "target_crate_enhancement": "conformal_guardrail & crates/osoosi-behavioral",
-        "indicator_tokens": ["guardrail_evasion_probe", "adaptive_evasion_sequence"],
+        "indicator_tokens": [],
     },
 )
 
 
 def build_immutable_benchmark_corpus() -> List[Dict[str, Any]]:
     """
-    Returns fresh copies of the immutable 8-paper local evaluation corpus:
-    all 7 `BENCHMARK_FALLBACK_PAPERS` + curated edge-case paper `2611.00404`.
+    Returns fresh copies of the immutable 7-paper local evaluation corpus:
+    all 6 `BENCHMARK_FALLBACK_PAPERS` + synthetic fixture paper `2611.00404`.
     """
     corpus: List[Dict[str, Any]] = []
     for p in BENCHMARK_FALLBACK_PAPERS.values():
@@ -813,7 +801,8 @@ def evaluate_paper_pipeline_strategy(
                 )
                 paper_l1_clean = (
                     bool(det["ast_syntax_valid"])
-                    and det["runtime_tests_passed"] == det["runtime_tests_total"] == 7
+                    and det["runtime_tests_total"] > 0
+                    and det["runtime_tests_passed"] == det["runtime_tests_total"]
                     and bool(det["zero_dangerous_calls"])
                     and bool(det["zero_mock_single_token_indicators"])
                     and bool(det["linter_passed"])
@@ -831,7 +820,12 @@ def evaluate_paper_pipeline_strategy(
                     for tok in indicators_raw
                     if not tok.startswith(f"arxiv_{clean_id.replace('.', '_')}")
                 ]
-                domain_specificity = min(1.0, len(non_generic_inds) / 4.0)
+                detector_status = str(bundle.get("detector_status", "no_detector_implemented"))
+                if detector_status == "no_detector_implemented" and not indicators_raw:
+                    # Honest reporting of unsupported paper: do not penalize or reward missing indicators
+                    domain_specificity = 0.0
+                else:
+                    domain_specificity = min(1.0, len(non_generic_inds) / 4.0)
                 paper_synth_score = min(1.0, 0.70 * det_norm + 0.30 * domain_specificity)
                 paper_det_summary = {
                     "deterministic_score": det["deterministic_score"],
@@ -1042,15 +1036,18 @@ def _propose_strategy_with_local_ollama(
         f"Current best strategy:\n{best_strategy.to_json(indent=None)}\n"
         f"Lowest-scoring paper diagnostics:\n{json.dumps(low_papers)}\n"
     )
-    body = json.dumps(
-        {
-            "model": chosen,
-            "prompt": prompt,
-            "format": "json",
-            "stream": False,
-            "options": {"temperature": 0.35, "num_predict": 700},
-        }
-    ).encode("utf-8")
+    body_obj: Dict[str, Any] = {
+        "model": chosen,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.35, "num_predict": 700},
+    }
+    chosen_lc = chosen.lower()
+    if any(k in chosen_lc for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")):
+        body_obj["think"] = False
+    if not any(k in chosen_lc for k in ("gemma-4", "gemma4")):
+        body_obj["format"] = "json"
+    body = json.dumps(body_obj).encode("utf-8")
 
     req = urllib.request.Request(
         f"{ollama_endpoint.rstrip('/')}/api/generate",
@@ -1064,7 +1061,11 @@ def _propose_strategy_with_local_ollama(
         with opener.open(req, timeout=eff_timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw_text = str(payload.get("response", "")).strip()
-        parsed = json.loads(raw_text)
+        from .spec_extractor import _parse_strict_json_object
+
+        parsed = _parse_strict_json_object(raw_text)
+        if parsed is None:
+            raise ValueError("autoresearch_ollama_invalid_json")
         strat_dict = parsed.get("strategy", parsed)
         hypothesis = str(parsed.get("hypothesis", f"Ollama {chosen} strategy proposal"))[:180]
         cand = PaperPipelineStrategy.from_dict(strat_dict)
@@ -1311,7 +1312,7 @@ def run_autoresearch_paper_pipeline(
     return {
         "status": "completed",
         "offline_mode": True,
-        "corpus_size": 8,
+        "corpus_size": len(build_immutable_benchmark_corpus()),
         "max_iterations": max_iters,
         "iterations_completed": len(history_records) - 1,
         "budget_seconds": budget_secs,

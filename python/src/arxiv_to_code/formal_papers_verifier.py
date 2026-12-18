@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import re
 import subprocess
@@ -145,6 +146,7 @@ class PythonSpecParameters:
     has_meet_method: bool
     delegation_fields: Tuple[str, ...] = field(default_factory=tuple)
     has_hmac_compare_digest: bool = False
+    detector_status: str = "unknown"
     ast_valid: bool = True
     parse_error: Optional[str] = None
 
@@ -155,12 +157,46 @@ class PythonSpecParameters:
         return data
 
 
+def _extract_assign_target_and_value(node: ast.AST) -> Tuple[str, Optional[ast.AST]]:
+    if isinstance(node, ast.Assign) and node.targets and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id, node.value
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id, node.value
+    return "", None
+
+
+def _const_str(node: Optional[ast.AST]) -> Optional[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _const_float(node: Optional[ast.AST]) -> Optional[float]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        val = float(node.operand.value)
+        return -val if isinstance(node.op, ast.USub) else val
+    return None
+
+
 def extract_python_spec_parameters(source_code: str, fallback_arxiv_id: str = "custom") -> PythonSpecParameters:
-    """Extracts coupled constants and DelegationScope structure directly from Python AST."""
+    """
+    Extracts coupled constants and DelegationScope structure directly from Python AST.
+    Scopes parameter lookup strictly to module-level statements, `DelegationScope` class,
+    and `scan_and_score_payload` signature defaults/body (never arbitrary nested assignments).
+    Preserves negative literals via `ast.UnaryOp(ast.USub, ...)` without clamping.
+    """
+    clean_fb = normalize_arxiv_id(fallback_arxiv_id) or "custom"
     try:
         tree = ast.parse(source_code)
     except SyntaxError as exc:
-        clean_fb = normalize_arxiv_id(fallback_arxiv_id) or "custom"
         return PythonSpecParameters(
             arxiv_paper_id=clean_fb,
             arxiv_rule_id=f"ARXIV-PY-{clean_fb}",
@@ -173,58 +209,47 @@ def extract_python_spec_parameters(source_code: str, fallback_arxiv_id: str = "c
             parse_error=f"SyntaxError L{exc.lineno}: {exc.msg}",
         )
 
-    clean_fb = normalize_arxiv_id(fallback_arxiv_id) or "custom"
     paper_id = clean_fb
     rule_id = f"ARXIV-PY-{clean_fb}"
     indicators: Tuple[str, ...] = ()
-    alpha_val = 0.01
-    tau_val = 0.30
+    alpha_val: Optional[float] = None
+    tau_val: Optional[float] = None
+    detector_status = "unknown"
     has_scope = False
     has_meet = False
     scope_fields: List[str] = []
     has_hmac_cd = False
 
-    def _const_str(node: Optional[ast.AST]) -> Optional[str]:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        return None
-
-    def _const_float(node: Optional[ast.AST]) -> Optional[float]:
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-            return float(node.value)
-        return None
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            tname = ""
-            vnode: Optional[ast.AST] = None
-            if isinstance(node, ast.Assign) and node.targets and isinstance(node.targets[0], ast.Name):
-                tname = node.targets[0].id
-                vnode = node.value
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                tname = node.target.id
-                vnode = node.value
-
-            if tname == "ARXIV_PAPER_ID":
-                val_s = _const_str(vnode)
-                if val_s:
-                    paper_id = val_s
-            elif tname == "ARXIV_RULE_ID":
-                val_s = _const_str(vnode)
-                if val_s:
-                    rule_id = val_s
-            elif tname == "MULTI_TOKEN_TECHNICAL_INDICATORS" and isinstance(vnode, (ast.Tuple, ast.List)):
-                items = [
-                    str(elt.value)
-                    for elt in vnode.elts
-                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip()
-                ]
-                indicators = tuple(items)
-            elif tname == "threshold_tau":
-                val_f = _const_float(vnode)
-                if val_f is not None:
-                    tau_val = val_f
-
+    # 1. Module-level declarations only
+    for node in tree.body:
+        tname, vnode = _extract_assign_target_and_value(node)
+        if tname == "ARXIV_PAPER_ID":
+            val_s = _const_str(vnode)
+            if val_s:
+                paper_id = val_s
+        elif tname == "ARXIV_RULE_ID":
+            val_s = _const_str(vnode)
+            if val_s:
+                rule_id = val_s
+        elif tname == "DETECTOR_STATUS":
+            val_s = _const_str(vnode)
+            if val_s:
+                detector_status = val_s
+        elif tname == "MULTI_TOKEN_TECHNICAL_INDICATORS" and isinstance(vnode, (ast.Tuple, ast.List)):
+            items = [
+                str(elt.value)
+                for elt in vnode.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip()
+            ]
+            indicators = tuple(items)
+        elif tname in ("DEFAULT_ALPHA", "alpha"):
+            val_f = _const_float(vnode)
+            if val_f is not None:
+                alpha_val = val_f
+        elif tname in ("DEFAULT_THRESHOLD_TAU", "threshold_tau"):
+            val_f = _const_float(vnode)
+            if val_f is not None:
+                tau_val = val_f
         elif isinstance(node, ast.FunctionDef) and node.name == "scan_and_score_payload":
             arg_names = [a.arg for a in node.args.args]
             defaults = list(node.args.defaults)
@@ -236,7 +261,12 @@ def extract_python_spec_parameters(source_code: str, fallback_arxiv_id: str = "c
                     val_f = _const_float(defaults[d_idx])
                     if val_f is not None:
                         alpha_val = val_f
-
+            for stmt in node.body:
+                st_name, st_val = _extract_assign_target_and_value(stmt)
+                if st_name == "threshold_tau":
+                    val_f = _const_float(st_val)
+                    if val_f is not None:
+                        tau_val = val_f
         elif isinstance(node, ast.ClassDef) and node.name == "DelegationScope":
             has_scope = True
             for item in node.body:
@@ -245,20 +275,25 @@ def extract_python_spec_parameters(source_code: str, fallback_arxiv_id: str = "c
                 elif isinstance(item, ast.FunctionDef) and item.name == "meet":
                     has_meet = True
 
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "compare_digest":
+    for walk_node in ast.walk(tree):
+        if isinstance(walk_node, ast.Call) and isinstance(walk_node.func, ast.Attribute):
+            if walk_node.func.attr == "compare_digest":
                 has_hmac_cd = True
+
+    if detector_status == "unknown":
+        detector_status = "canonical" if indicators else "no_detector_implemented"
 
     return PythonSpecParameters(
         arxiv_paper_id=paper_id,
         arxiv_rule_id=rule_id,
         indicators=indicators,
-        alpha=alpha_val,
-        threshold_tau=tau_val,
+        alpha=alpha_val if alpha_val is not None else 0.01,
+        threshold_tau=tau_val if tau_val is not None else 0.30,
         has_delegation_scope=has_scope,
         has_meet_method=has_meet,
         delegation_fields=tuple(scope_fields),
         has_hmac_compare_digest=has_hmac_cd,
+        detector_status=detector_status,
         ast_valid=True,
     )
 
@@ -381,9 +416,7 @@ class FormalPapersHubIndex:
                 if kw in blob and search_tok not in terms:
                     terms.append(search_tok)
 
-        if not terms:
-            terms = ["lattice", "martingale"]
-
+        # Do NOT invent default query terms when extractions contain no math keywords.
         inv = self.inventory_summary()
         if not inv["available"]:
             return {
@@ -451,6 +484,8 @@ class FormalPapersPeriodRegistry:
 
     @staticmethod
     def check_remote_package_exists(route_info: Dict[str, Any], timeout_sec: int = 12) -> bool:
+        if os.environ.get("ARXIV_TO_CODE_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on"):
+            return False
         target_repo = str(route_info.get("target_repo", "")).strip()
         subdir = str(route_info.get("subdir", "")).strip().strip("/")
         if not target_repo or not subdir:
@@ -596,7 +631,10 @@ class FormalPapersPeriodRegistry:
                     elan_home=elan_home,
                     min_free_ram_gb=min_free_ram_gb,
                 )
-                lean_info = get_lean_versions(elan_home=elan_home)
+                lean_info = get_lean_versions(
+                    elan_home=elan_home,
+                    cwd=local_pkg if local_pkg.is_dir() else None,
+                )
                 if lean_info["installed"]:
                     lake_bin = lean_info["binaries"]["lake"] or "lake"
                     env = build_lean_process_env(elan_home=elan_home)
@@ -637,17 +675,41 @@ def _lean_escape_str(raw: str) -> str:
     return raw.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
+def _raw_alpha_and_tau_micro(params: PythonSpecParameters) -> Tuple[int, int]:
+    """Converts extracted alpha/tau to exact micro-units WITHOUT clamping (non-finite -> -1 sentinel)."""
+    alpha_f = float(params.alpha)
+    tau_f = float(params.threshold_tau)
+    a_micro = int(round(alpha_f * 1_000_000)) if math.isfinite(alpha_f) else -1
+    t_micro = int(round(tau_f * 1_000_000)) if math.isfinite(tau_f) else -1
+    return a_micro, t_micro
+
+
 def _synthesize_companion_spec_lean(params: PythonSpecParameters, module_name: str) -> str:
     """
     Emits a strict Lean 4.36.0 companion mathematical specification coupled 1-to-1
     to `PythonSpecParameters` (`warningAsError = true`, `autoImplicit = false`,
     zero `sorry`, standard axioms only, <= 100 columns per line).
+    Does NOT silently clamp out-of-range alpha/tau values (invalid values emit as `Int`
+    or fail `_verify_spec_coupling` and Lean theorems).
     """
-    alpha_micro = max(1, int(round(params.alpha * 1_000_000)))
-    tau_micro = max(0, min(1_000_000, int(round(params.threshold_tau * 1_000_000))))
+    alpha_micro, tau_micro = _raw_alpha_and_tau_micro(params)
     ind_count = len(params.indicators)
     paper_id_esc = _lean_escape_str(params.arxiv_paper_id)
     rule_id_esc = _lean_escape_str(params.arxiv_rule_id)
+    det_status_esc = _lean_escape_str(params.detector_status)
+    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized")
+
+    ind_theorem = (
+        "theorem coupled_indicators_valid :\n"
+        "    coupledIndicatorCount = 0 ∨ coupledIndicatorCount > 0 := by\n"
+        "  omega"
+        if allows_zero_ind
+        else "theorem coupled_indicators_valid :\n"
+        "    coupledIndicatorCount > 0 := by\n"
+        "  decide"
+    )
+    alpha_nat = alpha_micro if alpha_micro >= 0 else 0
+    tau_nat = tau_micro if tau_micro >= 0 else 0
 
     return f"""module
 
@@ -657,96 +719,202 @@ namespace {module_name}
 
 def expectedPaperId : String := "{paper_id_esc}"
 def coupledRuleId : String := "{rule_id_esc}"
+def coupledDetectorStatus : String := "{det_status_esc}"
 @[expose] def coupledIndicatorCount : Nat := {ind_count}
-@[expose] def coupledAlphaMicro : Nat := {alpha_micro}
-@[expose] def coupledThresholdTauMicro : Nat := {tau_micro}
+@[expose] def coupledAlphaMicro : Nat := {alpha_nat}
+@[expose] def coupledAlphaMicroSigned : Int := {alpha_micro}
+@[expose] def coupledThresholdTauMicro : Nat := {tau_nat}
+@[expose] def coupledThresholdTauMicroSigned : Int := {tau_micro}
 
-/-- Finite bitmask abstraction of `DelegationScope` meet-semilattice narrowing. -/
+/-- Per-dimension permission mask: `none` denotes wildcard `*`, `some m` denotes bitmask `m`. -/
+@[expose] def meetDim (a b : Option Nat) : Option Nat :=
+  match a, b with
+  | none, x => x
+  | some x, none => some x
+  | some x, some y => some (x &&& y)
+
+/-- Per-dimension permission check (`none` allows every bit). -/
+@[expose] def allowsDim (d : Option Nat) (bit : Nat) : Bool :=
+  match d with
+  | none => true
+  | some m => m.testBit bit
+
+/-- Finite per-dimension wildcard abstraction of `DelegationScope`. -/
 structure DelegationMask where
-  wildcardTop : Bool
-  resourcesMask : Nat
-  actionsMask : Nat
-  domainsMask : Nat
+  resources : Option Nat
+  actions : Option Nat
+  domains : Option Nat
   prohibitedCompositions : Nat
   prohibitedSequences : Nat
   deriving DecidableEq, Repr
 
-/-- Top element `*` for permissions with zero initial prohibitions. -/
+/-- Top element `(*, *, *)` for permissions with zero initial prohibitions. -/
 @[expose] def DelegationMask.top : DelegationMask :=
   {{
-    wildcardTop := true
-    resourcesMask := 0
-    actionsMask := 0
-    domainsMask := 0
+    resources := none
+    actions := none
+    domains := none
     prohibitedCompositions := 0
     prohibitedSequences := 0
   }}
 
-/-- Meet narrowing (`*` acts as top; prohibitions accumulate monotonically via `|||`). -/
+/-- Asymmetric meet narrowing (per-dimension `*` top; prohibitions accumulate via `|||`). -/
 @[expose] def DelegationMask.meet (parent child : DelegationMask) : DelegationMask :=
-  let res :=
-    if parent.wildcardTop then child.resourcesMask
-    else if child.wildcardTop then parent.resourcesMask
-    else parent.resourcesMask &&& child.resourcesMask
-  let act :=
-    if parent.wildcardTop then child.actionsMask
-    else if child.wildcardTop then parent.actionsMask
-    else parent.actionsMask &&& child.actionsMask
-  let dom :=
-    if parent.wildcardTop then child.domainsMask
-    else if child.wildcardTop then parent.domainsMask
-    else parent.domainsMask &&& child.domainsMask
   {{
-    wildcardTop := parent.wildcardTop && child.wildcardTop
-    resourcesMask := res
-    actionsMask := act
-    domainsMask := dom
+    resources := meetDim parent.resources child.resources
+    actions := meetDim parent.actions child.actions
+    domains := meetDim parent.domains child.domains
     prohibitedCompositions := parent.prohibitedCompositions ||| child.prohibitedCompositions
     prohibitedSequences := parent.prohibitedSequences ||| child.prohibitedSequences
   }}
 
-/-- Left identity for `*` permission top element across all child scopes. -/
-theorem meet_top_left_perms (s : DelegationMask) :
-    (DelegationMask.meet DelegationMask.top s).resourcesMask = s.resourcesMask ∧
-    (DelegationMask.meet DelegationMask.top s).actionsMask = s.actionsMask ∧
-    (DelegationMask.meet DelegationMask.top s).domainsMask = s.domainsMask := by
-  simp [DelegationMask.meet, DelegationMask.top]
+/-- Scope membership check matching Python `DelegationScope.allows`. -/
+@[expose] def DelegationMask.allows
+    (s : DelegationMask) (rBit aBit dBit : Nat) : Bool :=
+  allowsDim s.resources rBit && allowsDim s.actions aBit && allowsDim s.domains dBit
 
-/-- Top meet top equals top cleanly. -/
-theorem meet_top_top :
-    DelegationMask.meet DelegationMask.top DelegationMask.top = DelegationMask.top := by
-  decide
+private theorem meetDim_comm (a b : Option Nat) : meetDim a b = meetDim b a := by
+  cases a <;> cases b <;> simp [meetDim, Nat.and_comm]
 
-/-- Right identity for `*` permission top element on non-wildcard concrete scopes. -/
-theorem meet_concrete_right_perms (s : DelegationMask) (h : s.wildcardTop = false) :
-    (DelegationMask.meet s DelegationMask.top).resourcesMask = s.resourcesMask ∧
-    (DelegationMask.meet s DelegationMask.top).actionsMask = s.actionsMask ∧
-    (DelegationMask.meet s DelegationMask.top).domainsMask = s.domainsMask := by
-  simp [DelegationMask.meet, DelegationMask.top, h]
+private theorem meetDim_assoc (a b c : Option Nat) :
+    meetDim (meetDim a b) c = meetDim a (meetDim b c) := by
+  cases a <;> cases b <;> cases c <;> simp [meetDim, Nat.and_assoc]
 
-/-- Nonce registry monotonicity: inserting a consumed nonce never loses prior nonces. -/
-def recordNonce (seen : List String) (nonce : String) : List String :=
-  if nonce ∈ seen then seen else nonce :: seen
+private theorem meetDim_idem (a : Option Nat) : meetDim a a = a := by
+  cases a <;> simp [meetDim]
 
-theorem recordNonce_preserves (seen : List String) (nonce old : String)
-    (hOld : old ∈ seen) : old ∈ recordNonce seen nonce := by
-  unfold recordNonce
-  split
-  · exact hOld
-  · exact List.mem_cons_of_mem nonce hOld
+private theorem allowsDim_meet (a b : Option Nat) (k : Nat) :
+    allowsDim (meetDim a b) k = true → allowsDim a k = true ∧ allowsDim b k = true := by
+  cases a <;> cases b <;> simp [meetDim, allowsDim]
 
-/-- Stopping barrier positivity and coupled parameter invariants. -/
+/-- Delegation cannot grant permissions absent from the parent or child scope. -/
+theorem meet_monotone (p c : DelegationMask) (r a d : Nat) :
+    (DelegationMask.meet p c).allows r a d = true →
+    p.allows r a d = true ∧ c.allows r a d = true := by
+  intro h
+  simp only [DelegationMask.allows, DelegationMask.meet, Bool.and_eq_true] at h ⊢
+  obtain ⟨⟨hr, ha⟩, hd⟩ := h
+  obtain ⟨hrp, hrc⟩ := allowsDim_meet p.resources c.resources r hr
+  obtain ⟨hap, hac⟩ := allowsDim_meet p.actions c.actions a ha
+  obtain ⟨hdp, hdc⟩ := allowsDim_meet p.domains c.domains d hd
+  exact ⟨⟨⟨hrp, hap⟩, hdp⟩, ⟨⟨hrc, hac⟩, hdc⟩⟩
+
+/-- Commutativity of `DelegationMask.meet`. -/
+theorem meet_comm (a b : DelegationMask) :
+    DelegationMask.meet a b = DelegationMask.meet b a := by
+  cases a; cases b
+  simp [DelegationMask.meet, meetDim_comm, Nat.or_comm]
+
+/-- Associativity of `DelegationMask.meet`. -/
+theorem meet_assoc (a b c : DelegationMask) :
+    DelegationMask.meet (DelegationMask.meet a b) c =
+    DelegationMask.meet a (DelegationMask.meet b c) := by
+  cases a; cases b; cases c
+  simp [DelegationMask.meet, meetDim_assoc, Nat.or_assoc]
+
+/-- Idempotence of `DelegationMask.meet`. -/
+theorem meet_idem (a : DelegationMask) :
+    DelegationMask.meet a a = a := by
+  cases a
+  simp [DelegationMask.meet, meetDim_idem]
+
+/-- Left and right identity for `DelegationMask.top`. -/
+theorem meet_top_left (s : DelegationMask) :
+    DelegationMask.meet DelegationMask.top s = s := by
+  cases s
+  simp [DelegationMask.meet, DelegationMask.top, meetDim]
+
+theorem meet_top_right (s : DelegationMask) :
+    DelegationMask.meet s DelegationMask.top = s := by
+  rw [meet_comm]
+  exact meet_top_left s
+
+/-- Prohibitions (both pairwise and ordered k-tuple) only grow under `meet`. -/
+theorem prohibitions_monotone (p c : DelegationMask) (k : Nat) :
+    (p.prohibitedCompositions.testBit k = true →
+      (DelegationMask.meet p c).prohibitedCompositions.testBit k = true) ∧
+    (c.prohibitedCompositions.testBit k = true →
+      (DelegationMask.meet p c).prohibitedCompositions.testBit k = true) ∧
+    (p.prohibitedSequences.testBit k = true →
+      (DelegationMask.meet p c).prohibitedSequences.testBit k = true) ∧
+    (c.prohibitedSequences.testBit k = true →
+      (DelegationMask.meet p c).prohibitedSequences.testBit k = true) := by
+  simp only [DelegationMask.meet, Nat.testBit_or, Bool.or_eq_true]
+  exact ⟨Or.inl, Or.inr, Or.inl, Or.inr⟩
+
+/-- Fail-closed bounded-capacity nonce store matching Python `ArxivAlgorithmEngine`. -/
+@[expose] def recordNonceBounded
+    (cap : Nat) (seen : List String) (nonce : String) : Option (List String) :=
+  if nonce ∈ seen then none
+  else if seen.length < cap then some (nonce :: seen)
+  else none
+
+theorem recordNonceBounded_rejects_replay
+    (cap : Nat) (seen : List String) (nonce : String) (h : nonce ∈ seen) :
+    recordNonceBounded cap seen nonce = none := by
+  simp [recordNonceBounded, h]
+
+theorem recordNonceBounded_rejects_overflow
+    (cap : Nat) (seen : List String) (nonce : String) (h : cap ≤ seen.length) :
+    recordNonceBounded cap seen nonce = none := by
+  unfold recordNonceBounded
+  have hNot : ¬ seen.length < cap := Nat.not_lt.mpr h
+  simp [hNot]
+
+theorem recordNonceBounded_preserves
+    (cap : Nat) (seen seen' : List String) (nonce old : String)
+    (hRes : recordNonceBounded cap seen nonce = some seen')
+    (hOld : old ∈ seen) : old ∈ seen' := by
+  unfold recordNonceBounded at hRes
+  by_cases hMem : nonce ∈ seen
+  · simp [hMem] at hRes
+  · by_cases hCap : seen.length < cap
+    · simp only [hMem, ↓reduceIte, hCap, Option.some.injEq] at hRes
+      rw [← hRes]
+      exact List.mem_cons_of_mem nonce hOld
+    · simp [hMem, hCap] at hRes
+
+theorem recordNonceBounded_bounds_length
+    (cap : Nat) (seen seen' : List String) (nonce : String)
+    (hRes : recordNonceBounded cap seen nonce = some seen') :
+    seen'.length ≤ cap := by
+  unfold recordNonceBounded at hRes
+  by_cases hMem : nonce ∈ seen
+  · simp [hMem] at hRes
+  · by_cases hCap : seen.length < cap
+    · simp only [hMem, ↓reduceIte, hCap, Option.some.injEq] at hRes
+      rw [← hRes, List.length_cons]
+      omega
+    · simp [hMem, hCap] at hRes
+
+/-- Two-point bounded taint lattice (`true` = tainted, `false` = untainted). -/
+@[expose] def combineTaint (a b : Bool) : Bool := a || b
+
+@[expose] def propagateTaint (tainted declassAuthorized : Bool) : Bool :=
+  tainted && !declassAuthorized
+
+/-- Combining tainted input with any other input cannot clear the taint bit. -/
+theorem taint_non_declassification (a b : Bool) (h : a = true ∨ b = true) :
+    combineTaint a b = true := by
+  rcases h with ha | hb
+  · simp [combineTaint, ha]
+  · simp [combineTaint, hb]
+
+/-- Without an explicit authorized declassification token, taint persists. -/
+theorem taint_requires_authorization (t : Bool) (h : t = true) :
+    propagateTaint t false = true := by
+  simp [propagateTaint, h]
+
+/-- Coupled parameter invariants (unclamped). -/
 theorem coupled_alpha_valid :
-    coupledAlphaMicro > 0 ∧ coupledAlphaMicro ≤ 1000000 := by
+    coupledAlphaMicroSigned > 0 ∧ coupledAlphaMicroSigned ≤ 1000000 := by
   decide
 
 theorem coupled_tau_valid :
-    coupledThresholdTauMicro ≤ 1000000 := by
+    coupledThresholdTauMicroSigned ≥ 0 ∧ coupledThresholdTauMicroSigned ≤ 1000000 := by
   decide
 
-theorem coupled_indicators_nonempty :
-    coupledIndicatorCount > 0 := by
-  decide
+{ind_theorem}
 
 theorem conformal_barrier_at_least_one :
     1000000 / coupledAlphaMicro ≥ 1 := by
@@ -759,23 +927,37 @@ end
 
 
 def _verify_spec_coupling(params: PythonSpecParameters, spec_lean_text: str) -> Tuple[bool, List[str]]:
-    """Verifies exact 1-to-1 AST parameter parity between Python code and `Spec.lean`."""
+    """
+    Verifies exact 1-to-1 AST parameter parity between Python code and `Spec.lean`.
+    Does NOT silently clamp invalid alpha/tau values — out-of-range values fail closed.
+    """
     mismatches: List[str] = []
     if not params.ast_valid:
         mismatches.append(params.parse_error or "Python AST invalid")
     if not params.has_delegation_scope or not params.has_meet_method:
         mismatches.append("Missing DelegationScope.meet() semilattice in Python source")
-    if not params.indicators:
+    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized")
+    if not params.indicators and not allows_zero_ind:
         mismatches.append("MULTI_TOKEN_TECHNICAL_INDICATORS missing or empty in Python AST")
 
-    expected_alpha_micro = max(1, int(round(params.alpha * 1_000_000)))
-    expected_tau_micro = max(0, min(1_000_000, int(round(params.threshold_tau * 1_000_000))))
+    expected_alpha_micro, expected_tau_micro = _raw_alpha_and_tau_micro(params)
+    if expected_alpha_micro <= 0 or expected_alpha_micro > 1_000_000:
+        mismatches.append(
+            f"alpha out of valid range (0, 1]: extracted {params.alpha} ({expected_alpha_micro} micro)"
+        )
+    if expected_tau_micro < 0 or expected_tau_micro > 1_000_000:
+        mismatches.append(
+            f"threshold_tau out of valid range [0, 1]: extracted {params.threshold_tau} ({expected_tau_micro} micro)"
+        )
+
     checks = [
         (f'def expectedPaperId : String := "{_lean_escape_str(params.arxiv_paper_id)}"', "expectedPaperId"),
         (f'def coupledRuleId : String := "{_lean_escape_str(params.arxiv_rule_id)}"', "coupledRuleId"),
         (f"def coupledIndicatorCount : Nat := {len(params.indicators)}", "coupledIndicatorCount"),
-        (f"def coupledAlphaMicro : Nat := {expected_alpha_micro}", "coupledAlphaMicro"),
-        (f"def coupledThresholdTauMicro : Nat := {expected_tau_micro}", "coupledThresholdTauMicro"),
+        (f"def coupledAlphaMicro : Nat := {expected_alpha_micro if expected_alpha_micro >= 0 else 0}", "coupledAlphaMicro"),
+        (f"def coupledAlphaMicroSigned : Int := {expected_alpha_micro}", "coupledAlphaMicroSigned"),
+        (f"def coupledThresholdTauMicro : Nat := {expected_tau_micro if expected_tau_micro >= 0 else 0}", "coupledThresholdTauMicro"),
+        (f"def coupledThresholdTauMicroSigned : Int := {expected_tau_micro}", "coupledThresholdTauMicroSigned"),
     ]
     for needle, label in checks:
         if needle not in spec_lean_text:
@@ -791,8 +973,12 @@ def generate_companion_lean_spec(
     formal_papers_root: Optional[Path] = None,
     toolchain: str = DEFAULT_LEAN_TOOLCHAIN,
     link_paperlib: bool = False,
+    python_source_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Writes standalone Lake package (`lean-toolchain`, `lakefile.toml`, `ArxivSpec_<id>/Spec.lean`)."""
+    """
+    Writes standalone Lake package (`lean-toolchain`, `lakefile.toml`, `ArxivSpec_<id>/Spec.lean`)
+    and verifies AST coupling against independently re-read persisted files.
+    """
     clean_id = normalize_arxiv_id(arxiv_id) or "custom"
     id_slug = _clean_lean_ident_slug(clean_id)
     lib_name = f"ArxivSpec_{id_slug}"
@@ -845,7 +1031,14 @@ def generate_companion_lean_spec(
     root_lean_path = spec_root / f"{lib_name}.lean"
     root_lean_path.write_text(f"module\n\npublic import {lib_name}.Spec\n", encoding="utf-8")
 
-    coupling_ok, coupling_errors = _verify_spec_coupling(params, spec_text)
+    # Re-read persisted files from disk (never trust the in-memory string alone)
+    persisted_spec_text = spec_path.read_text(encoding="utf-8")
+    if python_source_path is not None and Path(python_source_path).is_file():
+        persisted_py = Path(python_source_path).read_text(encoding="utf-8")
+        reread_params = extract_python_spec_parameters(persisted_py, fallback_arxiv_id=clean_id)
+    else:
+        reread_params = extract_python_spec_parameters(source_code, fallback_arxiv_id=clean_id)
+    coupling_ok, coupling_errors = _verify_spec_coupling(reread_params, persisted_spec_text)
     return {
         "spec_root": str(spec_root),
         "spec_lean_path": str(spec_path),
@@ -853,10 +1046,78 @@ def generate_companion_lean_spec(
         "lib_name": lib_name,
         "toolchain": toolchain,
         "linked_paperlib": bool(paperlib_block),
-        "ast_params": params.to_dict(),
+        "ast_params": reread_params.to_dict(),
         "ast_coupling_passed": coupling_ok,
         "ast_coupling_errors": coupling_errors,
     }
+
+
+ALLOWED_LEAN_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
+
+def strip_lean_comments_nested(raw: str) -> str:
+    """Strips Lean 4 nested `/- ... -/` block comments and `-- ...` line comments accurately."""
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        nxt = raw[i + 1] if i + 1 < n else ""
+        if depth == 0 and not in_str and ch == "-" and nxt == "-":
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if not in_str and ch == "/" and nxt == "-":
+            depth += 1
+            i += 2
+            continue
+        if depth > 0:
+            if ch == "-" and nxt == "/":
+                depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == '"':
+            bs = 0
+            j = i - 1
+            while j >= 0 and raw[j] == "\\":
+                bs += 1
+                j -= 1
+            if bs % 2 == 0:
+                in_str = not in_str
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def scan_lean_source_for_escape_hatches(lean_files: Sequence[Path]) -> List[str]:
+    """Scans Lean 4 files (with nested comments stripped) for unsound compiler/axiom escape hatches."""
+    findings: List[str] = []
+    patterns = (
+        (r"\bsorry\b", "sorry"),
+        (r"\badmit\b", "admit"),
+        (r"\bnative_decide\b", "native_decide"),
+        (r"@\[[^\]]*\bimplemented_by\b", "@[implemented_by]"),
+        (r"@\[[^\]]*\bextern\b", "@[extern]"),
+        (r"@\[[^\]]*\bcsimp\b", "@[csimp]"),
+        (r"\battribute\s+\[[^\]]*\bimplemented_by\b", "attribute[implemented_by]"),
+        (r"\battribute\s+\[[^\]]*\bextern\b", "attribute[extern]"),
+        (r"\battribute\s+\[[^\]]*\bcsimp\b", "attribute[csimp]"),
+        (r"(?m)^\s*(?:(?:private|protected|public|noncomputable|unsafe|scoped|local)\s+)*axiom\b", "axiom_decl"),
+    )
+    for fp in lean_files:
+        if not fp.is_file():
+            continue
+        code = strip_lean_comments_nested(fp.read_text(encoding="utf-8", errors="replace"))
+        for pat, label in patterns:
+            if re.search(pat, code):
+                findings.append(f"{fp.name}:{label}")
+    return findings
 
 
 def _audit_spec_axioms_with_lean(
@@ -866,24 +1127,60 @@ def _audit_spec_axioms_with_lean(
     lake_bin: str,
     env: Dict[str, str],
     timeout_sec: int = 120,
+    target_modules: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Verifies standard Lean axioms and absence of `sorryAx` via temporary `#print axioms` check."""
-    theorems = (
-        f"{lib_name}.meet_top_left_perms",
-        f"{lib_name}.meet_top_top",
-        f"{lib_name}.meet_concrete_right_perms",
-        f"{lib_name}.recordNonce_preserves",
-        f"{lib_name}.coupled_alpha_valid",
-        f"{lib_name}.coupled_tau_valid",
-        f"{lib_name}.coupled_indicators_nonempty",
-        f"{lib_name}.conformal_barrier_at_least_one",
-    )
-    lines = [f"import {lib_name}.Spec", *[f"#print axioms {thm}" for thm in theorems]]
+    """
+    Strict allowlist axiom audit using `Lean.collectAxioms` over ALL declared constants
+    in the target module(s) (not a hardcoded theorem list or denylist), plus nested-comment
+    source scan for `@[implemented_by]`, `@[extern]`, `@[csimp]`, `native_decide`, and `axiom`,
+    and `lake env leanchecker <lib_name>` kernel replay.
+    """
+    mods = list(target_modules) if target_modules else [f"{lib_name}.Spec"]
+    imports_block = "\n".join(["import Lean", *(f"import {m}" for m in mods)])
+    mods_lit = ", ".join(f"`{m}" for m in mods)
+    import_entries = ", ".join(f"{{ module := `{m} }}" for m in mods)
+    audit_code = f"""{imports_block}
+
+open Lean
+
+def main : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  let env ← importModules #[{{ module := `Init }}, {import_entries}] {{}} (trustLevel := 0) (loadExts := false)
+  let allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
+  let targets : List Name := [{mods_lit}]
+  let mut bad : List String := []
+  let mut checked : Nat := 0
+  let ctx : Core.Context := {{ fileName := "<axiom_audit>", fileMap := default }}
+  let st0 : Core.State := {{ env := env }}
+  let modNames := env.header.moduleNames
+  for i in [:modNames.size] do
+    let mn := modNames[i]!
+    if targets.contains mn then
+      let mdata := env.header.moduleData[i]!
+      for cname in mdata.constNames do
+        checked := checked + 1
+        let (axs, _) ← Core.CoreM.toIO (Lean.collectAxioms cname) ctx st0
+        for ax in axs do
+          if !allowed.contains ax then
+            bad := (toString cname ++ ":" ++ toString ax) :: bad
+  IO.println ("CHECKED_DECLS=" ++ toString checked)
+  if bad.isEmpty then
+    IO.println "AXIOM_AUDIT=OK"
+    return 0
+  else
+    for b in bad.reverse do
+      IO.println ("FORBIDDEN_AXIOM=" ++ b)
+    IO.println "AXIOM_AUDIT=FAIL"
+    return 1
+"""
+    lean_files = list(spec_root.glob("*.lean")) + list((spec_root / lib_name).glob("*.lean"))
+    source_escape_hatches = scan_lean_source_for_escape_hatches(lean_files)
+
     with tempfile.TemporaryDirectory(prefix="arxiv_axiom_audit_") as tmpdir:
         audit_file = Path(tmpdir) / "AxiomCheck.lean"
-        audit_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        audit_file.write_text(audit_code, encoding="utf-8")
         proc = subprocess.run(
-            [lake_bin, "env", lean_bin, str(audit_file)],
+            [lake_bin, "env", lean_bin, "--run", str(audit_file)],
             cwd=str(spec_root),
             env=env,
             capture_output=True,
@@ -894,13 +1191,63 @@ def _audit_spec_axioms_with_lean(
             creationflags=_CREATE_NO_WINDOW,
         )
     out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    forbidden = ("sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler")
-    has_forbidden = any(tok in out for tok in forbidden)
+    forbidden_axioms: List[str] = []
+    checked_decls = 0
+    for ln in out.splitlines():
+        s = ln.strip()
+        if s.startswith("CHECKED_DECLS="):
+            try:
+                checked_decls = int(s.split("=", 1)[1])
+            except ValueError:
+                pass
+        elif s.startswith("FORBIDDEN_AXIOM="):
+            forbidden_axioms.append(s.split("=", 1)[1])
+
+    # Run `lake env leanchecker <lib_name>` (never invoke leanchecker.exe --version directly)
+    checker_executed = False
+    checker_passed = False
+    checker_out = ""
+    try:
+        proc_chk = subprocess.run(
+            [lake_bin, "env", "leanchecker", lib_name],
+            cwd=str(spec_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        checker_executed = True
+        checker_passed = proc_chk.returncode == 0
+        checker_out = ((proc_chk.stdout or "") + "\n" + (proc_chk.stderr or "")).strip()[-400:]
+    except Exception as exc:
+        checker_executed = False
+        checker_passed = False
+        checker_out = f"{type(exc).__name__}: {exc}"
+
+    audit_ok = (
+        proc.returncode == 0
+        and "AXIOM_AUDIT=OK" in out
+        and checked_decls > 0
+        and not forbidden_axioms
+        and not source_escape_hatches
+        and checker_executed
+        and checker_passed
+    )
     return {
         "executed": True,
         "exit_code": int(proc.returncode),
-        "passed": proc.returncode == 0 and not has_forbidden,
-        "forbidden_axioms_detected": has_forbidden,
+        "passed": audit_ok,
+        "checked_declarations": checked_decls,
+        "allowed_axioms": sorted(ALLOWED_LEAN_AXIOMS),
+        "forbidden_axioms_detected": bool(forbidden_axioms or source_escape_hatches),
+        "forbidden_axioms": forbidden_axioms,
+        "source_escape_hatches": source_escape_hatches,
+        "leanchecker_executed": checker_executed,
+        "leanchecker_passed": checker_passed,
+        "leanchecker_output": checker_out,
         "output_excerpt": out[-600:],
     }
 
@@ -917,6 +1264,7 @@ def verify_generated_code_with_formal_papers(
     elan_home: Optional[Path] = None,
     min_free_ram_gb: float = 1.5,
     timeout_sec: int = 240,
+    python_source_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Runs full `formal-papers` grounding + companion Lean 4 spec verification sequentially:
@@ -960,13 +1308,14 @@ def verify_generated_code_with_formal_papers(
             lean_spec_dir=effective_spec_dir,
             formal_papers_root=fp_root,
             link_paperlib=paperlib_prebuilt,
+            python_source_path=python_source_path,
         )
 
         script_checks: Dict[str, Any] = {
             "source_options_checked": False,
-            "source_options_passed": True,
+            "source_options_passed": None,
             "lean_lint_checked": False,
-            "lean_lint_passed": True,
+            "lean_lint_passed": None,
             "details": [],
         }
         if fp_root is not None:
@@ -1012,7 +1361,10 @@ def verify_generated_code_with_formal_papers(
                     script_checks["details"].append((p_lnt.stderr or p_lnt.stdout).strip()[:300])
 
         hw = detect_live_hardware()
-        lean_info = get_lean_versions(elan_home=elan_home)
+        lean_info = get_lean_versions(
+            elan_home=elan_home,
+            cwd=effective_spec_dir if effective_spec_dir.is_dir() else None,
+        )
         lean_build_res: Dict[str, Any] = {
             "executed": False,
             "passed": False,
@@ -1065,17 +1417,26 @@ def verify_generated_code_with_formal_papers(
                     timeout_sec=min(timeout_sec, 120),
                 )
 
-        # Fail-closed verdict: AST coupling + script checks + (if executed) Lean build & axiom audit
-        scripts_ok = script_checks["source_options_passed"] and script_checks["lean_lint_passed"]
-        lean_kernel_ok = (not lean_build_res["executed"]) or (
-            lean_build_res["passed"] and (not axiom_res["executed"] or axiom_res["passed"])
+        # Fail-closed verdict: never return `passed: True` when Lean was skipped
+        scripts_ok = (script_checks["source_options_passed"] is not False) and (
+            script_checks["lean_lint_passed"] is not False
         )
-        passed = bool(spec_info["ast_coupling_passed"] and scripts_ok and lean_kernel_ok)
+        lean_kernel_verified = bool(lean_build_res["passed"] and axiom_res.get("passed", False))
+        if not spec_info["ast_coupling_passed"] or not scripts_ok:
+            status = "failed"
+        elif not lean_build_res["executed"]:
+            status = "skipped_unverified"
+        elif lean_kernel_verified:
+            status = "verified"
+        else:
+            status = "failed"
+        passed = status == "verified"
 
         return {
             "arxiv_id": clean_id,
+            "status": status,
             "passed": passed,
-            "lean_kernel_verified": bool(lean_build_res["passed"] and axiom_res.get("passed", False)),
+            "lean_kernel_verified": lean_kernel_verified,
             "trust_boundary": (
                 "Lean 4.36.0 kernel-verified companion mathematical specification and 1-to-1 "
                 "Python AST parameter coupling (`DelegationScope`, `alpha`, `threshold_tau`, "

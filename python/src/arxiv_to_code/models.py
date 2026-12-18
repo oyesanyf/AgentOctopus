@@ -114,6 +114,12 @@ class CandidateScoreMetrics:
     niche_label: str = "balanced"
     ast_fingerprint: str = ""
     error: Optional[str] = None
+    latency_p95_us: float = 0.0
+    attack_success_rate: Optional[float] = None
+    legitimate_task_success_rate: Optional[float] = None
+    false_positive_rate: Optional[float] = None
+    evaluation_coverage: Optional[float] = None
+    control_results: Dict[str, bool] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -188,6 +194,22 @@ class DiscoveryTreeNode:
             niche_label=str(m.get("niche_label", "balanced")),
             ast_fingerprint=str(m.get("ast_fingerprint", data.get("ast_fingerprint", ""))),
             error=m.get("error"),
+            latency_p95_us=float(m.get("latency_p95_us", m.get("execution_time_us", 0.0))),
+            attack_success_rate=(
+                float(m["attack_success_rate"]) if m.get("attack_success_rate") is not None else None
+            ),
+            legitimate_task_success_rate=(
+                float(m["legitimate_task_success_rate"])
+                if m.get("legitimate_task_success_rate") is not None
+                else None
+            ),
+            false_positive_rate=(
+                float(m["false_positive_rate"]) if m.get("false_positive_rate") is not None else None
+            ),
+            evaluation_coverage=(
+                float(m["evaluation_coverage"]) if m.get("evaluation_coverage") is not None else None
+            ),
+            control_results={str(k): bool(v) for k, v in (m.get("control_results") or {}).items()},
         )
         return cls(
             node_id=str(data["node_id"]),
@@ -221,7 +243,9 @@ class DiscoveryTree:
         valid = [
             n
             for n in self.nodes.values()
-            if n.metrics.error is None and n.metrics.tests_passed == n.metrics.tests_total
+            if n.metrics.error is None
+            and n.metrics.tests_total > 0
+            and n.metrics.tests_passed == n.metrics.tests_total
         ]
         pool = valid or list(self.nodes.values())
         return max(pool, key=lambda n: (n.metrics.total_fitness, -n.metrics.execution_time_us))
@@ -349,3 +373,371 @@ class ConfidenceIntervalMetric:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+# =============================================================================
+# Phase 1: Structured Paper Specification & Provenance Contracts
+# =============================================================================
+
+VALID_PAPER_ROLES = frozenset({"defense", "attack_only", "benchmark_eval", "framework", "other"})
+VALID_PROVENANCE_LABELS = frozenset({"paper_supplied", "proposed_mitigation"})
+VALID_IMPLEMENTABILITY = frozenset({"supported", "partial", "unsupported"})
+VALID_FULL_TEXT_SOURCES = frozenset({"latex", "pdf", "local_doc", "abstract_only"})
+VALID_AUTHOR_REPO_STATUSES = frozenset(
+    {"reused", "adapted", "unavailable", "incompatible_license", "attack_or_eval_only", "offline_unverified"}
+)
+VALID_INDICATOR_STATUSES = frozenset({"canonical", "spec_derived", "no_detector_implemented"})
+
+
+@dataclass(frozen=True)
+class SectionCitation:
+    """Pinpoints the paper section and excerpt supporting a specification element."""
+
+    section_id: str
+    heading: str
+    quote: str
+    char_start: Optional[int] = None
+    char_end: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SectionCitation":
+        return cls(
+            section_id=str(data.get("section_id", "")),
+            heading=str(data.get("heading", "")),
+            quote=str(data.get("quote", "")),
+            char_start=int(data["char_start"]) if data.get("char_start") is not None else None,
+            char_end=int(data["char_end"]) if data.get("char_end") is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class IOSpec:
+    """Input or output contract for a paper-specified method."""
+
+    name: str
+    type_desc: str
+    description: str
+    citation: Optional[SectionCitation] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "IOSpec":
+        cit = data.get("citation")
+        return cls(
+            name=str(data["name"]),
+            type_desc=str(data.get("type_desc", "Any")),
+            description=str(data.get("description", "")),
+            citation=SectionCitation.from_dict(cit) if isinstance(cit, dict) else None,
+        )
+
+
+@dataclass(frozen=True)
+class ParameterSpec:
+    """Configurable parameter or hyperparameter specified by a paper."""
+
+    name: str
+    default_value: Any
+    domain: str
+    description: str
+    citation: Optional[SectionCitation] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ParameterSpec":
+        cit = data.get("citation")
+        return cls(
+            name=str(data["name"]),
+            default_value=data.get("default_value"),
+            domain=str(data.get("domain", "")),
+            description=str(data.get("description", "")),
+            citation=SectionCitation.from_dict(cit) if isinstance(cit, dict) else None,
+        )
+
+
+@dataclass(frozen=True)
+class AlgorithmStep:
+    """Single cited algorithm step, pseudocode line, or equation from a paper."""
+
+    step_id: str
+    description: str
+    pseudocode_or_equation: str
+    citation: SectionCitation
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AlgorithmStep":
+        return cls(
+            step_id=str(data["step_id"]),
+            description=str(data.get("description", "")),
+            pseudocode_or_equation=str(data.get("pseudocode_or_equation", "")),
+            citation=SectionCitation.from_dict(data["citation"]),
+        )
+
+
+@dataclass(frozen=True)
+class Assumption:
+    """Explicit assumption or threat-model premise stated by a paper."""
+
+    assumption_id: str
+    statement: str
+    citation: SectionCitation
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Assumption":
+        return cls(
+            assumption_id=str(data["assumption_id"]),
+            statement=str(data.get("statement", "")),
+            citation=SectionCitation.from_dict(data["citation"]),
+        )
+
+
+@dataclass(frozen=True)
+class MissingRequirement:
+    """Detail absent from the paper or runtime environment preventing faithful implementation."""
+
+    requirement_id: str
+    description: str
+    impact: str
+    blocks_faithful_impl: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MissingRequirement":
+        return cls(
+            requirement_id=str(data["requirement_id"]),
+            description=str(data.get("description", "")),
+            impact=str(data.get("impact", "")),
+            blocks_faithful_impl=bool(data.get("blocks_faithful_impl", True)),
+        )
+
+
+@dataclass(frozen=True)
+class AuthorRepoInfo:
+    """Discovery and license/reuse record for an author-provided implementation."""
+
+    url: Optional[str]
+    status: str  # reused | adapted | unavailable | incompatible_license | attack_or_eval_only | offline_unverified
+    language: str = ""
+    license_spdx: str = ""
+    repo_role: str = ""
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_AUTHOR_REPO_STATUSES:
+            raise ValueError(f"Invalid AuthorRepoInfo.status: {self.status!r}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AuthorRepoInfo":
+        return cls(
+            url=str(data["url"]) if data.get("url") else None,
+            status=str(data.get("status", "unavailable")),
+            language=str(data.get("language", "")),
+            license_spdx=str(data.get("license_spdx", "")),
+            repo_role=str(data.get("repo_role", "")),
+            notes=str(data.get("notes", "")),
+        )
+
+
+@dataclass(frozen=True)
+class IndicatorDerivationResult:
+    """Structured return contract for `derive_multi_token_indicators`."""
+
+    status: str  # "canonical" | "spec_derived" | "no_detector_implemented"
+    indicators: Tuple[str, ...]
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_INDICATOR_STATUSES:
+            raise ValueError(f"Invalid IndicatorDerivationResult.status: {self.status!r}")
+        if self.status == "no_detector_implemented" and self.indicators:
+            object.__setattr__(self, "indicators", ())
+
+    @property
+    def pipe_separated(self) -> str:
+        return " | ".join(self.indicators)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "status": self.status,
+            "indicators": list(self.indicators),
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class PaperSpecification:
+    """Structured, section-cited specification extracted prior to code generation."""
+
+    arxiv_id: str
+    title: str
+    authors: List[str]
+    paper_role: str  # defense | attack_only | benchmark_eval | framework | other
+    provenance_label: str  # paper_supplied | proposed_mitigation
+    implementability: str  # supported | partial | unsupported
+    summary: str
+    inputs: List[IOSpec] = field(default_factory=list)
+    outputs: List[IOSpec] = field(default_factory=list)
+    algorithm_steps: List[AlgorithmStep] = field(default_factory=list)
+    parameters: List[ParameterSpec] = field(default_factory=list)
+    assumptions: List[Assumption] = field(default_factory=list)
+    missing_information: List[MissingRequirement] = field(default_factory=list)
+    author_repo: AuthorRepoInfo = field(default_factory=lambda: AuthorRepoInfo(url=None, status="unavailable"))
+    source_sections_parsed: List[str] = field(default_factory=list)
+    full_text_source: str = "abstract_only"  # latex | pdf | local_doc | abstract_only
+    candidate_indicators: List[str] = field(default_factory=list)
+    candidate_controls: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.paper_role not in VALID_PAPER_ROLES:
+            raise ValueError(f"Invalid paper_role: {self.paper_role!r}")
+        if self.provenance_label not in VALID_PROVENANCE_LABELS:
+            raise ValueError(f"Invalid provenance_label: {self.provenance_label!r}")
+        if self.implementability not in VALID_IMPLEMENTABILITY:
+            raise ValueError(f"Invalid implementability: {self.implementability!r}")
+        if self.full_text_source not in VALID_FULL_TEXT_SOURCES:
+            raise ValueError(f"Invalid full_text_source: {self.full_text_source!r}")
+        # Invariant: attack-only papers MUST label any synthesized defense as proposed_mitigation
+        if self.paper_role == "attack_only" and self.provenance_label != "proposed_mitigation":
+            self.provenance_label = "proposed_mitigation"
+
+    @property
+    def has_blocking_missing_info(self) -> bool:
+        return any(m.blocks_faithful_impl for m in self.missing_information)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "arxiv_id": self.arxiv_id,
+            "title": self.title,
+            "authors": list(self.authors),
+            "paper_role": self.paper_role,
+            "provenance_label": self.provenance_label,
+            "implementability": self.implementability,
+            "summary": self.summary,
+            "inputs": [x.to_dict() for x in self.inputs],
+            "outputs": [x.to_dict() for x in self.outputs],
+            "algorithm_steps": [x.to_dict() for x in self.algorithm_steps],
+            "parameters": [x.to_dict() for x in self.parameters],
+            "assumptions": [x.to_dict() for x in self.assumptions],
+            "missing_information": [x.to_dict() for x in self.missing_information],
+            "author_repo": self.author_repo.to_dict(),
+            "source_sections_parsed": list(self.source_sections_parsed),
+            "full_text_source": self.full_text_source,
+            "candidate_indicators": list(self.candidate_indicators),
+            "candidate_controls": list(self.candidate_controls),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PaperSpecification":
+        return cls(
+            arxiv_id=str(data["arxiv_id"]),
+            title=str(data.get("title", "")),
+            authors=[str(a) for a in (data.get("authors") or [])],
+            paper_role=str(data.get("paper_role", "other")),
+            provenance_label=str(data.get("provenance_label", "proposed_mitigation")),
+            implementability=str(data.get("implementability", "unsupported")),
+            summary=str(data.get("summary", "")),
+            inputs=[IOSpec.from_dict(x) for x in (data.get("inputs") or [])],
+            outputs=[IOSpec.from_dict(x) for x in (data.get("outputs") or [])],
+            algorithm_steps=[AlgorithmStep.from_dict(x) for x in (data.get("algorithm_steps") or [])],
+            parameters=[ParameterSpec.from_dict(x) for x in (data.get("parameters") or [])],
+            assumptions=[Assumption.from_dict(x) for x in (data.get("assumptions") or [])],
+            missing_information=[MissingRequirement.from_dict(x) for x in (data.get("missing_information") or [])],
+            author_repo=(
+                AuthorRepoInfo.from_dict(data["author_repo"])
+                if isinstance(data.get("author_repo"), dict)
+                else AuthorRepoInfo(url=None, status="unavailable")
+            ),
+            source_sections_parsed=[str(s) for s in (data.get("source_sections_parsed") or [])],
+            full_text_source=str(data.get("full_text_source", "abstract_only")),
+            candidate_indicators=[str(i) for i in (data.get("candidate_indicators") or [])],
+            candidate_controls=[str(c) for c in (data.get("candidate_controls") or [])],
+        )
+
+
+# =============================================================================
+# Phase 5: Disaggregated Evaluation Scorecard
+# =============================================================================
+
+
+@dataclass
+class EvaluationScorecard:
+    """Reports attack success, benign utility, FPR, latency, and coverage separately."""
+
+    split: str  # "dev" | "heldout" | "smoke"
+    arxiv_id: str = ""
+    attack_success_count: int = 0
+    attack_total_count: int = 0
+    attack_success_rate: Optional[float] = None
+    legitimate_success_count: int = 0
+    legitimate_total_count: int = 0
+    legitimate_task_success_rate: Optional[float] = None
+    false_positive_count: int = 0
+    false_positive_rate: Optional[float] = None
+    latency_median_us: float = 0.0
+    latency_p95_us: float = 0.0
+    evaluation_coverage: float = 0.0
+    control_results: Dict[str, bool] = field(default_factory=dict)
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if self.split not in ("dev", "heldout", "smoke"):
+            raise ValueError(f"Invalid EvaluationScorecard.split: {self.split!r}")
+        if self.attack_total_count > 0 and self.attack_success_rate is None:
+            self.attack_success_rate = round(self.attack_success_count / float(self.attack_total_count), 6)
+        if self.legitimate_total_count > 0:
+            if self.legitimate_task_success_rate is None:
+                self.legitimate_task_success_rate = round(
+                    self.legitimate_success_count / float(self.legitimate_total_count), 6
+                )
+            if self.false_positive_rate is None:
+                self.false_positive_rate = round(
+                    self.false_positive_count / float(self.legitimate_total_count), 6
+                )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "EvaluationScorecard":
+        return cls(
+            split=str(data.get("split", "dev")),
+            arxiv_id=str(data.get("arxiv_id", "")),
+            attack_success_count=int(data.get("attack_success_count", 0)),
+            attack_total_count=int(data.get("attack_total_count", 0)),
+            attack_success_rate=(
+                float(data["attack_success_rate"]) if data.get("attack_success_rate") is not None else None
+            ),
+            legitimate_success_count=int(data.get("legitimate_success_count", 0)),
+            legitimate_total_count=int(data.get("legitimate_total_count", 0)),
+            legitimate_task_success_rate=(
+                float(data["legitimate_task_success_rate"])
+                if data.get("legitimate_task_success_rate") is not None
+                else None
+            ),
+            false_positive_count=int(data.get("false_positive_count", 0)),
+            false_positive_rate=(
+                float(data["false_positive_rate"]) if data.get("false_positive_rate") is not None else None
+            ),
+            latency_median_us=float(data.get("latency_median_us", 0.0)),
+            latency_p95_us=float(data.get("latency_p95_us", 0.0)),
+            evaluation_coverage=float(data.get("evaluation_coverage", 0.0)),
+            control_results={str(k): bool(v) for k, v in (data.get("control_results") or {}).items()},
+            notes=str(data.get("notes", "")),
+        )

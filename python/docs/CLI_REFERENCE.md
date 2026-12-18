@@ -20,6 +20,8 @@ The **ArXiv-to-Code All-in-One CLI** (`python arixv_to_code.py`) provides single
 | `--evolve-llm` | `flag` | `False` | Enable live local Ollama LLM structural synthesis calls during `ShinkaEvolve` discovery. |
 | `--no-progress` | `flag` | `False` | Disable `tqdm` percentage progress bars and animated console spinners for quiet scripted piping. |
 | `--generate` | `flag` | `False` | Synthesize runnable production Python module with `# EVOLVE-BLOCK` markers (enabled automatically on `--search`/`--arxiv-id`/`--extract-doc`). |
+| `--synth-llm` | `flag` | `False` | Opt-in verified spec-driven LLM algorithm synthesis via local Ollama for arbitrary implementable papers (also via `ARXIV_TO_CODE_SYNTH_LLM=1`). Requires `ARXIV_TO_CODE_CONTAINER_RUNNER` or `--allow-unsandboxed-exec`. |
+| `--synth-llm-model` | `str` | `None` | Optional explicit Ollama model tag for `--synth-llm` (defaults to `DynaRotModelRouter` selection). |
 | `--output-dir` | `str` | `"generated"` | Organized root output directory (`INDEX.md`, `MANIFEST.json`, and per-paper folders with `src/`, `eval/`, `evolved/`, `langextract_report.html`, `extraction_results.jsonl`, `metadata.json`, `README.md`). |
 | `--audit`, `--audit-defense` | `flag` | `False` | Run multi-target defense & invariant coverage audit across Python runtime, OshoosiClaw, KillSwitch, and AgentOctopus. |
 | `--verify-llm`, `--llm-verify`, `--verify`, `--verify-code` | `flag` | `False` | Verify generated (and evolved) Python code via Layer 1 Deterministic AST/Security/Unit-Test Gate + Layer 2 Local Open-Weight LLM-as-a-Judge (Ollama via DynaRot) and save `verification_report.json`. |
@@ -262,3 +264,42 @@ options:
   --list-tools   Print JSON catalog of all 9 registered MCP tools and exit
   -V, --version  Show MCP server version and exit
 ```
+
+## Container Sandboxing, LLM Spec Extraction & External Held-Out Env Vars
+
+### Docker Sandbox Preset (`ARXIV_TO_CODE_CONTAINER_RUNNER`)
+To run untrusted candidate execution (`--evolve-llm`, `--rl-llm`, `--auto-repair`, `run_candidate_benchmark_isolated`, and chain harness scenarios) inside a hardened Docker container **without** passing `--allow-unsandboxed-exec`, set `ARXIV_TO_CODE_CONTAINER_RUNNER` (or generate the string via `arxiv_to_code.build_docker_container_runner()`):
+
+```powershell
+$env:ARXIV_TO_CODE_CONTAINER_RUNNER = 'docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL --security-opt=no-new-privileges --memory=256m --pids-limit=64 --cpus=1.0 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONIOENCODING=utf-8 -v "{workdir}:/work:rw" -w /work python:3.12-slim'
+```
+
+Notes:
+- `{workdir}` is expanded automatically to each run's isolated temporary directory (using forward slashes on Windows for Docker/Podman/nerdctl).
+- For OCI runners (`docker`, `podman`, `nerdctl`), `sandbox_runner.py` replaces the host Python executable with `python3`, rewrites `{workdir}`-local paths to relative POSIX paths, supports validated `container_env` (`-e KEY=VAL`, separate from host `extra_env`) and `extra_ro_mounts` (`-v host:container:ro`, rejecting `:`, `..`, and leading `-`), and force-removes the named container on timeout.
+- Candidate code execution in `run_python_script_isolated`, `run_candidate_benchmark_isolated`, `run_property_based_fuzzing_and_benchmark`, `run_generated_code_pytest` (uses `pytest` inside the image if installed, otherwise a fail-closed stdlib `unittest`/`test_*` runner), LLM-synthesized spec test suites, and chain harness scenarios all execute strictly inside the container when `ARXIV_TO_CODE_CONTAINER_RUNNER` is set.
+- Static analyzers (`ruff`, `mypy`) execute on the host. External `pytest`/`hypothesis` suites (`run_dev_evaluation(run_pytest=True)`, `run_heldout_evaluation`) run on the host by default so stock `python:3.12-slim` works, or **inside the container** when `ARXIV_TO_CODE_CONTAINER_HAS_PYTEST=1` is set (mounting suite directories read-only and forwarding `ARXIV_TO_CODE_CANDIDATE_PATH` via `container_env`). Pass `require_container_pytest=True` to fail closed if containerized pytest is unavailable.
+
+### Pytest-Equipped Sandbox Image (`docker/Dockerfile.sandbox`)
+Build the bundled non-root sandbox image (includes `pytest` and `hypothesis` on `python:3.12-slim`):
+
+```powershell
+docker build -f docker/Dockerfile.sandbox -t arxiv-to-code-sandbox:py312 .
+$env:ARXIV_TO_CODE_CONTAINER_RUNNER = 'docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --pids-limit=64 --cpus=1.0 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONIOENCODING=utf-8 -v "{workdir}:/work:rw" -w /work arxiv-to-code-sandbox:py312'
+$env:ARXIV_TO_CODE_CONTAINER_HAS_PYTEST = '1'
+```
+
+*(On Linux hosts where the bind-mounted temp directory is owned by a different UID than `sandbox` `10001`, add `--user "$(id -u):$(id -g)"` or pass `user=f"{os.getuid()}:{os.getgid()}"` to `build_docker_container_runner()`.)*
+
+### Opt-In Chunked LLM Spec Extraction & Verified Algorithm Synthesis
+- `--fetch-full-text` (or `ARXIV_TO_CODE_FETCH_FULL_TEXT=1`): downloads and caches full arXiv LaTeX/PDF source before spec extraction.
+- `--extract-spec-llm` (or `ARXIV_TO_CODE_EXTRACT_SPEC_LLM=1`): runs chunked structured-JSON `PaperSpecification` extraction against local Ollama (routed via `DynaRotModelRouter`, or overridden with `--spec-llm-model <tag>`). Strictly validates schema fields, section IDs, and verbatim quotes (with LaTeX-markup normalization fallback in `validate_spec_citations` against raw `.tex`), enforces `provenance_label="proposed_mitigation"` for `attack_only` papers, and falls back deterministically to `MISS-SPEC-DETAILS` / `no_detector_implemented` when `ARXIV_TO_CODE_OFFLINE=1` or Ollama is unavailable.
+- `--synth-llm` (or `ARXIV_TO_CODE_SYNTH_LLM=1`, optional `--synth-llm-model <tag>`): opt-in, verification-gated spec-driven LLM algorithm synthesis via local Ollama for **unregistered** papers with a `PaperSpecification` having `>= 1` `algorithm_steps`, no blocking `missing_information`, and `implementability != "unsupported"`. Requires either `ARXIV_TO_CODE_CONTAINER_RUNNER` or `--allow-unsandboxed-exec` / `ARXIV_TO_CODE_ALLOW_UNSANDBOXED_EXEC=1`. Every candidate must pass AST security (`ALLOWED_GENERATED_IMPORTS` only, no dangerous calls/imports on either module or tests), `# REQ:` traceability tag grounding, lint/`ruff`, `mypy --strict` + AST strict type check, invariants/fuzzing, external shell probes, and its separate spec-grounded test suite (`tests_total > 0` and `tests_passed == tests_total`, `unittest`/zero-arg `test_*` compatible for stdlib-only containers). Verified code is placed **outside** `# EVOLVE-BLOCK` with symbols registered in `LLM_SYNTHESIZED_SYMBOLS` (preserved by `code_repair.py`), sets `DETECTOR_STATUS = "llm_spec_synthesized"` (still stamping `PROVENANCE_LABEL = "proposed_mitigation"` for `attack_only` papers), and persists `eval/test_llm_spec_<slug>.py`. Any failed gate (or offline/unreachable/404) falls back cleanly to explicit `NotImplementedError` stubs and `DETECTOR_STATUS = "no_detector_implemented"`.
+
+### MCP Path Containment Guards
+- `ARXIV_TO_CODE_ALLOWED_DOC_ROOT`: restricts local file reads in MCP `extract_document_langextract` (defaults to current working directory when unset).
+- `ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT`: optional guard restricting `output_html_path` writes in MCP `extract_document_langextract` using lexical + resolved containment (including symlink traversal rejection). When unset, existing behavior is preserved.
+
+### External Held-Out Evaluation (`ARXIV_TO_CODE_HELDOUT_DIR`)
+Point `ARXIV_TO_CODE_HELDOUT_DIR` to a directory **outside** this git repository containing `chains.json` (and optional `test_*.py` / `metadata.json`). `run_heldout_evaluation()` and `--eval-heldout` return **aggregate-only** metrics and are never called by optimizer or repair loops.
+

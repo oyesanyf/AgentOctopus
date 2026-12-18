@@ -315,7 +315,8 @@ def test_end_to_end_nextgen_rl_6policy_benchmark_cli_and_mcp(tmp_path: Path, cap
         show_progress=False,
     )
     assert rep["nextgen_rl_enabled"] is True
-    assert rep["champion_metrics"]["tests_passed"] == 7
+    assert rep["champion_metrics"]["tests_total"] > 0
+    assert rep["champion_metrics"]["tests_passed"] == rep["champion_metrics"]["tests_total"]
     assert (pool_dir / "trace_pool.jsonl").is_file()
     assert (pool_dir / "experience_playbook.json").is_file()
     assert (pool_dir / "skills_library.json").is_file()
@@ -342,6 +343,7 @@ def test_end_to_end_nextgen_rl_6policy_benchmark_cli_and_mcp(tmp_path: Path, cap
             "2608.15888",
             "--rl",
             "--rl-nextgen",
+            "--rl-benchmark",
             "--rl-cycles",
             "1",
             "--rl-budget",

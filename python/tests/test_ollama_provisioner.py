@@ -109,6 +109,7 @@ def test_live_loopback_ndjson_streaming_pull_and_dynamic_provisioning(monkeypatc
             gpu_count=1,
         ),
     )
+    monkeypatch.delenv("ARXIV_TO_CODE_DISABLE_AUTOPROVISION", raising=False)
     state: Dict[str, Any] = {
         "installed": ["hf.co/ggml-org/Bespoke-Nimble-9B-v3-GGUF:Q4_K_M"],
         "pulled_requests": [],

@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .langextract_engine import AnnotatedDocument, normalize_arxiv_id, save_langextract_artifacts
+from .langextract_engine import AnnotatedDocument, normalize_arxiv_id, safe_slug, save_langextract_artifacts
 
 
 def _slugify_title(title: str, max_words: int = 4) -> str:
@@ -50,7 +50,7 @@ def prepare_paper_workspace(
     root.mkdir(parents=True, exist_ok=True)
 
     clean_id = normalize_arxiv_id(paper.get("arxiv_id", "custom")) or "custom"
-    id_slug = clean_id.replace(".", "_").replace("-", "_")
+    id_slug = safe_slug(clean_id)
     title_slug = _slugify_title(paper.get("title", "paper"))
     folder_name = f"arxiv_{id_slug}_{title_slug}"
 
@@ -90,6 +90,10 @@ def write_organized_paper_artifacts(
     rl_report: Optional[Dict[str, Any]] = None,
     repaired_code: Optional[str] = None,
     formal_papers_report: Optional[Dict[str, Any]] = None,
+    paper_spec: Optional[Dict[str, Any]] = None,
+    traceability_markdown: Optional[str] = None,
+    dev_scorecard: Optional[Dict[str, Any]] = None,
+    heldout_scorecard: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Writes all organized paper artifacts (`src/`, `eval/`, `evolved/`, `metadata.json`,
@@ -104,7 +108,7 @@ def write_organized_paper_artifacts(
     evolved_dir = paths["evolved_dir"]
 
     clean_id = code_bundle.get("clean_arxiv_id") or normalize_arxiv_id(paper.get("arxiv_id", "custom"))
-    id_slug = clean_id.replace(".", "_").replace("-", "_")
+    id_slug = safe_slug(clean_id)
 
     # 1. Save synthesized Python module & deterministic evaluator
     module_path = src_dir / f"arxiv_{id_slug}_module.py"
@@ -112,6 +116,33 @@ def write_organized_paper_artifacts(
 
     scorer_path = eval_dir / f"evaluate_arxiv_{id_slug}.py"
     scorer_path.write_text(code_bundle["deterministic_scoring_script"], encoding="utf-8")
+
+    llm_spec_test_path_str = ""
+    llm_spec_test_code = code_bundle.get("llm_spec_test_code")
+    if isinstance(llm_spec_test_code, str) and llm_spec_test_code.strip():
+        llm_test_dest = eval_dir / f"test_llm_spec_{id_slug}.py"
+        llm_test_dest.write_text(llm_spec_test_code, encoding="utf-8")
+        llm_spec_test_path_str = str(llm_test_dest)
+
+    # 1b. Save spec.json & traceability.md when provided
+    spec_path_str = ""
+    if paper_spec is not None:
+        spec_dest = paper_dir / "spec.json"
+        spec_dest.write_text(json.dumps(paper_spec, indent=2), encoding="utf-8")
+        spec_path_str = str(spec_dest)
+    trace_path_str = ""
+    if traceability_markdown is not None:
+        trace_dest = paper_dir / "traceability.md"
+        trace_dest.write_text(traceability_markdown, encoding="utf-8")
+        trace_path_str = str(trace_dest)
+    scorecards_path_str = ""
+    if dev_scorecard is not None or heldout_scorecard is not None:
+        sc_dest = eval_dir / "scorecards.json"
+        sc_dest.write_text(
+            json.dumps({"dev": dev_scorecard, "heldout": heldout_scorecard}, indent=2),
+            encoding="utf-8",
+        )
+        scorecards_path_str = str(sc_dest)
 
     # 2. Save Google LangExtract JSONL + Interactive HTML report
     lx_paths = save_langextract_artifacts(
@@ -207,7 +238,14 @@ def write_organized_paper_artifacts(
         "title": paper.get("title", ""),
         "published": paper.get("published", ""),
         "url": paper.get("url", ""),
-        "code_repo_url": paper.get("code_repo_url", code_bundle.get("code_repo_url", "")),
+        "code_repo_url": paper.get("code_repo_url") or code_bundle.get("code_repo_url", ""),
+        "paper_role": (paper_spec or {}).get("paper_role") or code_bundle.get("paper_role", "other"),
+        "provenance_label": (paper_spec or {}).get("provenance_label") or code_bundle.get("provenance_label", "proposed_mitigation"),
+        "implementability": (paper_spec or {}).get("implementability") or code_bundle.get("implementability", "unsupported"),
+        "detector_status": code_bundle.get("detector_status", "no_detector_implemented"),
+        "llm_synthesis": code_bundle.get("llm_synthesis", {}),
+        "author_repo": (paper_spec or {}).get("author_repo", {"url": paper.get("code_repo_url") or code_bundle.get("code_repo_url", ""), "status": code_bundle.get("author_repo_status", "unavailable")}),
+        "scorecards": {"dev": dev_scorecard, "heldout": heldout_scorecard},
         "rank_score": paper.get("rank_score", 0.0),
         "priority_tier": paper.get("priority_tier", ""),
         "score_breakdown": paper.get("score_breakdown", {}),
@@ -254,6 +292,10 @@ def write_organized_paper_artifacts(
             "repaired_module": repaired_module_path_str,
             "formal_papers_report": formal_papers_report_path_str,
             "lean_spec_dir": lean_spec_path_str,
+            "spec_json": spec_path_str,
+            "traceability_md": trace_path_str,
+            "scorecards_json": scorecards_path_str,
+            "llm_spec_test": llm_spec_test_path_str,
         },
         "formal_papers_summary": (
             {
@@ -461,7 +503,15 @@ def write_organized_paper_artifacts(
         "repaired_module": (
             f"{rel_folder}/verified/repaired_arxiv_{id_slug}.py" if repaired_module_path_str else ""
         ),
-        "formal_papers_verified": bool(formal_papers_report.get("passed")) if formal_papers_report else False,
+        "formal_papers_verified": bool(formal_papers_report.get("lean_kernel_verified")) if formal_papers_report else False,
+        "paper_role": (paper_spec or {}).get("paper_role") or code_bundle.get("paper_role", "other"),
+        "provenance_label": (paper_spec or {}).get("provenance_label") or code_bundle.get("provenance_label", "proposed_mitigation"),
+        "implementability": (paper_spec or {}).get("implementability") or code_bundle.get("implementability", "unsupported"),
+        "author_repo": (paper_spec or {}).get("author_repo", {}),
+        "spec_json": f"{rel_folder}/spec.json" if spec_path_str else "",
+        "traceability_md": f"{rel_folder}/traceability.md" if trace_path_str else "",
+        "llm_spec_test": f"{rel_folder}/eval/test_llm_spec_{id_slug}.py" if llm_spec_test_path_str else "",
+        "llm_synth_verified": bool((code_bundle.get("llm_synthesis") or {}).get("verified", False)),
         "formal_papers_report": (
             f"{rel_folder}/formal_papers_report.json" if formal_papers_report_path_str else ""
         ),
@@ -535,6 +585,10 @@ def write_organized_paper_artifacts(
         "repaired_module": repaired_module_path_str,
         "formal_papers_report": formal_papers_report_path_str,
         "lean_spec_dir": lean_spec_path_str,
+        "spec_json": spec_path_str,
+        "traceability_md": trace_path_str,
+        "scorecards_json": scorecards_path_str,
+        "llm_spec_test": llm_spec_test_path_str,
         "manifest_json": str(manifest_path),
         "index_md": str(index_path),
     }

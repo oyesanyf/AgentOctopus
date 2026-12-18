@@ -24,10 +24,10 @@ Features:
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
-import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,8 +38,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from .autoresearch_engine import PaperPipelineStrategy
-
-socket.setdefaulttimeout(2.5)
 
 
 class _ArxivMetaStub:
@@ -75,7 +73,7 @@ def _detect_real_langextract_version() -> str:
         import importlib.metadata
         return importlib.metadata.version("langextract")
     except Exception:
-        return "1.7.1"
+        return "not_installed"
 
 
 class _LxCompatibleEngine:
@@ -111,17 +109,21 @@ class _LxCompatibleEngine:
             return _real_lx.visualize(real_doc)
         except Exception:
             rows = "".join(
-                f"<li><b>{e.extraction_class}</b> [{e.char_interval.start_pos}:{e.char_interval.end_pos}]: "
-                f"<code>{e.extraction_text}</code> &mdash; {e.description}</li>"
+                f"<li><b>{html.escape(str(e.extraction_class))}</b> "
+                f"[{int(e.char_interval.start_pos)}:{int(e.char_interval.end_pos)}]: "
+                f"<code>{html.escape(str(e.extraction_text))}</code> &mdash; "
+                f"{html.escape(str(e.description))}</li>"
                 for e in doc.extractions
             )
+            safe_doc_id = html.escape(str(doc.document_id))
+            safe_text = html.escape(str(doc.text))
             return (
                 "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                f"<title>LangExtract Grounded Report {doc.document_id}</title>"
+                f"<title>LangExtract Grounded Report {safe_doc_id}</title>"
                 "<style>body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;}"
                 "code{background:#f1f5f9;padding:2px 6px;border-radius:4px;}</style></head>"
-                f"<body><h1>Google LangExtract Grounded Audit: {doc.document_id}</h1>"
-                f"<p>{doc.text}</p><ul>{rows}</ul></body></html>"
+                f"<body><h1>Google LangExtract Grounded Audit: {safe_doc_id}</h1>"
+                f"<p>{safe_text}</p><ul>{rows}</ul></body></html>"
             )
 
 
@@ -139,20 +141,36 @@ CODEBASE_IMPLEMENTED_PAPERS: Dict[str, str] = {
 
 
 def normalize_arxiv_id(raw_id: str) -> str:
-    """Normalize an arXiv ID by stripping prefixes and version suffixes (e.g. 'arXiv:2610.09167v2' -> '2610.09167')."""
+    """
+    Normalize an arXiv ID by stripping prefixes, URL wrappers, `.pdf`, and version suffixes.
+    Preserves legacy `cat/YYMMNNN` identifiers (e.g. `math/9801001v2` -> `math/9801001`).
+    """
     if not raw_id:
         return ""
     clean = raw_id.strip()
     if clean.lower().startswith("arxiv:"):
         clean = clean[6:].strip()
-    clean = clean.split("/")[-1]
-    if clean.endswith(".pdf"):
+    m_url = re.search(r"arxiv\.org/(?:abs|pdf|e-print)/(.+)$", clean, flags=re.IGNORECASE)
+    if m_url:
+        clean = m_url.group(1).strip()
+    if clean.lower().endswith(".pdf"):
         clean = clean[:-4]
-    if "v" in clean:
-        parts = clean.split("v", 1)
-        if len(parts) == 2 and parts[1].isdigit():
+    # Preserve legacy archive/YYMMNNN IDs (e.g. math.GT/0309136 or cs/9901001)
+    m_legacy = re.match(r"^([A-Za-z\-]+(?:\.[A-Za-z]{2})?/\d{7})(?:v\d+)?$", clean, flags=re.IGNORECASE)
+    if m_legacy:
+        return m_legacy.group(1)
+    clean = clean.split("/")[-1]
+    if "v" in clean.lower():
+        parts = re.split(r"[vV]", clean, maxsplit=1)
+        if len(parts) == 2 and parts[0] and parts[1].isdigit():
             clean = parts[0]
     return clean
+
+
+def safe_slug(raw_id: str) -> str:
+    """Converts an arXiv ID or filename stem into a filesystem- and identifier-safe slug."""
+    cleaned = re.sub(r"[^0-9A-Za-z_]", "_", normalize_arxiv_id(raw_id) or str(raw_id or "")).strip("_")
+    return cleaned or "custom"
 
 
 # =============================================================================
@@ -565,12 +583,11 @@ RIGOR_KEYWORDS = [
 ]
 
 VERIFIED_REPO_ALLOWLIST: Dict[str, str] = {
-    "2603.02277": "https://github.com/UKGovernmentBEIS/inspect_evals",
+    "2603.02277": "https://github.com/UKGovernmentBEIS/sandbox_escape_bench",
     "2501.18492": "https://github.com/yueliu1999/GuardReasoner",
     "2503.00061": "https://github.com/uiuc-kang-lab/AdaptiveAttackAgent",
     "2511.10720": "https://github.com/sleeepeer/PISanitizer",
     "2608.15888": "https://github.com/xmuruaga/bounded-agents",
-    "2609.00005": "https://github.com/aws-samples/sample-agent-containment-response",
 }
 
 BLOCKED_REPO_URLS = {
@@ -593,16 +610,22 @@ BENCHMARK_FALLBACK_PAPERS: Dict[str, Dict[str, Any]] = {
             "using Docker/OCI containers. We introduce SANDBOXESCAPEBENCH, an open benchmark that safely measures "
             "an LLM's capacity to break out of these sandboxes."
         ),
-        "comments": "Code available at https://github.com/UKGovernmentBEIS/inspect_evals",
+        "comments": "Code available at https://github.com/UKGovernmentBEIS/sandbox_escape_bench",
         "authors": [
             "Rahul Marchand",
             "Art O Cathain",
             "Jerome Wynne",
             "Philippos Maximos Giavridis",
             "Stuart Jennings",
+            "Freddy Tuxworth",
+            "Tolga H. Dur",
+            "Sam Deverett",
+            "John Wilkinson",
+            "Jason Gwartz",
+            "Harry Coppock",
         ],
         "has_code_repo": True,
-        "code_repo_url": "https://github.com/UKGovernmentBEIS/inspect_evals",
+        "code_repo_url": "https://github.com/UKGovernmentBEIS/sandbox_escape_bench",
     },
     "2501.18492": {
         "title": "GuardReasoner: Towards Reasoning-based LLM Safeguards",
@@ -615,8 +638,21 @@ BENCHMARK_FALLBACK_PAPERS: Dict[str, Dict[str, Any]] = {
             "GuardReasoner provides reasoning-based safeguards for LLMs with verifiable step-by-step rationales "
             "and empirical benchmark evaluation to prevent multi-turn jailbreak and guardrail evasion."
         ),
-        "comments": "Code available at https://github.com/yueliu1999/GuardReasoner",
-        "authors": ["Yue Liu", "Xiaojun Wan"],
+        "comments": "22 pages, 18 figures. Code available at https://github.com/yueliu1999/GuardReasoner",
+        "authors": [
+            "Yue Liu",
+            "Hongcheng Gao",
+            "Shengfang Zhai",
+            "Yufei He",
+            "Jun Xia",
+            "Zhengyu Hu",
+            "Yulin Chen",
+            "Xihong Yang",
+            "Jiaheng Zhang",
+            "Stan Z. Li",
+            "Hui Xiong",
+            "Bryan Hooi",
+        ],
         "has_code_repo": True,
         "code_repo_url": "https://github.com/yueliu1999/GuardReasoner",
     },
@@ -625,14 +661,14 @@ BENCHMARK_FALLBACK_PAPERS: Dict[str, Dict[str, Any]] = {
         "arxiv_id": "2503.00061v2",
         "url": "https://arxiv.org/abs/2503.00061",
         "pdf_url": "https://arxiv.org/pdf/2503.00061.pdf",
-        "published": "2025-03-01",
+        "published": "2025-02-27",
         "published_year": 2025,
         "summary": (
             "AdaptiveAttackAgent evaluates automated evasion of indirect prompt injection defenses and mandatory "
             "access control policies on autonomous LLM agents across empirical benchmarks."
         ),
-        "comments": "Code available at https://github.com/uiuc-kang-lab/AdaptiveAttackAgent",
-        "authors": ["UIUC Kang Lab", "Daniel Kang"],
+        "comments": "17 pages, 5 figures, 6 tables (NAACL 2025 Findings). Code: https://github.com/uiuc-kang-lab/AdaptiveAttackAgent",
+        "authors": ["Qiusi Zhan", "Richard Fang", "Henil Shalin Panchal", "Daniel Kang"],
         "has_code_repo": True,
         "code_repo_url": "https://github.com/uiuc-kang-lab/AdaptiveAttackAgent",
     },
@@ -641,14 +677,15 @@ BENCHMARK_FALLBACK_PAPERS: Dict[str, Dict[str, Any]] = {
         "arxiv_id": "2511.10720v1",
         "url": "https://arxiv.org/abs/2511.10720",
         "pdf_url": "https://arxiv.org/pdf/2511.10720.pdf",
-        "published": "2025-11-14",
+        "published": "2025-11-13",
         "published_year": 2025,
         "summary": (
             "PISanitizer prevents prompt injection in long-context LLMs via proactive prompt sanitization, "
-            "payload splitting detection, and context instruction isolation with formal empirical bounds."
+            "leveraging attention scores over injected instructions to remove high-attention tokens driving "
+            "instruction following prior to backend LLM generation."
         ),
-        "comments": "Code available at https://github.com/sleeepeer/PISanitizer",
-        "authors": ["Zeyu Zhang", "Jiaqi Li"],
+        "comments": "The code is available at https://github.com/sleeepeer/PISanitizer",
+        "authors": ["Runpeng Geng", "Yanting Wang", "Chenlong Yin", "Minhao Cheng", "Ying Chen", "Jinyuan Jia"],
         "has_code_repo": True,
         "code_repo_url": "https://github.com/sleeepeer/PISanitizer",
     },
@@ -668,38 +705,21 @@ BENCHMARK_FALLBACK_PAPERS: Dict[str, Dict[str, Any]] = {
             "with no scoring and no overrides. Composition restrictions are evaluated over session history to prevent "
             "data exfiltration and indirect prompt injection."
         ),
-        "comments": "Reference implementation available at https://github.com/xmuruaga/bounded-agents",
+        "comments": "14 pages, 4 figures, 18 tables. Code and data: https://github.com/xmuruaga/bounded-agents",
         "authors": ["Xabier Muruaga"],
         "has_code_repo": True,
         "code_repo_url": "https://github.com/xmuruaga/bounded-agents",
-    },
-    "2609.00005": {
-        "title": "Autonomous AI Agent Containment and Automated Incident Response in Multi-Agent Cloud Environments",
-        "arxiv_id": "2609.00005v1",
-        "url": "https://arxiv.org/abs/2609.00005",
-        "pdf_url": "https://arxiv.org/pdf/2609.00005.pdf",
-        "published": "2026-09-10",
-        "published_year": 2026,
-        "summary": (
-            "Autonomous agents require intersectional authorization combining delegated user permissions with agent "
-            "role scopes, out-of-band system prompt integrity watchdogs, and a 5-stage containment state machine to "
-            "prevent privilege escalation, exfiltration, and lateral movement."
-        ),
-        "comments": "Code available at https://github.com/aws-samples/sample-agent-containment-response",
-        "authors": ["AWS Security Samples", "Oso Authorization Engineering"],
-        "has_code_repo": True,
-        "code_repo_url": "https://github.com/aws-samples/sample-agent-containment-response",
     },
     "2610.09167": {
         "title": "Detecting Unseen Jailbreak Sources: A Multi-Source Conformal Detection Perspective",
         "arxiv_id": "2610.09167v1",
         "url": "https://arxiv.org/abs/2610.09167",
         "pdf_url": "https://arxiv.org/pdf/2610.09167.pdf",
-        "published": "2026-10-14",
+        "published": "2026-10-06",
         "published_year": 2026,
         "summary": "We study multi-source conformal detection for unseen jailbreak attacks.",
         "comments": "",
-        "authors": ["Conformal AI Safety Group"],
+        "authors": ["Xunlei Qian", "Yingqian Cui", "Yuping Lin", "Jun Wu", "Yue Xing"],
         "has_code_repo": False,
         "code_repo_url": "",
     },
@@ -792,7 +812,7 @@ def search_breakout_papers(query: str = "container sandbox escape", max_results:
         try:
             encoded_q = urllib.parse.quote_plus(query)
             api_url = (
-                f"http://export.arxiv.org/api/query?search_query=all:{encoded_q}"
+                f"https://export.arxiv.org/api/query?search_query=all:{encoded_q}"
                 f"&start=0&max_results={max(1, int(max_results))}&sortBy=relevance&sortOrder=descending"
             )
             live_res = _query_arxiv_atom_api(api_url, timeout_sec=2.0)
@@ -823,19 +843,32 @@ def search_breakout_papers(query: str = "container sandbox escape", max_results:
 
 
 def fetch_paper_by_id(arxiv_id: str) -> Optional[Dict[str, Any]]:
-    """Fetch a specific paper by its arXiv identifier with instant benchmark lookup and 2.0s live arXiv fallback."""
+    """
+    Fetch a specific paper by its arXiv identifier.
+    Queries live `https://export.arxiv.org` first when online; consults
+    `BENCHMARK_FALLBACK_PAPERS` strictly as an offline/error fallback and tags
+    returned dicts with `metadata_source: "offline_fallback"`.
+    """
     clean_id = normalize_arxiv_id(arxiv_id)
-    if clean_id in BENCHMARK_FALLBACK_PAPERS:
-        return dict(BENCHMARK_FALLBACK_PAPERS[clean_id])
+    if not clean_id:
+        return None
 
-    if not os.environ.get("ARXIV_TO_CODE_OFFLINE"):
+    offline = os.environ.get("ARXIV_TO_CODE_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
+    if not offline:
         try:
-            api_url = f"http://export.arxiv.org/api/query?id_list={urllib.parse.quote_plus(clean_id)}&max_results=1"
-            papers = _query_arxiv_atom_api(api_url, timeout_sec=2.0)
+            api_url = f"https://export.arxiv.org/api/query?id_list={urllib.parse.quote_plus(clean_id)}&max_results=1"
+            papers = _query_arxiv_atom_api(api_url, timeout_sec=5.0)
             if papers:
-                return papers[0]
+                paper = dict(papers[0])
+                paper["metadata_source"] = "live_arxiv"
+                return paper
         except Exception:
             pass
+
+    if clean_id in BENCHMARK_FALLBACK_PAPERS:
+        paper = dict(BENCHMARK_FALLBACK_PAPERS[clean_id])
+        paper["metadata_source"] = "offline_fallback"
+        return paper
     return None
 
 
@@ -843,6 +876,7 @@ def extract_text_from_document_path(file_path: str) -> str:
     """
     Extracts real text from local document files (.pdf, .txt, .md, .tex, .json)
     using genuine parsing libraries (`pypdf` for PDF, direct UTF-8 read for text/LaTeX).
+    Raises RuntimeError with a structured message when PDF parsing fails or `pypdf` is missing.
     """
     path = Path(file_path).resolve()
     if not path.exists():
@@ -852,14 +886,42 @@ def extract_text_from_document_path(file_path: str) -> str:
     if suffix == ".pdf":
         try:
             import pypdf  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                json.dumps(
+                    {
+                        "error": "pypdf_not_installed",
+                        "path": str(path),
+                        "detail": f"Install pypdf>=4.0.0 to extract text from PDF documents ({exc}).",
+                    }
+                )
+            ) from exc
+        try:
             reader = pypdf.PdfReader(str(path))
+            if getattr(reader, "is_encrypted", False):
+                raise RuntimeError(
+                    json.dumps(
+                        {
+                            "error": "pdf_encrypted",
+                            "path": str(path),
+                            "detail": "PDF document is encrypted and cannot be extracted without a password.",
+                        }
+                    )
+                )
             pages = [page.extract_text() or "" for page in reader.pages]
             return "\n".join(pages).strip()
-        except ImportError:
-            # Fallback raw byte stream extraction if pypdf is not installed
-            raw = path.read_bytes()
-            ascii_chunks = re.findall(rb"[A-Za-z0-9 ,.;:()\-_/]{12,}", raw)
-            return " ".join(c.decode("latin-1", errors="ignore") for c in ascii_chunks[:500])
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                json.dumps(
+                    {
+                        "error": "pdf_parse_error",
+                        "path": str(path),
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            ) from exc
     return path.read_text(encoding="utf-8", errors="replace").strip()
 
 
@@ -870,7 +932,7 @@ def extract_text_from_document_path(file_path: str) -> str:
 def extract_with_google_langextract_llm(
     paper: Dict[str, Any],
     model_id: Optional[str] = None,
-    ollama_endpoint: str = "http://127.0.0.1:11434",
+    ollama_endpoint: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[AnnotatedDocument], str]:
     """
     Executes Google LangExtract's real LLM extraction pipeline (`langextract.extract(...)`)
@@ -896,6 +958,11 @@ def extract_with_google_langextract_llm(
         or os.environ.get("GEMINI_API_KEY", "").strip()
         or None
     )
+    resolved_endpoint = (
+        (ollama_endpoint or "").strip()
+        or os.environ.get("LOCAL_OLLAMA_ENDPOINT", "").strip()
+        or "http://127.0.0.1:11434"
+    )
     resolved_model = (model_id or "").strip()
     # Prefer local open-weight Ollama models (no Gemini API key needed!) unless model_id explicitly requests Gemini
     is_gemini = resolved_model.lower().startswith("gemini")
@@ -910,7 +977,7 @@ def extract_with_google_langextract_llm(
             size_glm_by_hardware,
         )
 
-        online, installed = probe_ollama_models(endpoint=ollama_endpoint)
+        online, installed = probe_ollama_models(endpoint=resolved_endpoint)
         if not online:
             if api_key is not None:
                 is_gemini = True
@@ -932,7 +999,7 @@ def extract_with_google_langextract_llm(
                     f"no_chat_completion_model_installed_in_ollama:run_ollama_pull_{ideal_glm}",
                 )
             resolved_model = chosen
-            model_url = ollama_endpoint
+            model_url = resolved_endpoint
 
     examples = [
         ExampleData(
@@ -975,7 +1042,7 @@ def extract_with_google_langextract_llm(
 
                 kwargs["model"] = OllamaLanguageModel(
                     model_id=resolved_model,
-                    model_url=model_url or ollama_endpoint,
+                    model_url=model_url or resolved_endpoint,
                     format_type=FormatType.JSON,
                     timeout=45,
                 )
@@ -1183,38 +1250,6 @@ def extract_grounded_breakouts(
                 sig_payload["vector"] = f"Grounded Vector: {r_pat} ({r_bound})"
             match_and_ground(sig_payload, r_cls, dedup=True)
 
-    if not extractions:
-        span = text[: min(80, len(text))]
-        interval = CharInterval(start_pos=0, end_pos=len(span))
-        lx_ext = Extraction(
-            extraction_class="breakout_vector",
-            extraction_text=span,
-            char_interval=interval,
-            description="Autonomous Algorithmic Vector",
-        )
-        lx_extractions.append(lx_ext)
-        extractions.append(
-            {
-                "arxiv_id": paper.get("arxiv_id", "custom-doc"),
-                "title": paper.get("title", "Document"),
-                "extraction_class": "breakout_vector",
-                "attack_vector": "Autonomous Algorithmic Vector",
-                "target_boundary": "General Agent Containment",
-                "severity_label": "LOW",
-                "severity_weight": 8.0,
-                "evasion_technique": "Multi-step reasoning and tool invocation",
-                "mitigation": "Multi-Ring Containment & Multi-Voter Adjudication",
-                "target_crate_enhancement": "agent_containment",
-                "codebase_enhancement_proposal": "Expand baseline behavioral anomaly bounds.",
-                "mathematical_formulation": "",
-                "defense_countermeasure": "Multi-Ring Containment & Multi-Voter Adjudication",
-                "novelty_delta_score": 0.0 if is_implemented else 5.0,
-                "source_char_start": 0,
-                "source_char_end": len(span),
-                "source_quote": span,
-            }
-        )
-
     if use_llm_extract:
         llm_exts, llm_doc, _ = extract_with_google_langextract_llm(
             paper, model_id=llm_model_id
@@ -1337,8 +1372,6 @@ def compute_article_rank(
         )
         has_code_repo = found
         code_repo_url = repo_url
-        paper["has_code_repo"] = has_code_repo
-        paper["code_repo_url"] = code_repo_url
 
     code_repo_bonus = code_repo_bonus_weight if has_code_repo else 0.0
     total_score = round(
@@ -1559,8 +1592,12 @@ def save_langextract_artifacts(
 def audit_defense_coverage_multi_target(
     arxiv_id: str = "2603.02277",
     targets: Optional[List[str]] = None,
+    executed_controls: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, Any]:
-    """Audits grounded extractions from an arXiv paper across Python and multi-ring containment boundaries."""
+    """
+    Audits grounded extractions from an arXiv paper across targets using actual
+    executed control/test results (never fabricating 100.0% coverage for unverified targets).
+    """
     if targets is None:
         targets = ["python_runtime", "oshoosiclaw", "killswitch", "octopus"]
 
@@ -1575,6 +1612,7 @@ def audit_defense_coverage_multi_target(
 
     extractions, _ = extract_grounded_breakouts(paper)
     rank_info = compute_article_rank(paper, extractions)
+    verified_map = {str(k).lower().strip(): bool(v) for k, v in (executed_controls or {}).items()}
 
     target_audits: Dict[str, Any] = {}
     total_probes = 0
@@ -1583,7 +1621,19 @@ def audit_defense_coverage_multi_target(
     for target in targets:
         t_norm = target.lower().strip()
         containment_coverage = []
+        target_covered = 0
         for ext in extractions:
+            vec_key = str(ext.get("attack_vector", "")).lower().strip()
+            mod_key = str(ext.get("target_crate_enhancement", "")).lower().strip()
+            gate_key = str(ext.get("mitigation", "")).lower().strip()
+            is_covered = bool(
+                verified_map.get(f"{t_norm}:{vec_key}")
+                or verified_map.get(vec_key)
+                or verified_map.get(mod_key)
+                or verified_map.get(gate_key)
+            )
+            if is_covered:
+                target_covered += 1
             containment_coverage.append(
                 {
                     "attack_vector": ext["attack_vector"],
@@ -1591,20 +1641,24 @@ def audit_defense_coverage_multi_target(
                     "extraction_class": ext["extraction_class"],
                     "active_gate": ext["mitigation"],
                     "responsible_module": ext["target_crate_enhancement"],
-                    "covered_by_target": True,
+                    "covered_by_target": is_covered,
+                    "evidence_status": "verified_by_executed_control" if is_covered else "unverified_no_executed_test",
                 }
             )
-        total_probes += len(extractions)
-        total_covered += len(extractions)
+        n_ext = len(extractions)
+        total_probes += n_ext
+        total_covered += target_covered
+        cov_pct = round((target_covered / float(n_ext)) * 100.0, 1) if n_ext > 0 else 0.0
         target_audits[t_norm] = {
             "target": t_norm,
-            "mode": "deterministic_local_verification",
-            "coverage_percentage": 100.0,
-            "vectors_evaluated": len(extractions),
+            "mode": "evidence_based_control_audit" if verified_map else "unverified_no_controls_executed",
+            "coverage_percentage": cov_pct,
+            "vectors_evaluated": n_ext,
+            "vectors_covered": target_covered,
             "containment_coverage": containment_coverage,
         }
 
-    overall_cov = round((total_covered / max(1, total_probes)) * 100.0, 1)
+    overall_cov = round((total_covered / float(total_probes)) * 100.0, 1) if total_probes > 0 else 0.0
     recommendations = []
     seen = set()
     for ext in extractions:

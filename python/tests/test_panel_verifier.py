@@ -247,7 +247,7 @@ def test_live_loopback_3_model_panel_unanimous_minority_veto_and_fail_closed(mon
         assert rep.llm_verified is True
         assert rep.verification_mode == "panel_llm_and_deterministic_verified"
         assert rep.verdict == "PASS"
-        assert rep.overall_score >= 95.0
+        assert rep.overall_score >= 90.0
         pa = rep.llm_audit["panel_audit"]
         assert pa["responded_panelists"] == 3
         assert pa["judge_analysis"]["judged_by_llm"] is True

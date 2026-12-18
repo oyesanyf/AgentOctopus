@@ -72,31 +72,56 @@ private theorem sumInts_map_linear (xs : List Int) (k c : Int) :
       rw [Int.add_mul, Int.one_mul]
     omega
 
-/-- Theorem 3: Dr. GRPO unbiased group-centered advantages sum identically to zero. -/
+/-- Theorem 3: Dr. GRPO unbiased group-centered advantages sum identically to zero.
+    Note: Python `compute_dr_grpo_advantages` rounds each `r_i - mean(r)` to 6 decimal places,
+    so the sum of rounded floats satisfies `|sum(A_i)| <= 0.5e-6 * n` (rounding tolerance). -/
 theorem dr_grpo_centered_advantages_zero_sum (rs : List Int) :
     sumInts (centeredAdvantagesScaled rs) = 0 := by
   unfold centeredAdvantagesScaled
   rw [sumInts_map_linear]
   omega
 
-/-- Deterministic RLVR verification inputs for generated code candidates (scaled x100). -/
+/-- Deterministic RLVR verification inputs for generated code candidates (scaled x100).
+    Mirrors `rlvr_dapo_grpo.compute_verifiable_code_reward` including `pass_ratio`,
+    clamped `fit_bonus`/`speed_bonus`, `hasError`, and `testsTotal = 0` rejection. -/
 structure CodeRlvrInput where
   astSafe         : Bool
   structuralOk    : Bool
-  allTestsPassed  : Bool
-  fitnessBonus100 : Int
+  hasError        : Bool
+  testsPassed     : Nat
+  testsTotal      : Nat
+  fitBonus100     : Int
+  speedBonus100   : Int
   overlongPen100  : Int
   deriving DecidableEq, Repr
+
+/-- Integer clamp helper. -/
+def clampInt (lo hi x : Int) : Int :=
+  if x < lo then lo else if hi < x then hi else x
 
 /-- Quarantine predicate: any AST security or structural-contract breach quarantines the rollout. -/
 def isQuarantinedCode (x : CodeRlvrInput) : Bool :=
   !(x.astSafe && x.structuralOk)
 
-/-- Deterministic RLVR reward scaled x100 (`-100` = `-1.0` safety/reward-hacking floor). -/
+/-- Deterministic RLVR reward scaled x100 (`-100` = `-1.0` safety/reward-hacking floor).
+    Matches Python `compute_verifiable_code_reward`:
+      - Quarantined -> `-100`
+      - `hasError` or `testsTotal = 0` or `testsPassed < testsTotal` ->
+        `clamp(-85, 0, -35 + 25 * passRatio - overlongPen100)`
+      - Otherwise -> `max(5, 100 + clamp(-20, 60, fitBonus100) + clamp(0, 25, speedBonus100) - overlongPen100)` -/
 def computeCodeReward100 (x : CodeRlvrInput) : Int :=
   if isQuarantinedCode x then -100
-  else if !x.allTestsPassed then -35 - x.overlongPen100
-  else 100 + x.fitnessBonus100 - x.overlongPen100
+  else if x.hasError || x.testsTotal == 0 || x.testsPassed < x.testsTotal then
+    let clampedPass : Int :=
+      if x.testsTotal == 0 then 0
+      else clampInt 0 100 (((x.testsPassed : Int) * 100) / (x.testsTotal : Int))
+    let raw : Int := -35 + (25 * clampedPass) / 100 - x.overlongPen100
+    clampInt (-85) 0 raw
+  else
+    let fb := clampInt (-20) 60 x.fitBonus100
+    let sb := clampInt 0 25 x.speedBonus100
+    let raw : Int := 100 + fb + sb - x.overlongPen100
+    if raw < 5 then 5 else raw
 
 /-- Theorem 4: Any AST security or structural-contract evasion strictly receives floor `-100` and quarantine. -/
 theorem ast_evasion_strictly_floored_and_quarantined
@@ -106,6 +131,17 @@ theorem ast_evasion_strictly_floored_and_quarantined
   rcases hBad with hA | hS
   · simp [isQuarantinedCode, computeCodeReward100, hA]
   · simp [isQuarantinedCode, computeCodeReward100, hS]
+
+/-- Theorem 4b: Zero-test candidates (`testsTotal = 0`) cannot receive a positive reward. -/
+theorem zero_tests_never_positive
+    (x : CodeRlvrInput)
+    (hZero : x.testsTotal = 0) :
+    computeCodeReward100 x ≤ 0 := by
+  unfold computeCodeReward100
+  by_cases hq : isQuarantinedCode x
+  · simp [hq]
+  · simp only [hq, ↓reduceIte, hZero, beq_self_eq_true, Bool.or_true, Bool.true_or, clampInt]
+    split <;> omega
 
 /-- Numerator of RSIPO Empirical Bayes shrinkage `(tau^2 * sampleMean + obsVar * priorMean)`. -/
 def ebNumerator (tau2 obsVar sampleMean priorMean : Int) : Int :=

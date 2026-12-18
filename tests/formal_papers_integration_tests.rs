@@ -70,6 +70,18 @@ fn migrated_python_arxiv_to_code_and_formal_isolation() {
     assert!(py_root
         .join("tests/test_formal_papers_verifier.py")
         .is_file());
+    assert!(py_root
+        .join("src/arxiv_to_code/spec_extractor.py")
+        .is_file());
+    assert!(py_root.join("src/arxiv_to_code/controls.py").is_file());
+    assert!(py_root
+        .join("src/arxiv_to_code/sandbox_runner.py")
+        .is_file());
+    assert!(py_root.join("src/arxiv_to_code/eval_runner.py").is_file());
+    assert!(py_root.join("src/arxiv_to_code/chain_harness.py").is_file());
+    assert!(py_root.join("scripts/check_lean_axioms.py").is_file());
+    assert!(py_root.join("eval_suites/specs/2608_15888.json").is_file());
+    assert!(py_root.join("docker/Dockerfile.sandbox").is_file());
 
     // 2. AgentOctopusFormal stays isolated (zero external formal-papers imports)
     let root_lean = fs::read_to_string(manifest_dir.join("formal/AgentOctopusFormal.lean"))

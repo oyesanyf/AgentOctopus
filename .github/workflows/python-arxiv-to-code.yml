@@ -21,6 +21,8 @@ permissions: read-all
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+  ARXIV_TO_CODE_OFFLINE: '1'
+  LOCAL_OLLAMA_ENDPOINT: 'http://127.0.0.1:1'
 
 jobs:
   python-arxiv-to-code:
@@ -75,8 +77,15 @@ jobs:
         working-directory: python/formal/lean4
         run: lake build
 
+      - name: Verify Lean 4 theorem dependency axioms (zero sorry / unauthorized axioms)
+        working-directory: python
+        run: python scripts/check_lean_axioms.py --project-dir formal/lean4 --lib NextGenRLInvariants --modules NextGenRLInvariants
+
       - name: Run Ruff lint
-        run: python -m ruff check python/src python/tests
+        run: python -m ruff check python/src python/tests python/scripts python/eval_suites
+
+      - name: Run Mypy type-check
+        run: python -m mypy --ignore-missing-imports --python-version 3.12 --explicit-package-bases python/src/arxiv_to_code
 
       - name: Run ArXiv-to-Code 10-step self-test
         run: python python/arixv_to_code.py --test

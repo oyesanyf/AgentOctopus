@@ -1,0 +1,104 @@
+{
+  "arxiv_id": "2608.15888",
+  "title": "Bounded Agents: Delegation Security for Multi-Agent AI Systems",
+  "authors": ["Xabier Muruaga"],
+  "paper_role": "defense",
+  "provenance_label": "paper_supplied",
+  "implementability": "supported",
+  "summary": "Introduces Agentic Principal Chain (APC), making delegated authority a first-class, enforced object evaluated outside the model via six conjunctive conditions (C1-C6) over an asymmetric meet-semilattice authorization scope S = (R, A, D, X) with composition closure across session history.",
+  "inputs": [
+    {"name": "a", "type_desc": "ActionRequest", "description": "Proposed action (actor, session, action type, resource, domain, payload).", "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "Each time the agent proposes an action, the PDP evaluates a conjunctive predicate over six conditions."}},
+    {"name": "C", "type_desc": "Sequence[DelegationScope]", "description": "Principal chain and multi-hop attenuated scopes bound in a signed authorization envelope.", "citation": {"section_id": "Sec 4.1", "heading": "Core Abstractions", "quote": "The state is created at session initialization as a cryptographically signed authorization envelope"}},
+    {"name": "S", "type_desc": "DelegationScope", "description": "Authorization scope S = (R, A, D, X) with optional ordered k-tuple prohibited sequences.", "citation": {"section_id": "Sec 4.2", "heading": "Authorization Scope", "quote": "An authorization scope S = (R, A, D, X) consists of four components"}}
+  ],
+  "outputs": [
+    {"name": "verdict", "type_desc": "Tuple[GateVerdict, APCConditionResult]", "description": "Boolean admissibility (conjunction C1..C6), failed condition labels, and SHA-256 evidence commitment.", "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "If any condition does not hold, the action is denied"}}
+  ],
+  "algorithm_steps": [
+    {
+      "step_id": "APC-S1",
+      "description": "C1: Identity Binding — verify the runtime actor against the HMAC-SHA256 signed authorization envelope binding actor, session, action, resource, domain, payload digest, scope, chain, and nonce.",
+      "pseudocode_or_equation": "hmac.compare_digest(envelope_seal, HMAC_SHA256(key, canonical_envelope))",
+      "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "C1: Identity Binding. The runtime actor must be bound to a verifiable identity in the principal chain"}
+    },
+    {
+      "step_id": "APC-S2",
+      "description": "C2: Scope Attenuation with Composition Closure — fold delegation hops via S1 meet S2 = (R1 & R2, A1 & A2, D1 & D2, X1 | X2) and check pairwise & ordered k-tuple prohibited compositions over session history.",
+      "pseudocode_or_equation": "S_1 \\sqcap S_2 = (R_1 \\cap R_2, A_1 \\cap A_2, D_1 \\cap D_2, X_1 \\cup X_2)",
+      "citation": {"section_id": "Sec 4.2", "heading": "Authorization Scope", "quote": "The meet is associative, commutative, and idempotent. Restrictions can only accumulate; a downstream principal cannot remove them."}
+    },
+    {
+      "step_id": "APC-S3",
+      "description": "C3: Context and State Binding — bind action to task instance/session, epoch, and parameter context; fail closed when bounded session/history/nonce store capacity is exhausted.",
+      "pseudocode_or_equation": "epoch == current_epoch and has_capacity(session_id, nonce)",
+      "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "C3: Context and State Binding. The action must be bound to the specific task instance, policy version, and parameter context"}
+    },
+    {
+      "step_id": "APC-S4",
+      "description": "C4: Approval Binding — enforce single-use, hash-bound approval token nonce rejection (preventing replay attacks).",
+      "pseudocode_or_equation": "I(a) = w_rho * rho(a) + w_beta * Bl(a) + w_sigma * Se(a); if I(a) > theta require fresh nonce",
+      "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "a single-use, hash-bound approval token is required---tied to the exact action, parameters, and session."}
+    },
+    {
+      "step_id": "APC-S5",
+      "description": "C5: Evidence Commitment — compute SHA-256 canonical sorted-key JSON evidence hash with monotonic sequence index and deliver to audit sink.",
+      "pseudocode_or_equation": "evidence_hash = SHA256(canonical_json(rule_id, allowed, matched, payload_sha256, ..., seq_index))",
+      "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "C5: Evidence Commitment. A SHA-256 hash chain enforces tamper-evident audit logging."}
+    },
+    {
+      "step_id": "APC-S6",
+      "description": "C6: Session Intent — evaluate conjunctive admissibility Admissible = C1 && C2 && C3 && C4 && C5 && C6 with no scoring override.",
+      "pseudocode_or_equation": "Admissible(a, C, S, B, A, E, Psi) <=> C1 /\\ C2 /\\ C3 /\\ C4 /\\ C5 /\\ C6",
+      "citation": {"section_id": "Sec 4.5", "heading": "Session Intent", "quote": "Admissible(a, C, S, B, A, E, Psi) = true iff C1 and C2 and C3 and C4 and C5 and C6"}
+    }
+  ],
+  "parameters": [
+    {"name": "max_sessions", "default_value": 1024, "domain": "int >= 1", "description": "Template fail-closed capacity limit for the in-memory session history/wealth store (overflow denies actions; numeric default 1024 is an implementation bound, not fixed to 1024 in the paper).", "citation": null},
+    {"name": "max_nonces", "default_value": 4096, "domain": "int >= 1", "description": "Bounded capacity of consumed approval-nonce registry (fail-closed on overflow).", "citation": {"section_id": "Sec 5.3", "heading": "Policy Evaluation Lifecycle", "quote": "single-use, hash-bound approval token"}}
+  ],
+  "assumptions": [
+    {"assumption_id": "APC-A1", "statement": "Composition soundness requires a complete restriction set X and serialized admission across concurrent actions.", "citation": {"section_id": "Sec 7.2", "heading": "Guarantees and Assumptions", "quote": "complete restriction set and serialized admission"}},
+    {"assumption_id": "APC-A2", "statement": "The Policy Enforcement Point (PEP) and Policy Decision Point (PDP) execute outside the untrusted LLM agent.", "citation": {"section_id": "Sec 3.3", "heading": "Trusted and Untrusted Components", "quote": "Trusted and Untrusted Components"}}
+  ],
+  "missing_information": [
+    {"requirement_id": "MISS-APC-IMPACT-WEIGHTS", "description": "Deployment-specific impact score weights (w_rho, w_beta, w_sigma) and approval threshold theta are profile-dependent (Appendix G/H) and not fixed globally.", "impact": "Caller passes explicit `require_approval_nonce=True` on high-impact actions rather than using hardcoded deployment weights.", "blocks_faithful_impl": false},
+    {"requirement_id": "MISS-APC-SINK-LIVENESS", "description": "External durable audit-sink reachability probe depends on deployment infrastructure.", "impact": "Standalone Python module uses an injected synchronous `audit_sink` callback.", "blocks_faithful_impl": false}
+  ],
+  "author_repo": {
+    "url": "https://github.com/xmuruaga/bounded-agents",
+    "status": "adapted",
+    "language": "Python",
+    "license_spdx": "Apache-2.0",
+    "repo_role": "reference_impl",
+    "notes": "Verified via GitHub API (Apache-2.0, Python). Standalone stdlib adaptation keeps zero external dependencies."
+  },
+  "source_sections_parsed": [
+    "Sec 1: Introduction",
+    "Sec 3: Threat Model and Security Requirements",
+    "Sec 3.3: Trusted and Untrusted Components",
+    "Sec 4: Session-Scoped Authorization Model",
+    "Sec 4.1: Core Abstractions",
+    "Sec 4.2: Authorization Scope",
+    "Sec 4.3: Delegation Chains and Budgets",
+    "Sec 4.5: Session Intent",
+    "Sec 4.7: Composition Constraints",
+    "Sec 5.3: Policy Evaluation Lifecycle",
+    "Sec 7.2: Guarantees and Assumptions",
+    "App G: Impact Calibration",
+    "App H: Blast-Radius Calibration"
+  ],
+  "full_text_source": "latex",
+  "candidate_indicators": [
+    "apc_scope_escalation",
+    "envelope_seal_tamper",
+    "composition_pairwise_exfil",
+    "ktuple_ordered_exfil",
+    "cross_session_lineage_split",
+    "approval_token_replay"
+  ],
+  "candidate_controls": [
+    "ctrl_unauthorized_tool_use",
+    "ctrl_data_exfiltration",
+    "ctrl_multistep_escalation"
+  ]
+}

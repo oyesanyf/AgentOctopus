@@ -1069,10 +1069,14 @@ class DynaRotModelRouter:
 
     def __init__(
         self,
-        endpoint: str = "http://127.0.0.1:11434",
+        endpoint: Optional[str] = None,
         probe_timeout_sec: float = 0.4,
     ) -> None:
-        self.endpoint = os.environ.get("LOCAL_OLLAMA_ENDPOINT", endpoint)
+        self.endpoint = (
+            endpoint
+            if endpoint is not None
+            else os.environ.get("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:11434")
+        )
         self.probe_timeout_sec = probe_timeout_sec
         self.bandit_pulls: Dict[str, int] = {m["model_id"]: 1 for m in CURATED_MODEL_CATALOG}
         self.bandit_rewards: Dict[str, float] = {m["model_id"]: 0.85 for m in CURATED_MODEL_CATALOG}

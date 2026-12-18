@@ -79,9 +79,14 @@ vendor/formal-papers/.lake/
 *.ilean
 
 # Migrated arxiv-to-code Python workspace outputs & caches
+generated/arxiv_*/
 python/generated/
 python/.pytest_tmp/
 python/.pytest_cache/
+python/.hypothesis/
+python/.mypy_cache/
+python/.ruff_cache/
+python/formal/lean4/.lake/
 python/*.egg-info/
 python/src/*.egg-info/
 

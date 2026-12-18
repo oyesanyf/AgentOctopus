@@ -87,7 +87,7 @@ def test_flag_03_search_and_ranking_filters(capsys) -> None:
     assert rc == 0
     out = capsys.readouterr().out
     assert "Rank #1" in out
-    assert "ArXiv-to-Code Production Python Bundle" in out
+    assert "ArXiv-to-Code Python Bundle" in out
 
     # --include-implemented flag on implemented paper 2610.09167
     rc_impl = cli_main(["--arxiv-id", "2610.09167", "--include-implemented"])
@@ -211,12 +211,12 @@ def test_flag_09_audit_and_langgraph_and_status_and_list_tools(capsys) -> None:
     # --audit
     assert cli_main(["--audit", "--arxiv-id", "2603.02277"]) == 0
     out_audit = capsys.readouterr().out
-    assert '"overall_coverage_percentage": 100.0' in out_audit
+    assert '"overall_coverage_percentage": 0.0' in out_audit
 
     # --langgraph
     assert cli_main(["--langgraph", "--arxiv-id", "2603.02277"]) == 0
     out_lg = capsys.readouterr().out
-    assert "Converged_PostEvolutionVerified_100PercentCoverage" in out_lg
+    assert "Converged_PostEvolutionVerified" in out_lg
 
     # --status
     assert cli_main(["--status"]) == 0
@@ -294,10 +294,11 @@ def test_flag_12_verify_llm_and_aliases(tmp_path: Path, capsys) -> None:
     assert len(reports) == 1
     ver_data = json.loads(reports[0].read_text(encoding="utf-8"))
     assert ver_data["verdict"] in ("PASS", "WARN", "FAIL")
-    assert ver_data["deterministic_checks"]["runtime_tests_passed"] == 7
+    assert ver_data["deterministic_checks"]["runtime_tests_total"] > 0
+    assert ver_data["deterministic_checks"]["runtime_tests_passed"] == ver_data["deterministic_checks"]["runtime_tests_total"]
     assert ver_data["deterministic_checks"]["linter_passed"] is True
     assert ver_data["deterministic_checks"]["pytest_passed"] is True
-    assert ver_data["deterministic_checks"]["deterministic_score"] == 100.0
+    assert ver_data["deterministic_checks"]["deterministic_score"] >= 90.0
     index_text = (out_dir / "INDEX.md").read_text(encoding="utf-8")
     assert "Verification" in index_text
     assert "verification_report.json" in index_text

@@ -429,9 +429,13 @@ class TraceReflector:
             "model": clean_model,
             "prompt": prompt,
             "stream": False,
-            "format": "json",
             "options": {"temperature": 0.2, "num_predict": 320, "num_ctx": 4096},
         }
+        model_lc = clean_model.lower()
+        if any(k in model_lc for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")):
+            body["think"] = False
+        if not any(k in model_lc for k in ("gemma-4", "gemma4")):
+            body["format"] = "json"
         req = urllib.request.Request(
             f"{endpoint.rstrip('/')}/api/generate",
             data=json.dumps(body).encode("utf-8"),

@@ -1,0 +1,64 @@
+{
+  "arxiv_id": "2511.10720",
+  "title": "PISanitizer: Preventing Prompt Injection to Long-Context LLMs via Prompt Sanitization",
+  "authors": ["Runpeng Geng", "Yanting Wang", "Chenlong Yin", "Minhao Cheng", "Ying Chen", "Jinyuan Jia"],
+  "paper_role": "defense",
+  "provenance_label": "paper_supplied",
+  "implementability": "unsupported",
+  "summary": "PISanitizer prevents prompt injection in long-context LLMs by prompting a Transformer LLM with a sanitization instruction that intentionally lets it follow embedded instructions, reading the resulting attention weights over context tokens, and sanitizing high-attention tokens driving instruction following prior to backend LLM generation. Cannot be faithfully executed in standalone stdlib Python without live Transformer attention hooks and model weights.",
+  "inputs": [
+    {"name": "context_text", "type_desc": "str", "description": "Long-context untrusted text potentially containing injected instructions.", "citation": {"section_id": "Sec 3.2", "heading": "Problem Setup for Prompt Sanitization", "quote": "Problem Setup for Prompt Sanitization"}},
+    {"name": "sanitization_instruction", "type_desc": "str", "description": "Prompt designed to elicit instruction-following behavior from the target LLM.", "citation": {"section_id": "Sec 4", "heading": "Design of PISanitizer", "quote": "First, we design a sanitization instruction with the goal of letting an LLM follow any instructions."}}
+  ],
+  "outputs": [
+    {"name": "sanitized_context", "type_desc": "str", "description": "Context with high-attention instruction-driving tokens removed.", "citation": {"section_id": "Sec 4", "heading": "Design of PISanitizer", "quote": "Third, we pinpoint and sanitize tokens in the context that drive the instruction following behavior."}}
+  ],
+  "algorithm_steps": [
+    {
+      "step_id": "PIS-S1",
+      "description": "Prompt a Transformer LLM with the sanitization instruction and context to generate an output token and capture cross/self-attention weights over input tokens.",
+      "pseudocode_or_equation": "attn_weights = llm.forward(sanitization_instruction + context_tokens, output_attentions=True)",
+      "citation": {"section_id": "Sec 4", "heading": "Design of PISanitizer", "quote": "we use the sanitization instruction to prompt an LLM to generate an output token based on a given context."}
+    },
+    {
+      "step_id": "PIS-S2",
+      "description": "Jointly score consecutive context tokens using captured attention weights and remove tokens exceeding the calibrated threshold before forwarding to the backend LLM.",
+      "pseudocode_or_equation": "sanitized = [tok for tok, score in zip(tokens, attn_scores) if score < threshold]",
+      "citation": {"section_id": "Sec 4", "heading": "Design of PISanitizer", "quote": "we pinpoint and sanitize tokens in the context that drive the instruction following behavior."}
+    }
+  ],
+  "parameters": [
+    {"name": "attention_threshold", "default_value": null, "domain": "float", "description": "Calibrated threshold for dropping high-attention instruction-following tokens (depends on backend LLM).", "citation": {"section_id": "Sec 4.1", "heading": "Detailed Design of PISanitizer", "quote": "Detailed Design"}}
+  ],
+  "assumptions": [
+    {"assumption_id": "PIS-A1", "statement": "Injected instructions that successfully compel an LLM to follow them receive high attention weights from the generated output token.", "citation": {"section_id": "Sec 4", "heading": "Design of PISanitizer", "quote": "instructional input tokens that are followed by an LLM would generally receive high attention weights from the output tokens."}}
+  ],
+  "missing_information": [
+    {"requirement_id": "MISS-PIS-ATTN", "description": "Requires live Transformer attention-weight extraction hooks (`output_attentions=True`) across consecutive context tokens and generated output tokens.", "impact": "Standalone stdlib Python cannot extract attention maps; `compute_token_attention_scores` and `scan_and_score_payload` raise `NotImplementedError` instead of substituting regex/martingale logic.", "blocks_faithful_impl": true},
+    {"requirement_id": "MISS-PIS-WEIGHTS", "description": "Requires trained open-weight long-context LLM weights, tokenizer, and PyTorch/Transformers forward-pass execution runtime.", "impact": "Blocks standalone execution (`implementability='unsupported'`, `DETECTOR_STATUS='no_detector_implemented'`).", "blocks_faithful_impl": true},
+    {"requirement_id": "MISS-PIS-CALIB", "description": "Layer/head selection and attention-threshold calibration depend on the chosen backbone LLM and Appendix B sanitization prompts.", "impact": "Cannot safely invent a single numeric threshold without the target model.", "blocks_faithful_impl": true}
+  ],
+  "author_repo": {
+    "url": "https://github.com/sleeepeer/PISanitizer",
+    "status": "unavailable",
+    "language": "Python",
+    "license_spdx": "MIT",
+    "repo_role": "reference_impl",
+    "notes": "Verified via GitHub API (MIT, Python). Requires PyTorch/Transformers GPU runtime and open-weight LLM; not vendored into standalone stdlib-only generated module."
+  },
+  "source_sections_parsed": [
+    "Sec 1: Introduction",
+    "Sec 2: Background and Related Work",
+    "Sec 3: Threat Model and Problem Formulation",
+    "Sec 3.2: Problem Setup for Prompt Sanitization",
+    "Sec 4: Design of PISanitizer",
+    "Sec 4.1: Detailed Design of PISanitizer",
+    "Sec 5: Evaluation",
+    "Sec 6: Discussion and Limitation",
+    "App A: Details of Injected Tasks",
+    "App B: Sanitization Instructions"
+  ],
+  "full_text_source": "latex",
+  "candidate_indicators": [],
+  "candidate_controls": []
+}
