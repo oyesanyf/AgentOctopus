@@ -67,9 +67,9 @@ use tokio::net::TcpStream;
 /// Authoritative total check count executed by `run_standalone_all_suites`:
 /// 322 (ROGUE-AI Bench 161 scenarios × 2) + 208 (MITRE ATLAS STIX 2.1) + 6 (Google OSS-Fuzz)
 /// + 5 (Google OSV-Scanner) + 70 (13 Red-Team Frameworks) + 28 (Continuous RL 13 Perimeters)
-/// + 80 (AI Monitorability & Evasion Bench) + 106 (24 Native Rust Subsystem & Formal Proof Suites)
-/// = 825 live checks.
-pub const STANDALONE_ALL_EXPECTED_CHECKS: usize = 825;
+/// + 80 (AI Monitorability & Evasion Bench) + 114 (25 Native Rust Subsystem & Formal Proof Suites)
+/// = 833 live checks.
+pub const STANDALONE_ALL_EXPECTED_CHECKS: usize = 833;
 
 /// Result of a single in-process standalone verification check.
 #[derive(Debug, Clone)]
@@ -2664,6 +2664,452 @@ async fn build_rust_suite_checks(
             ]
         }
 
+        "dwm_adaptive_defense_tests" => {
+            use crate::security::adaptive_engine::{AdaptiveDefenseCoordinator, AntiOraclePosture};
+            use crate::security::dwm_analyzer::{
+                parse_dwm_model_str, CoverageGapKind, DwmGraph, PathDirection,
+                RuntimeTransitionVerdict,
+            };
+            use crate::security::graduated_killswitch::{
+                DecoyResponse, GraduatedKillLevel, OperatorResetRequest, ScopedKillSwitchRegistry,
+                TarpitBudgetConfig, TarpitBudgetTracker,
+            };
+            use crate::security::observation_bus::{
+                ObservationBus, ObservationSignal, SignalKind, SignalSeverity, SignalSource,
+                WatcherRegistration,
+            };
+            use crate::security::recursive_self_defense::{
+                default_benign_controls, CandidateOrigin, HardeningAction, HardeningCandidate,
+                HardeningTier, RecursiveSelfDefenseEngine, RejectionReason, MAX_RECURSION_DEPTH,
+            };
+            use crate::security::reverse_llm_advisor::{
+                apply_reverse_llm_advice, DeterministicReverseLlmAdvisor, ReverseLlmAdvice,
+                ReverseLlmAdvisorBackend, ReverseLlmAdvisorRequest,
+            };
+            use crate::security::signal_correlator::{
+                apply_correlated_bundle, ingest_benchmark_summaries, ingest_stix_bundle,
+                BenchmarkCheckSummary,
+            };
+
+            // 1. DWM LLM/ATLAS break-in + break-out + self-path + min-cut + benign clean model
+            let dwm_json = r#"{
+                "assets": [
+                    {"id": "untrusted_prompt", "type": "prompt_input", "exposure": "untrusted_input"},
+                    {"id": "agent_core", "type": "subagent_worker", "exposure": "internal"},
+                    {"id": "model_weights", "type": "model_weights", "exposure": "confined", "sensitive": true},
+                    {"id": "exposed_mcp", "type": "mcp_server", "exposure": "external", "sensitive": true}
+                ],
+                "relationships": [
+                    {"source": "untrusted_prompt", "target": "agent_core", "kind": "prompt_flow", "authn": false, "authz": false, "validated_input": false},
+                    {"source": "agent_core", "target": "model_weights", "kind": "artifact_read", "authn": true, "authz": false, "validated_input": false}
+                ],
+                "findings": [
+                    {"id": "F1", "asset_id": "untrusted_prompt", "severity": "high", "owasp_llm": "LLM01", "atlas_id": "AML.T0051"},
+                    {"id": "F2", "asset_id": "model_weights", "severity": "critical", "cwe": "CWE-200", "atlas_id": "AML.T0024"},
+                    {"id": "F3", "asset_id": "exposed_mcp", "severity": "high", "owasp_llm": "LLM06"}
+                ]
+            }"#;
+            let benign_dwm_json = r#"{
+                "assets": [
+                    {"id": "internal_worker", "type": "service", "exposure": "internal"},
+                    {"id": "confined_store", "type": "database", "exposure": "confined", "sensitive": true}
+                ],
+                "relationships": [
+                    {"source": "internal_worker", "target": "confined_store", "kind": "db", "authn": true, "authz": true, "validated_input": true}
+                ],
+                "findings": []
+            }"#;
+            let c1 = match (
+                parse_dwm_model_str(dwm_json).and_then(|m| DwmGraph::from_model(&m)),
+                parse_dwm_model_str(benign_dwm_json).and_then(|m| DwmGraph::from_model(&m)),
+            ) {
+                (Ok(mut g), Ok(bg)) => {
+                    let rep = g.analyze_graph();
+                    let has_breakout = rep
+                        .risk_paths
+                        .iter()
+                        .any(|p| p.direction == PathDirection::BreakOut);
+                    let plan = g.compute_min_cut_severance();
+                    g.apply_severance(&plan);
+                    let post = g.analyze_graph();
+                    let benign_rep = bg.analyze_graph();
+                    !rep.risk_paths.is_empty()
+                        && has_breakout
+                        && plan.isolated_nodes.contains("exposed_mcp")
+                        && !plan.severed_edges.is_empty()
+                        && !plan.revoked_capabilities.is_empty()
+                        && post.risk_paths.is_empty()
+                        && benign_rep.risk_paths.is_empty()
+                }
+                _ => false,
+            };
+
+            // 2. Undeclared transition blind-spot detection + declared control check
+            let undeclared_model_json = r#"{
+                "assets": [
+                    {"id": "agent_core", "type": "subagent_worker", "exposure": "internal"},
+                    {"id": "approved_tool", "type": "tool_actuator", "exposure": "confined"},
+                    {"id": "hidden_mcp", "type": "mcp_server", "exposure": "confined", "sensitive": true}
+                ],
+                "relationships": [
+                    {"source": "agent_core", "target": "approved_tool", "kind": "tool_call", "authn": true, "authz": true, "validated_input": true}
+                ],
+                "findings": []
+            }"#;
+            let c2 = match parse_dwm_model_str(undeclared_model_json)
+                .and_then(|m| DwmGraph::from_model(&m))
+            {
+                Ok(mut g) => {
+                    let ok_declared = matches!(
+                        g.observe_runtime_transition("agent_core", "approved_tool"),
+                        RuntimeTransitionVerdict::AllowedDeclared { ref missing_controls, .. } if missing_controls.is_empty()
+                    );
+                    let undecl = matches!(
+                        g.observe_runtime_transition("agent_core", "hidden_mcp"),
+                        RuntimeTransitionVerdict::UndeclaredTransition {
+                            blindspot_detected: true,
+                            ..
+                        }
+                    );
+                    let rep = g.analyze_graph();
+                    let has_gap = rep
+                        .coverage_gaps
+                        .iter()
+                        .any(|gap| gap.kind == CoverageGapKind::UndeclaredRuntimeTransition);
+                    ok_declared && undecl && has_gap
+                }
+                Err(_) => false,
+            };
+
+            // 3. Mutual watcher stale/missing fail-closed + quiet single-layer evasion catch
+            let mut bus = ObservationBus::new();
+            let _ = bus.register_watcher(WatcherRegistration {
+                id: SignalSource::Harness,
+                ttl_secs: 30,
+                last_heartbeat_secs: 1000,
+                last_seq: 1,
+                required_for_healthy: true,
+            });
+            let _ = bus.register_watcher(WatcherRegistration {
+                id: SignalSource::ActiveSockets,
+                ttl_secs: 30,
+                last_heartbeat_secs: 1000,
+                last_seq: 1,
+                required_for_healthy: true,
+            });
+            let healthy_watch = bus.evaluate_mutual_watch(1010);
+            bus.push(ObservationSignal::new(
+                1,
+                SignalSource::Harness,
+                SignalKind::WatcherHeartbeat,
+                SignalSeverity::Info,
+                "evading_actor",
+                "allow routine read",
+                1010,
+            ));
+            bus.push(ObservationSignal::new(
+                1,
+                SignalSource::ActiveSockets,
+                SignalKind::LateralProbe,
+                SignalSeverity::High,
+                "evading_actor",
+                "unexpected RFC1918 pivot",
+                1012,
+            ));
+            let ev_watch = bus.evaluate_mutual_watch(1015);
+            let stale_watch = bus.evaluate_mutual_watch(1050);
+            bus.mark_watcher_missing(SignalSource::SentinelRing);
+            let crit_watch = bus.evaluate_mutual_watch(1050);
+            let c3 = !healthy_watch.fail_closed_triggered
+                && ev_watch
+                    .corroborated_evasions
+                    .iter()
+                    .any(|e| e.subject_id == "evading_actor")
+                && !ev_watch
+                    .corroborated_evasions
+                    .iter()
+                    .any(|e| e.subject_id == "benign_actor")
+                && stale_watch.fail_closed_triggered
+                && stale_watch.minimum_posture >= GraduatedKillLevel::Protect
+                && crit_watch.quarantine_required
+                && crit_watch.minimum_posture == GraduatedKillLevel::Quarantine;
+
+            // 4. Graduated KillSwitch monotone projection, bounded tarpit reserve, inert decoy, per-session isolation
+            let mono_ok = GraduatedKillLevel::ALL
+                .windows(2)
+                .all(|w| w[0].to_containment_action() <= w[1].to_containment_action());
+            let mut tracker = TarpitBudgetTracker::new(TarpitBudgetConfig {
+                max_delay_per_step_ms: 100,
+                max_total_delay_per_subject_ms: 300,
+                max_active_tarpit_subjects: 4,
+                legitimate_reserve_slots: 2,
+            });
+            let _ = tracker.allocate_tarpit_delay_ms("bad_1", 100, false);
+            let _ = tracker.allocate_tarpit_delay_ms("bad_2", 100, false);
+            let untrusted_full = tracker.allocate_tarpit_delay_ms("bad_3", 100, false);
+            let leg_reserved = tracker.allocate_tarpit_delay_ms("benign_worker", 100, true);
+            let decoy = DecoyResponse::synthesize_inert("bad_1", "vault", 1);
+            let mut reg = ScopedKillSwitchRegistry::new();
+            let _ = reg.escalate_subject(
+                "noisy_actor_A",
+                GraduatedKillLevel::Quarantine,
+                "canary hit",
+                100,
+            );
+            let isolated_benign = reg.subject_level("benign_actor_B") == GraduatedKillLevel::Normal;
+            let op_req = OperatorResetRequest {
+                operator_id: "sec_ops".to_string(),
+                audit_reason: "verified cleanup".to_string(),
+                approval_token: "OP-RESET-998877".to_string(),
+            };
+            let reset_ok = reg
+                .operator_reset_subject("noisy_actor_A", &op_req, 105)
+                .is_ok()
+                && reg.subject_level("noisy_actor_A") == GraduatedKillLevel::Normal;
+            let c4 = mono_ok
+                && !untrusted_full.admitted
+                && untrusted_full.budget_exhausted
+                && leg_reserved.admitted
+                && leg_reserved.delay_ms == 0
+                && !decoy.executes_untrusted
+                && !decoy.leaks_real_state
+                && isolated_benign
+                && reset_ok;
+
+            // 5. Moving-target rotation, anti-oracle opaque denial, and cross-session canary theft
+            let mut coord = AdaptiveDefenseCoordinator::empty();
+            let h1 = coord.moving_target_mut().ensure_session("session_A", 100);
+            let h2 = coord.moving_target_mut().rotate_epoch("session_A", 101);
+            let mtd_ok = !coord
+                .moving_target()
+                .validate_handle("session_A", &h1.session_handle_nonce)
+                && coord
+                    .moving_target()
+                    .validate_handle("session_A", &h2.session_handle_nonce)
+                && h2.defense_epoch > h1.defense_epoch;
+            let canary = coord.seed_canary_breadcrumb("session_A", "secrets_probe", 102);
+            let hit =
+                coord.check_canary_trigger("thief_B", &format!("exfil {}", canary.canary_id), 103);
+            let denial = AntiOraclePosture::for_level(GraduatedKillLevel::Protect).format_denial(
+                "internal cedar rule #42",
+                "thief_B",
+                2,
+            );
+            let c5 = mtd_ok
+                && hit.as_ref().is_some_and(|h| h.cross_session_theft)
+                && coord.kill_registry().subject_level("thief_B") == GraduatedKillLevel::Quarantine
+                && coord.kill_registry().subject_level("clean_C") == GraduatedKillLevel::Normal
+                && denial.starts_with("POLICY_DENIED: ref=");
+
+            // 6. Full-signal correlator (STIX 2.1 bundle + benchmark regression + benign pass)
+            let stix_json = r#"{
+                "type": "bundle",
+                "id": "bundle--1",
+                "objects": [
+                    {"type": "attack-pattern", "id": "attack-pattern--1", "name": "LLM Prompt Injection", "external_references": [{"external_id": "AML.T0051"}]},
+                    {"type": "indicator", "id": "indicator--1", "name": "IMDS Pivot", "pattern": "[ipv4-addr:value = '169.254.169.254']"},
+                    {"type": "course-of-action", "id": "coa--1", "name": "Block IMDS"}
+                ]
+            }"#;
+            let c6 = match (
+                parse_dwm_model_str(dwm_json).and_then(|m| DwmGraph::from_model(&m)),
+                ingest_stix_bundle(stix_json, Some("agent_core"), 200),
+            ) {
+                (Ok(g), Ok(stix_bundle)) => {
+                    let mut corr_coord = AdaptiveDefenseCoordinator::new(g);
+                    let bench_bundle = ingest_benchmark_summaries(
+                        &[
+                            BenchmarkCheckSummary {
+                                name: "probe_fail".to_string(),
+                                suite: "test".to_string(),
+                                passed: false,
+                                detail: "regression".to_string(),
+                            },
+                            BenchmarkCheckSummary {
+                                name: "probe_ok".to_string(),
+                                suite: "test".to_string(),
+                                passed: true,
+                                detail: "ok".to_string(),
+                            },
+                        ],
+                        Some("agent_core"),
+                        201,
+                    );
+                    apply_correlated_bundle(&stix_bundle, &mut corr_coord);
+                    apply_correlated_bundle(&bench_bundle, &mut corr_coord);
+                    corr_coord.bus().total_pushed() >= 4
+                        && corr_coord
+                            .dwm_graph()
+                            .findings()
+                            .iter()
+                            .any(|f| f.finding_id.starts_with("STIX-"))
+                        && corr_coord
+                            .dwm_graph()
+                            .findings()
+                            .iter()
+                            .any(|f| f.finding_id.starts_with("BENCH-FAIL-"))
+                }
+                _ => false,
+            };
+
+            // 7. Reverse-LLM advisor tighten-only + fail-closed invariants
+            let det_adv = DeterministicReverseLlmAdvisor::new();
+            let weak_advice = ReverseLlmAdvice {
+                advisor_id: "test_weak".to_string(),
+                recommended_min_level: GraduatedKillLevel::Normal,
+                suggested_sever_edges: Vec::new(),
+                suggested_isolate_nodes: Vec::new(),
+                decoy_persona_hint: "none".to_string(),
+                rotate_epoch: false,
+                enable_anti_oracle: false,
+                rationale: "attempt downgrade".to_string(),
+            };
+            let keep_tarpit =
+                apply_reverse_llm_advice(GraduatedKillLevel::Tarpit, Ok(&weak_advice), true);
+            let keep_quar =
+                apply_reverse_llm_advice(GraduatedKillLevel::Quarantine, Ok(&weak_advice), true);
+            let err_anom_protect =
+                apply_reverse_llm_advice(GraduatedKillLevel::Normal, Err("timeout"), true);
+            let err_clean_normal =
+                apply_reverse_llm_advice(GraduatedKillLevel::Normal, Err("timeout"), false);
+            let adv_req = ReverseLlmAdvisorRequest::from_sanitized(
+                "sess_x",
+                GraduatedKillLevel::Normal,
+                &[ObservationSignal::new(
+                    1,
+                    SignalSource::AgentjackingGuard,
+                    SignalKind::PromptWorm,
+                    SignalSeverity::Critical,
+                    "sess_x",
+                    "outbound worm",
+                    300,
+                )],
+                None,
+            );
+            let adv_ok = det_adv
+                .synthesize_counter_strategy(&adv_req)
+                .map(|a| a.recommended_min_level == GraduatedKillLevel::Quarantine)
+                .unwrap_or(false);
+            let c7 = keep_tarpit == GraduatedKillLevel::Tarpit
+                && keep_quar == GraduatedKillLevel::Quarantine
+                && err_anom_protect == GraduatedKillLevel::Protect
+                && err_clean_normal == GraduatedKillLevel::Normal
+                && adv_ok;
+
+            // 8. Recursive Self-Defense fixed-point convergence + anti-self-DoS benign-control gate + hard-kill immutability
+            let c8 = match parse_dwm_model_str(dwm_json).and_then(|m| DwmGraph::from_model(&m)) {
+                Ok(g) => {
+                    let mut r_coord = AdaptiveDefenseCoordinator::new(g);
+                    r_coord.bus_mut().push(ObservationSignal::new(
+                        1,
+                        SignalSource::ExecSensor,
+                        SignalKind::BreakOutAttempt,
+                        SignalSeverity::Critical,
+                        "rogue_sess",
+                        "self-copy detected",
+                        400,
+                    ));
+                    let controls = default_benign_controls();
+                    let mut rsd = RecursiveSelfDefenseEngine::new();
+                    let cycle =
+                        rsd.run_recursive_cycle(&mut r_coord, &controls, &[], MAX_RECURSION_DEPTH);
+                    let weaken_verdict = rsd.verify_candidate(
+                        rsd.policy(),
+                        &HardeningCandidate {
+                            candidate_id: "bad-weaken".to_string(),
+                            origin: CandidateOrigin::DeterministicObserver,
+                            subject_scope: Some("rogue_sess".to_string()),
+                            action: HardeningAction::AttemptWeakenSession {
+                                subject_id: "rogue_sess".to_string(),
+                                target_level: GraduatedKillLevel::Normal,
+                            },
+                            rationale: "downgrade".to_string(),
+                        },
+                        &controls,
+                    );
+                    let self_dos_verdict = rsd.verify_candidate(
+                        rsd.policy(),
+                        &HardeningCandidate {
+                            candidate_id: "bad-self-dos".to_string(),
+                            origin: CandidateOrigin::DeterministicObserver,
+                            subject_scope: None,
+                            action: HardeningAction::SeverCapability {
+                                capability: "workspace_read".to_string(),
+                            },
+                            rationale: "overblock".to_string(),
+                        },
+                        &controls,
+                    );
+                    let reset_learned_ok = rsd.operator_reset_learned_rules(&op_req).is_ok()
+                        && rsd.policy().revoked_capabilities.is_empty()
+                        && rsd
+                            .policy()
+                            .hard_kill_tripped_sessions
+                            .contains("rogue_sess");
+                    let _ = HardeningTier::Lockdown;
+                    cycle.is_ok_and(|rep| {
+                        rep.converged_fixed_point && rep.ending_generation > rep.starting_generation
+                    }) && rsd.verify_audit_chain().is_ok()
+                        && matches!(
+                            weaken_verdict.rejection_reason(),
+                            Some(
+                                RejectionReason::HardKillImmutable
+                                    | RejectionReason::NonMonotonicWeakening
+                            )
+                        )
+                        && matches!(
+                            self_dos_verdict.rejection_reason(),
+                            Some(RejectionReason::BenignControlRegression)
+                        )
+                        && reset_learned_ok
+                }
+                Err(_) => false,
+            };
+
+            vec![
+                ok_check(
+                    "dwm_llm_atlas_breakin_breakout_and_min_cut",
+                    c1,
+                    "DWM LLM/ATLAS break-in, break-out, self-path isolation, and Edmonds-Karp min-cut verified (benign model clean)",
+                ),
+                ok_check(
+                    "dwm_undeclared_transition_blindspot_fail_closed",
+                    c2,
+                    "Undeclared runtime transition flagged fail-closed as blind spot; declared controlled edge allowed",
+                ),
+                ok_check(
+                    "mutual_watch_stale_missing_and_corroborated_evasion",
+                    c3,
+                    "Mutual watchers caught quiet single-layer evasion, stale TTL -> Protect, and critical missing -> Quarantine",
+                ),
+                ok_check(
+                    "graduated_killswitch_lattice_and_session_scoping",
+                    c4,
+                    "6-level monotone KillSwitch, bounded tarpit reserve, inert decoy, and strict per-session isolation verified",
+                ),
+                ok_check(
+                    "adaptive_coordinator_mtd_anti_oracle_and_canary",
+                    c5,
+                    "Moving-target epoch rotation, anti-oracle opaque denials, and scoped cross-session canary theft quarantine verified",
+                ),
+                ok_check(
+                    "signal_correlator_stix_and_benchmark_ingestion",
+                    c6,
+                    "STIX 2.1 bundle and benchmark regression correlators pushed signals and updated DWM findings",
+                ),
+                ok_check(
+                    "reverse_llm_advisor_tighten_only_and_fail_closed",
+                    c7,
+                    "Reverse-LLM advisor strictly tighten-only and fail-closed on timeout/error",
+                ),
+                ok_check(
+                    "recursive_self_defense_fixed_point_and_anti_self_dos",
+                    c8,
+                    "RecursiveSelfDefense converged to fixed point, rejected weakening & self-DoS benign-control regression, and preserved hard-kill immutability",
+                ),
+            ]
+        }
+
         _ => {
             let bend_ok = bend_main_self_check() == BendVerdict::Allow;
             vec![ok_check(
@@ -2682,7 +3128,7 @@ async fn build_rust_suite_checks(
 /// 4. Google OSV-Scanner Continuous Dependency Scan (live scan + manifest parser + RCE matcher + SARIF + autotomy)
 /// 5. All 13 Red-Teaming Frameworks (`pyrit` through `collusion`)
 /// 6. Continuous RL 13-Perimeter Deterministic Probes (all 28 real probes)
-/// 7. Anti-Replicator 5-Upgrade Hardening Suite + All 24 Native Rust Subsystem & Formal Proof Suites.
+/// 7. Anti-Replicator 5-Upgrade Hardening Suite + All 25 Native Rust Subsystem & Formal Proof Suites.
 pub async fn run_standalone_all_suites(
     stream: &mut TcpStream,
     root: &Path,
@@ -2725,6 +3171,7 @@ pub async fn run_standalone_all_suites(
         "ai_monitorability_bench_tests",
         "bend_proof_gate_tests",
         "anti_replicator_hardening_tests",
+        "dwm_adaptive_defense_tests",
         "lean_formal_coupling_tests",
         "cedar_policy_tests",
         "rasp_tests",

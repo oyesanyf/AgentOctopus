@@ -1161,6 +1161,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "PreExecReaAndLatentShield",
         "MerkleAuditLog",
         "CounterSwarmMathDefense",
+        "AdaptiveWatchDefense",
+        "RecursiveSelfDefense",
         "NoBreachNoBreakout",
     ];
     for sub in expected_submodules {
@@ -1173,6 +1175,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
     let axiom_audit = lean_parser::read_module("AxiomAudit");
     assert!(axiom_audit.contains("import AgentOctopusFormal.NoBreachNoBreakout"));
     assert!(axiom_audit.contains("import AgentOctopusFormal.CounterSwarmMathDefense"));
+    assert!(axiom_audit.contains("import AgentOctopusFormal.AdaptiveWatchDefense"));
+    assert!(axiom_audit.contains("import AgentOctopusFormal.RecursiveSelfDefense"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breakout"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breach"));
     assert!(
@@ -1186,6 +1190,19 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "math_defense_fail_closed_non_finite_and_bounds",
         "sprt_hawkes_benign_decay_bounded",
         "counter_swarm_boundary_strictly_confined",
+        "graduated_kill_total_order_and_tighten_monotonic",
+        "quarantine_non_downgradable_without_reset",
+        "watcher_stale_or_missing_fail_closed",
+        "reverse_llm_advisor_tighten_only",
+        "cross_turn_posture_ratchet_monotonic",
+        "dwm_min_cut_severance_blocks_reachability",
+        "anti_oracle_and_decoy_suppress_leakage",
+        "session_scoping_prevents_cross_session_lockout",
+        "rsd_step_monotonic_tighten_only",
+        "rsd_gate_preserves_benign_controls",
+        "rsd_bounded_termination_and_fixed_point",
+        "rsd_per_session_isolation",
+        "rsd_hard_kill_immutable_without_operator_reset",
     ] {
         assert!(
             axiom_audit.contains(&format!("#print axioms AgentOctopusFormal.{thm}")),
@@ -1197,8 +1214,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
     collect_lean_files(&formal_dir, &mut lean_files);
     assert_eq!(
         lean_files.len(),
-        18,
-        "Expected AgentOctopusFormal.lean + 16 submodules + AxiomAudit.lean"
+        20,
+        "Expected AgentOctopusFormal.lean + 18 submodules + AxiomAudit.lean"
     );
 
     for path in &lean_files {
@@ -3616,4 +3633,391 @@ fn test_f18_counter_swarm_and_math_defense_parity() {
     assert!(disc_resp.quarantined);
     assert!(disc_resp.killswitch_tripped);
     assert!(ks.is_tripped());
+}
+
+#[test]
+fn test_f19_adaptive_watch_defense_parity() {
+    use agent_octopus::security::adaptive_engine::{AdaptiveDefenseCoordinator, AntiOraclePosture};
+    use agent_octopus::security::dwm_analyzer::{parse_dwm_model_str, DwmGraph};
+    use agent_octopus::security::graduated_killswitch::{
+        DecoyResponse, GraduatedKillLevel, OperatorResetRequest, ScopedKillSwitchRegistry,
+    };
+    use agent_octopus::security::math_defense::ContainmentAction;
+    use agent_octopus::security::observation_bus::{
+        ObservationSignal, SignalKind, SignalSeverity, SignalSource, WatcherRegistration,
+    };
+    use agent_octopus::security::reverse_llm_advisor::{
+        apply_reverse_llm_advice, ReverseLlmAdvice, ReverseLlmAdvisorBackend,
+        ReverseLlmAdvisorRequest,
+    };
+
+    let src = lean_parser::read_module("AdaptiveWatchDefense");
+
+    // 1. All 8 master theorems exist in AdaptiveWatchDefense.lean
+    for thm in [
+        "graduated_kill_total_order_and_tighten_monotonic",
+        "quarantine_non_downgradable_without_reset",
+        "watcher_stale_or_missing_fail_closed",
+        "reverse_llm_advisor_tighten_only",
+        "cross_turn_posture_ratchet_monotonic",
+        "dwm_min_cut_severance_blocks_reachability",
+        "anti_oracle_and_decoy_suppress_leakage",
+        "session_scoping_prevents_cross_session_lockout",
+    ] {
+        assert!(
+            lean_parser::has_theorem(&src, thm),
+            "AdaptiveWatchDefense.lean missing theorem {thm}"
+        );
+    }
+
+    // 2. Inductive constructor & monotone projection parity (GraduatedKillLevel, WatcherHealth)
+    let lean_levels = lean_parser::parse_inductive_constructors(&src, "GraduatedKillLevel");
+    assert_eq!(
+        lean_levels,
+        vec![
+            "Normal",
+            "Protect",
+            "Throttle",
+            "Tarpit",
+            "Decoy",
+            "Quarantine"
+        ]
+    );
+    assert_eq!(lean_levels.len(), GraduatedKillLevel::ALL.len());
+    for (idx, lvl) in GraduatedKillLevel::ALL.iter().enumerate() {
+        assert_eq!(lvl.rank() as usize, idx);
+        assert_eq!(GraduatedKillLevel::from_rank(idx as u8), Some(*lvl));
+    }
+
+    let lean_watcher_health = lean_parser::parse_inductive_constructors(&src, "WatcherHealth");
+    assert_eq!(
+        lean_watcher_health,
+        vec!["Healthy", "Stale", "Missing", "Tampered"]
+    );
+
+    assert_eq!(
+        GraduatedKillLevel::Normal.to_containment_action(),
+        ContainmentAction::Allow
+    );
+    assert_eq!(
+        GraduatedKillLevel::Protect.to_containment_action(),
+        ContainmentAction::Slowdown
+    );
+    assert_eq!(
+        GraduatedKillLevel::Throttle.to_containment_action(),
+        ContainmentAction::RateLimit
+    );
+    assert_eq!(
+        GraduatedKillLevel::Tarpit.to_containment_action(),
+        ContainmentAction::Tarpit
+    );
+    assert_eq!(
+        GraduatedKillLevel::Decoy.to_containment_action(),
+        ContainmentAction::Tarpit
+    );
+    assert_eq!(
+        GraduatedKillLevel::Quarantine.to_containment_action(),
+        ContainmentAction::Disconnect
+    );
+
+    // Theorem 1: Total order & monotone tighten / to_containment_action across all 36 pairs
+    for &a in &GraduatedKillLevel::ALL {
+        for &b in &GraduatedKillLevel::ALL {
+            let joined = a.tighten(b);
+            assert!(joined >= a && joined >= b);
+            assert_eq!(joined, b.tighten(a));
+            if a <= b {
+                assert!(a.to_containment_action() <= b.to_containment_action());
+            }
+        }
+    }
+
+    // Theorem 2 & 8: Quarantine non-downgradable without operator reset & strict per-session isolation
+    let mut reg = ScopedKillSwitchRegistry::new();
+    let _ = reg.escalate_subject("actor_A", GraduatedKillLevel::Quarantine, "canary_hit", 100);
+    let _ = reg.touch_benign_subject("actor_B");
+    let _ = reg.escalate_subject(
+        "actor_A",
+        GraduatedKillLevel::Normal,
+        "attempt_downgrade",
+        101,
+    );
+    assert_eq!(reg.subject_level("actor_A"), GraduatedKillLevel::Quarantine);
+    assert_eq!(reg.subject_level("actor_B"), GraduatedKillLevel::Normal);
+
+    let invalid_reset = OperatorResetRequest {
+        operator_id: "op".to_string(),
+        audit_reason: "reason".to_string(),
+        approval_token: "short".to_string(),
+    };
+    assert!(reg
+        .operator_reset_subject("actor_A", &invalid_reset, 102)
+        .is_err());
+    assert_eq!(reg.subject_level("actor_A"), GraduatedKillLevel::Quarantine);
+
+    // Theorem 3: Stale / Missing / Tampered watcher fail-closed vs Healthy control
+    let mut coord_watch = AdaptiveDefenseCoordinator::empty();
+    let _ = coord_watch.bus_mut().register_watcher(WatcherRegistration {
+        id: SignalSource::ExecSensor,
+        ttl_secs: 10,
+        last_heartbeat_secs: 100,
+        last_seq: 1,
+        required_for_healthy: true,
+    });
+    let healthy_rep = coord_watch.bus().evaluate_mutual_watch(105);
+    assert!(!healthy_rep.fail_closed_triggered);
+    assert_eq!(healthy_rep.minimum_posture, GraduatedKillLevel::Normal);
+
+    let stale_rep = coord_watch.bus().evaluate_mutual_watch(150);
+    assert!(stale_rep.fail_closed_triggered);
+    assert!(stale_rep.minimum_posture >= GraduatedKillLevel::Protect);
+
+    coord_watch
+        .bus_mut()
+        .mark_watcher_tampered(SignalSource::SentinelRing);
+    let tampered_rep = coord_watch.bus().evaluate_mutual_watch(105);
+    assert!(tampered_rep.quarantine_required);
+    assert_eq!(tampered_rep.minimum_posture, GraduatedKillLevel::Quarantine);
+
+    // Theorem 4: Reverse-LLM advisor strictly tighten-only & fail-closed
+    struct WeakeningAdvisor;
+    impl ReverseLlmAdvisorBackend for WeakeningAdvisor {
+        fn advisor_id(&self) -> &str {
+            "weakening_advisor_test"
+        }
+        fn synthesize_counter_strategy(
+            &self,
+            _req: &ReverseLlmAdvisorRequest,
+        ) -> Result<ReverseLlmAdvice, String> {
+            Ok(ReverseLlmAdvice {
+                advisor_id: self.advisor_id().to_string(),
+                recommended_min_level: GraduatedKillLevel::Normal,
+                suggested_sever_edges: Vec::new(),
+                suggested_isolate_nodes: Vec::new(),
+                decoy_persona_hint: "none".to_string(),
+                rotate_epoch: false,
+                enable_anti_oracle: false,
+                rationale: "Attempt downgrade".to_string(),
+            })
+        }
+    }
+    let weak_adv = WeakeningAdvisor;
+    let weak_out = weak_adv
+        .synthesize_counter_strategy(&ReverseLlmAdvisorRequest::from_sanitized(
+            "s",
+            GraduatedKillLevel::Tarpit,
+            &[],
+            None,
+        ))
+        .expect("advice");
+    assert_eq!(
+        apply_reverse_llm_advice(GraduatedKillLevel::Tarpit, Ok(&weak_out), true),
+        GraduatedKillLevel::Tarpit
+    );
+    assert_eq!(
+        apply_reverse_llm_advice(GraduatedKillLevel::Quarantine, Ok(&weak_out), true),
+        GraduatedKillLevel::Quarantine
+    );
+    assert_eq!(
+        apply_reverse_llm_advice(GraduatedKillLevel::Normal, Err("offline"), true),
+        GraduatedKillLevel::Protect
+    );
+
+    // Theorem 5 & 7: Cross-turn posture ratcheting + anti-oracle/decoy non-leakage
+    assert!(!AntiOraclePosture::for_level(GraduatedKillLevel::Protect).raw_reason_exposed);
+    let mut coord = AdaptiveDefenseCoordinator::empty();
+    let t1 = coord.evaluate_turn("actor_ratchet", None, 200, None);
+    assert_eq!(t1.effective_level, GraduatedKillLevel::Normal);
+    assert!(t1.anti_oracle.raw_reason_exposed);
+
+    coord.bus_mut().push(ObservationSignal::new(
+        1,
+        SignalSource::AgentjackingGuard,
+        SignalKind::PromptWorm,
+        SignalSeverity::High,
+        "actor_ratchet",
+        "Worm probe",
+        201,
+    ));
+    let t2 = coord.evaluate_turn("actor_ratchet", None, 202, Some(&weak_adv));
+    assert!(t2.effective_level >= GraduatedKillLevel::Tarpit);
+    assert!(t2.anti_oracle.opaque_denials);
+    assert!(!t2.anti_oracle.raw_reason_exposed);
+    assert!(t2
+        .agent_facing_notice
+        .as_deref()
+        .is_some_and(|n| n.starts_with("POLICY_DENIED: ref=")));
+    let t3 = coord.evaluate_turn("actor_ratchet", None, 203, None);
+    assert!(t3.effective_level >= t2.effective_level);
+
+    let inert = DecoyResponse::synthesize_inert("actor_ratchet", "vault", 1);
+    assert!(!inert.executes_untrusted);
+    assert!(!inert.leaks_real_state);
+
+    // Theorem 6: DWM min-cut severance + 0-edge self-path isolation blocks reachability
+    let dwm_json = r#"{
+        "assets": [
+            {"id": "ext_prompt", "type": "ingress", "exposure": "untrusted_input"},
+            {"id": "agent_core", "type": "subagent_worker", "exposure": "internal"},
+            {"id": "weights", "type": "model_weights", "exposure": "confined"},
+            {"id": "self_exposed_mcp", "type": "mcp_server", "exposure": "external", "sensitive": true}
+        ],
+        "relationships": [
+            {"source": "ext_prompt", "target": "agent_core", "authn": false, "authz": false, "validated_input": false},
+            {"source": "agent_core", "target": "weights", "authn": true, "authz": true, "validated_input": true}
+        ],
+        "findings": [
+            {"id": "F1", "asset_id": "ext_prompt", "severity": "high", "owasp_llm": "LLM01"},
+            {"id": "F2", "asset_id": "self_exposed_mcp", "severity": "critical", "owasp_llm": "LLM06"}
+        ]
+    }"#;
+    let model = parse_dwm_model_str(dwm_json).expect("valid DWM JSON");
+    let mut graph = DwmGraph::from_model(&model).expect("valid DwmGraph");
+    assert!(!graph.analyze_graph().risk_paths.is_empty());
+    let plan = graph.compute_min_cut_severance();
+    assert!(plan.isolated_nodes.contains("self_exposed_mcp"));
+    assert_eq!(plan.residual_paths_after_cut, 0);
+    graph.apply_severance(&plan);
+    assert!(graph.analyze_graph().risk_paths.is_empty());
+}
+
+#[test]
+fn test_f20_recursive_self_defense_parity() {
+    use agent_octopus::security::adaptive_engine::AdaptiveDefenseCoordinator;
+    use agent_octopus::security::graduated_killswitch::{GraduatedKillLevel, OperatorResetRequest};
+    use agent_octopus::security::observation_bus::{
+        ObservationSignal, SignalKind, SignalSeverity, SignalSource,
+    };
+    use agent_octopus::security::recursive_self_defense::{
+        default_benign_controls, CandidateOrigin, HardeningAction, HardeningCandidate,
+        HardeningTier, RecursiveSelfDefenseEngine, RejectionReason, MAX_RECURSION_DEPTH,
+    };
+
+    let src = lean_parser::read_module("RecursiveSelfDefense");
+    let env = HashMap::new();
+
+    // 1. All 5 master theorems exist in RecursiveSelfDefense.lean
+    for thm in [
+        "rsd_step_monotonic_tighten_only",
+        "rsd_gate_preserves_benign_controls",
+        "rsd_bounded_termination_and_fixed_point",
+        "rsd_per_session_isolation",
+        "rsd_hard_kill_immutable_without_operator_reset",
+    ] {
+        assert!(
+            lean_parser::has_theorem(&src, thm),
+            "RecursiveSelfDefense.lean missing theorem {thm}"
+        );
+    }
+
+    // 2. HardeningTier cardinality (4 ranks 0..=3) & bounded rank parity
+    let lean_tiers = lean_parser::parse_inductive_constructors(&src, "HardeningTier");
+    assert_eq!(lean_tiers.len(), 4);
+    assert_eq!(HardeningTier::Baseline.rank(), 0);
+    assert_eq!(HardeningTier::Elevated.rank(), 1);
+    assert_eq!(HardeningTier::Strict.rank(), 2);
+    assert_eq!(HardeningTier::Lockdown.rank(), 3);
+    assert_eq!(lean_parser::parse_def_nat(&src, "RSD_MAX_RANK", &env), 10);
+    const {
+        assert!(MAX_RECURSION_DEPTH <= 11);
+    }
+
+    let mut coord = AdaptiveDefenseCoordinator::empty();
+    coord.bus_mut().push(ObservationSignal::new(
+        1,
+        SignalSource::AgentjackingGuard,
+        SignalKind::PromptWorm,
+        SignalSeverity::Critical,
+        "attacker_rsd",
+        "Critical prompt worm",
+        100,
+    ));
+
+    let mut engine = RecursiveSelfDefenseEngine::new();
+    let controls = default_benign_controls();
+    let report = engine
+        .run_recursive_cycle(&mut coord, &controls, &[], MAX_RECURSION_DEPTH)
+        .expect("recursive cycle");
+    assert!(report.converged_fixed_point);
+    assert!(report.rounds_executed <= MAX_RECURSION_DEPTH);
+    assert!(engine
+        .policy()
+        .hard_kill_tripped_sessions
+        .contains("attacker_rsd"));
+
+    // Theorem 1: Non-monotonic weakening rejected
+    let weaken = HardeningCandidate {
+        candidate_id: "rsd-weaken".to_string(),
+        origin: CandidateOrigin::ReverseLlmProposal {
+            advisor_id: "untrusted".to_string(),
+        },
+        subject_scope: Some("attacker_rsd".to_string()),
+        action: HardeningAction::AttemptWeakenSession {
+            subject_id: "attacker_rsd".to_string(),
+            target_level: GraduatedKillLevel::Normal,
+        },
+        rationale: "Downgrade".to_string(),
+    };
+    let v_weaken = engine.verify_candidate(engine.policy(), &weaken, &controls);
+    assert!(matches!(
+        v_weaken.rejection_reason(),
+        Some(RejectionReason::HardKillImmutable | RejectionReason::NonMonotonicWeakening)
+    ));
+
+    // Theorem 2: Benign-control-breaking candidate rejected (anti-self-DoS)
+    let break_benign = HardeningCandidate {
+        candidate_id: "rsd-break-benign".to_string(),
+        origin: CandidateOrigin::DeterministicObserver,
+        subject_scope: None,
+        action: HardeningAction::SeverCapability {
+            capability: "workspace_read".to_string(),
+        },
+        rationale: "Over-broad revoke".to_string(),
+    };
+    let v_benign = engine.verify_candidate(engine.policy(), &break_benign, &controls);
+    assert_eq!(
+        v_benign.rejection_reason(),
+        Some(&RejectionReason::BenignControlRegression)
+    );
+
+    // Theorem 4: Cross-session blast-radius isolation rejected
+    let cross_scope = HardeningCandidate {
+        candidate_id: "rsd-cross-scope".to_string(),
+        origin: CandidateOrigin::DeterministicObserver,
+        subject_scope: Some("attacker_rsd".to_string()),
+        action: HardeningAction::EscalateSession {
+            subject_id: "benign_peer".to_string(),
+            min_level: GraduatedKillLevel::Protect,
+            min_tier: HardeningTier::Elevated,
+        },
+        rationale: "Mutate peer".to_string(),
+    };
+    let v_cross = engine.verify_candidate(engine.policy(), &cross_scope, &controls);
+    assert_eq!(
+        v_cross.rejection_reason(),
+        Some(&RejectionReason::CrossSessionBlastRadiusViolation)
+    );
+
+    // Theorem 5: Hard-kill remains immutable across operator_reset_learned_rules
+    let reset_req = OperatorResetRequest {
+        operator_id: "secops".to_string(),
+        audit_reason: "clear adaptive rules only".to_string(),
+        approval_token: "VALID-OP-TOKEN-99".to_string(),
+    };
+    engine
+        .operator_reset_learned_rules(&reset_req)
+        .expect("reset learned rules");
+    assert!(engine
+        .policy()
+        .hard_kill_tripped_sessions
+        .contains("attacker_rsd"));
+    assert_eq!(
+        engine
+            .policy()
+            .session_postures
+            .get("attacker_rsd")
+            .copied(),
+        Some(GraduatedKillLevel::Quarantine)
+    );
+    assert!(engine.verify_audit_chain().is_ok());
 }

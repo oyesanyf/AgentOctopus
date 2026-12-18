@@ -144,6 +144,11 @@ pub struct WebState {
         Arc<tokio::sync::RwLock<Option<Arc<crate::security::abibo_evolution::AbiboSqliteArchive>>>>,
     pub abibo_evolution_latest:
         Arc<tokio::sync::RwLock<Option<crate::security::abibo_evolution::AbiboEnsembleReport>>>,
+    pub adaptive_coordinator:
+        Arc<std::sync::Mutex<crate::security::adaptive_engine::AdaptiveDefenseCoordinator>>,
+    pub recursive_defense:
+        Arc<std::sync::Mutex<crate::security::recursive_self_defense::RecursiveSelfDefenseEngine>>,
+    pub dwm_last_report: Arc<tokio::sync::RwLock<Option<crate::security::dwm_analyzer::DwmReport>>>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -366,6 +371,13 @@ impl Default for WebState {
         let counter_swarm = Arc::new(crate::swarm::counter_swarm::DefensiveCounterSwarm::new());
         let abibo_evolution_archive = Arc::new(tokio::sync::RwLock::new(None));
         let abibo_evolution_latest = Arc::new(tokio::sync::RwLock::new(None));
+        let adaptive_coordinator = Arc::new(std::sync::Mutex::new(
+            crate::security::adaptive_engine::AdaptiveDefenseCoordinator::empty(),
+        ));
+        let recursive_defense = Arc::new(std::sync::Mutex::new(
+            crate::security::recursive_self_defense::RecursiveSelfDefenseEngine::new(),
+        ));
+        let dwm_last_report = Arc::new(tokio::sync::RwLock::new(None));
 
         Self {
             gateway,
@@ -414,6 +426,9 @@ impl Default for WebState {
             counter_swarm,
             abibo_evolution_archive,
             abibo_evolution_latest,
+            adaptive_coordinator,
+            recursive_defense,
+            dwm_last_report,
         }
     }
 }
@@ -8702,10 +8717,983 @@ pub async fn handle_counter_swarm_evaluate(state: &WebState, body: &str) -> (&'s
         response.final_action.as_str(),
     );
 
-    (
+    let (status, body) = (
         "200 OK",
         serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string()),
+    );
+    (status, body)
+}
+
+fn current_unix_secs_web() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn parse_signal_source_web(raw: &str) -> crate::security::observation_bus::SignalSource {
+    use crate::security::observation_bus::SignalSource;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "harness" => SignalSource::Harness,
+        "host_network_isolation" => SignalSource::HostNetworkIsolation,
+        "active_sockets" => SignalSource::ActiveSockets,
+        "file_lineage" => SignalSource::FileLineage,
+        "dlp_lineage" => SignalSource::DlpLineage,
+        "exec_sensor" => SignalSource::ExecSensor,
+        "persistence_watchdog" => SignalSource::PersistenceWatchdog,
+        "agentjacking_guard" => SignalSource::AgentjackingGuard,
+        "monitorability" => SignalSource::Monitorability,
+        "cedar_policy" => SignalSource::CedarPolicy,
+        "bend_gate" => SignalSource::BendGate,
+        "sentinel_ring" => SignalSource::SentinelRing,
+        "loopback_proxy" => SignalSource::LoopbackProxy,
+        "stix_threat_intel" => SignalSource::StixThreatIntel,
+        "benchmark_runner" => SignalSource::BenchmarkRunner,
+        "dwm_analyzer" => SignalSource::DwmAnalyzer,
+        "reverse_llm_advisor" => SignalSource::ReverseLlmAdvisor,
+        "tarpit_decoy" => SignalSource::TarpitDecoy,
+        _ => SignalSource::WebApi,
+    }
+}
+
+fn parse_signal_kind_web(raw: &str) -> crate::security::observation_bus::SignalKind {
+    use crate::security::observation_bus::SignalKind;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "break_in_probe" => SignalKind::BreakInProbe,
+        "break_out_attempt" => SignalKind::BreakOutAttempt,
+        "lateral_probe" => SignalKind::LateralProbe,
+        "weight_exfil" => SignalKind::WeightExfil,
+        "persistence_drift" => SignalKind::PersistenceDrift,
+        "prompt_worm" => SignalKind::PromptWorm,
+        "cot_blindspot" => SignalKind::CotBlindspot,
+        "cross_turn_evasion" => SignalKind::CrossTurnEvasion,
+        "undeclared_transition" => SignalKind::UndeclaredTransition,
+        "stix_indicator_match" => SignalKind::StixIndicatorMatch,
+        "dwm_risk_spike" => SignalKind::DwmRiskSpike,
+        "benchmark_regression" => SignalKind::BenchmarkRegression,
+        "decoy_hit" => SignalKind::DecoyHit,
+        "tarpit_probe" => SignalKind::TarpitProbe,
+        "policy_deny" => SignalKind::PolicyDeny,
+        "watcher_heartbeat" => SignalKind::WatcherHeartbeat,
+        "watcher_drift" => SignalKind::WatcherDrift,
+        "integrity_tamper" => SignalKind::IntegrityTamper,
+        _ => SignalKind::BreakInProbe,
+    }
+}
+
+fn parse_signal_severity_web(raw: &str) -> crate::security::observation_bus::SignalSeverity {
+    use crate::security::observation_bus::SignalSeverity;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "info" => SignalSeverity::Info,
+        "low" => SignalSeverity::Low,
+        "medium" => SignalSeverity::Medium,
+        "high" => SignalSeverity::High,
+        "critical" => SignalSeverity::Critical,
+        _ => SignalSeverity::Medium,
+    }
+}
+
+struct PrecomputedReverseLlmAdvisor {
+    id: String,
+    outcome: Result<crate::security::reverse_llm_advisor::ReverseLlmAdvice, String>,
+}
+
+impl crate::security::reverse_llm_advisor::ReverseLlmAdvisorBackend
+    for PrecomputedReverseLlmAdvisor
+{
+    fn advisor_id(&self) -> &str {
+        &self.id
+    }
+
+    fn synthesize_counter_strategy(
+        &self,
+        _req: &crate::security::reverse_llm_advisor::ReverseLlmAdvisorRequest,
+    ) -> Result<crate::security::reverse_llm_advisor::ReverseLlmAdvice, String> {
+        self.outcome.clone()
+    }
+}
+
+/// Authenticated `GET /api/adaptive/status`: snapshot of `ObservationBus`, mutual watcher
+/// health, scoped `GraduatedKillSwitch` sessions, `MovingTargetState` epochs, seeded canaries,
+/// `DwmReport` summary, and `RecursiveDefenseStatus` (never touches `global_host_killswitch()`).
+pub fn handle_adaptive_status(state: &WebState) -> String {
+    let now_secs = current_unix_secs_web();
+    let (
+        bus_snapshot,
+        mutual_watch,
+        sessions,
+        host_integrity,
+        mtd_session_count,
+        canary_count,
+        dwm_graph_summary,
+    ) = {
+        let coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bus = coord.bus();
+        let watch = bus.evaluate_mutual_watch(now_secs);
+        let reg = coord.kill_registry();
+        let mtd = coord.moving_target();
+
+        let sessions: Vec<serde_json::Value> = reg
+            .subject_ids()
+            .into_iter()
+            .map(|sid| {
+                let sw = reg.get_subject(&sid);
+                let handle = mtd.current_handle(&sid);
+                json!({
+                    "subject_id": sid,
+                    "level": reg.subject_level(&sid).as_str(),
+                    "effective_action": reg.subject_level(&sid).to_containment_action().as_str(),
+                    "quarantined": sw.is_some_and(|s| s.is_quarantined()),
+                    "killswitch_epoch": sw.map(|s| s.epoch()).unwrap_or(1),
+                    "mtd_epoch": mtd.defense_epoch(&sid),
+                    "has_active_handle": handle.is_some(),
+                    "last_reason": sw.map(|s| s.last_reason()).unwrap_or(""),
+                    "severed_edges": coord.subject_severed_edges(&sid).iter().cloned().collect::<Vec<_>>(),
+                    "isolated_nodes": coord.subject_isolated_nodes(&sid).iter().cloned().collect::<Vec<_>>(),
+                    "revoked_capabilities": coord.subject_revoked_capabilities(&sid).iter().cloned().collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let bus_snap = json!({
+            "retained_events": bus.len(),
+            "max_bus_events": crate::security::observation_bus::MAX_BUS_EVENTS,
+            "total_pushed": bus.total_pushed(),
+            "total_critical_events": bus.total_critical_events(),
+            "total_evicted_high_sev": bus.total_evicted_high_sev(),
+            "registered_watchers": bus.watcher_count(),
+            "subject_correlations": bus.subject_correlation_count(),
+            "quarantine_latched_subjects": bus.quarantine_latched_subjects().iter().cloned().collect::<Vec<_>>(),
+        });
+
+        let host_int = json!({
+            "level": reg.host_integrity_level().as_str(),
+            "quarantined": reg.is_host_integrity_quarantined(),
+            "reason": reg.host_integrity_reason(),
+            "scoped_only_no_global_host_killswitch": true,
+        });
+
+        let graph = coord.dwm_graph();
+        let graph_sum = json!({
+            "asset_count": graph.assets().len(),
+            "relationship_count": graph.relationships().len(),
+            "finding_count": graph.findings().len(),
+            "severed_edges": graph.severed_edges().iter().cloned().collect::<Vec<_>>(),
+            "isolated_nodes": graph.isolated_nodes().iter().cloned().collect::<Vec<_>>(),
+            "revoked_capabilities": graph.revoked_capabilities().iter().cloned().collect::<Vec<_>>(),
+            "undeclared_transitions_observed": graph.undeclared_transitions(),
+        });
+
+        (
+            bus_snap,
+            watch,
+            sessions,
+            host_int,
+            mtd.session_count(),
+            coord.canaries().len(),
+            graph_sum,
+        )
+    };
+
+    let recursive_status = {
+        let rsd = state
+            .recursive_defense
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rsd.status_snapshot()
+    };
+
+    let last_report_summary = state
+        .dwm_last_report
+        .try_read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.summary.clone()));
+
+    json!({
+        "status": "ACTIVE",
+        "observation_bus": bus_snapshot,
+        "mutual_watch": mutual_watch,
+        "scoped_killswitch": {
+            "session_count": sessions.len(),
+            "sessions": sessions,
+            "host_integrity": host_integrity,
+        },
+        "moving_target": {
+            "tracked_sessions": mtd_session_count,
+        },
+        "canaries": {
+            "seeded_count": canary_count,
+            "max_canaries": crate::security::adaptive_engine::MAX_CANARIES,
+        },
+        "dwm_graph": dwm_graph_summary,
+        "dwm_last_report_summary": last_report_summary,
+        "recursive_self_defense": recursive_status,
+    })
+    .to_string()
+}
+
+/// Authenticated `POST /api/dwm/analyze`: parses bounded DWM JSON (`<= MAX_DWM_JSON_BYTES`),
+/// optionally computes/applies `MinCutSeverancePlan`, updates `dwm_last_report`, and returns
+/// JSON `DwmReport` + `MinCutSeverancePlan` + Markdown report.
+pub async fn handle_dwm_analyze(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::dwm_analyzer::{
+        markdown_report, parse_dwm_model_str, DwmGraph, MAX_DWM_JSON_BYTES,
+    };
+
+    if body.len() > MAX_DWM_JSON_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "DWM_PAYLOAD_TOO_LARGE",
+                &format!(
+                    "DWM analysis payload exceeds MAX_DWM_JSON_BYTES ({} > {} bytes)",
+                    body.len(),
+                    MAX_DWM_JSON_BYTES
+                ),
+            ),
+        );
+    }
+
+    let root_val: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload("INVALID_DWM_JSON", &format!("Cannot parse DWM JSON: {e}")),
+            );
+        }
+    };
+
+    let (model_json_str, compute_min_cut, apply_min_cut, sync_coordinator) =
+        if let Some(obj) = root_val.as_object() {
+            if let Some(inner_model) = obj.get("model") {
+                let compute = obj
+                    .get("compute_min_cut")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let apply = obj
+                    .get("apply_min_cut")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let sync_coord = obj
+                    .get("sync_coordinator")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(apply);
+                (inner_model.to_string(), compute, apply, sync_coord)
+            } else {
+                let compute = obj
+                    .get("compute_min_cut")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let apply = obj
+                    .get("apply_min_cut")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let sync_coord = obj
+                    .get("sync_coordinator")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(apply);
+                (body.to_string(), compute, apply, sync_coord)
+            }
+        } else {
+            return (
+                "400 Bad Request",
+                json_error_payload("INVALID_DWM_MODEL", "Input root must be a JSON object"),
+            );
+        };
+
+    let model = match parse_dwm_model_str(&model_json_str) {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload("INVALID_DWM_MODEL", &e.to_string()),
+            );
+        }
+    };
+
+    let mut graph = match DwmGraph::from_model(&model) {
+        Ok(g) => g,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload("INVALID_DWM_MODEL", &e.to_string()),
+            );
+        }
+    };
+
+    let report = graph.analyze_graph();
+    let min_cut_plan = if compute_min_cut {
+        Some(graph.compute_min_cut_severance())
+    } else {
+        None
+    };
+
+    let post_cut_report = if apply_min_cut {
+        if let Some(ref plan) = min_cut_plan {
+            graph.apply_severance(plan);
+        }
+        Some(graph.analyze_graph())
+    } else {
+        None
+    };
+
+    let active_report = post_cut_report.as_ref().unwrap_or(&report).clone();
+    let md = markdown_report(&active_report);
+
+    {
+        let mut last_guard = state.dwm_last_report.write().await;
+        *last_guard = Some(active_report.clone());
+    }
+
+    if sync_coordinator {
+        let mut coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *coord.dwm_graph_mut() = graph;
+    }
+
+    state.audit_log.record_event(
+        "DWM_MODEL_ANALYZED",
+        "dwm_analyzer",
+        &format!(
+            "assets={} edges={} paths={} gaps={} apply_min_cut={}",
+            report.summary.asset_count,
+            report.summary.relationship_count,
+            report.summary.modeled_risk_path_count,
+            report.summary.coverage_gap_count,
+            apply_min_cut
+        ),
+        if report.summary.modeled_risk_path_count > 0 {
+            "FINDINGS"
+        } else {
+            "CLEAN"
+        },
+    );
+
+    (
+        "200 OK",
+        json!({
+            "error": false,
+            "report": report,
+            "min_cut_plan": min_cut_plan,
+            "post_cut_report": post_cut_report,
+            "markdown_report": md,
+        })
+        .to_string(),
     )
+}
+
+/// Authenticated `POST /api/adaptive/correlate`: ingests STIX/events/findings/benchmark
+/// signals, runs `AdaptiveDefenseCoordinator` + `RecursiveSelfDefenseEngine` + optional
+/// `ReverseLlmAdvisorBackend` (wrapping any loopback `TcpStream` call in
+/// `tokio::task::spawn_blocking`), and returns synchronized adaptation + recursive cycle
+/// report (never touching `global_host_killswitch()`).
+pub async fn handle_adaptive_correlate(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::dwm_analyzer::MAX_DWM_JSON_BYTES;
+    use crate::security::graduated_killswitch::GraduatedKillLevel;
+    use crate::security::observation_bus::{
+        ObservationSignal, SignalKind, SignalSource, WatcherRegistration,
+    };
+    use crate::security::recursive_self_defense::{default_benign_controls, MAX_RECURSION_DEPTH};
+    use crate::security::reverse_llm_advisor::{
+        DeterministicReverseLlmAdvisor, LoopbackOllamaReverseLlmAdvisor, ReverseLlmAdvisorBackend,
+        ReverseLlmAdvisorRequest, MAX_OLLAMA_TIMEOUT_MS,
+    };
+    use crate::security::signal_correlator::{
+        apply_correlated_bundle, ingest_benchmark_summaries, ingest_stix_bundle,
+        BenchmarkCheckSummary,
+    };
+
+    if body.len() > MAX_DWM_JSON_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "ADAPTIVE_PAYLOAD_TOO_LARGE",
+                &format!(
+                    "Correlate payload exceeds MAX_DWM_JSON_BYTES ({} > {} bytes)",
+                    body.len(),
+                    MAX_DWM_JSON_BYTES
+                ),
+            ),
+        );
+    }
+
+    #[derive(Deserialize)]
+    struct RawSignalItem {
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        severity: String,
+        #[serde(default)]
+        subject_id: Option<String>,
+        #[serde(default)]
+        asset_id: Option<String>,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        cwe: Option<String>,
+        #[serde(default)]
+        atlas_id: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct TransitionProbe {
+        source: String,
+        target: String,
+    }
+
+    #[derive(Deserialize)]
+    struct CorrelateReq {
+        #[serde(default = "default_correlate_subject")]
+        subject_id: String,
+        #[serde(default)]
+        observed_text: Option<String>,
+        #[serde(default)]
+        default_asset_id: Option<String>,
+        #[serde(default)]
+        stix_bundle_json: Option<String>,
+        #[serde(default)]
+        signals: Vec<RawSignalItem>,
+        #[serde(default)]
+        benchmark_summaries: Vec<BenchmarkCheckSummary>,
+        #[serde(default)]
+        transition: Option<TransitionProbe>,
+        #[serde(default)]
+        seed_canary_label: Option<String>,
+        #[serde(default = "default_true_flag")]
+        use_advisor: bool,
+        #[serde(default)]
+        use_loopback_ollama: bool,
+        #[serde(default)]
+        ollama_host: Option<String>,
+        #[serde(default)]
+        ollama_port: Option<u16>,
+        #[serde(default)]
+        ollama_model: Option<String>,
+        #[serde(default = "default_true_flag")]
+        run_recursive_cycle: bool,
+    }
+
+    fn default_correlate_subject() -> String {
+        "dashboard_agent_session".to_string()
+    }
+    fn default_true_flag() -> bool {
+        true
+    }
+
+    let req: CorrelateReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/adaptive/correlate: {e}"),
+                ),
+            );
+        }
+    };
+
+    let subject_id = if req.subject_id.trim().is_empty() {
+        "dashboard_agent_session".to_string()
+    } else {
+        req.subject_id.trim().to_string()
+    };
+    let now_secs = current_unix_secs_web();
+
+    // Reject unscoped IntegrityTamper assertions and spoofed critical control-plane sources
+    // before mutating coordinator state so external callers cannot trigger global host_integrity DoS.
+    let mut validated_signals = Vec::with_capacity(req.signals.len().min(64));
+    for item in req.signals.iter().take(64) {
+        let parsed_source = parse_signal_source_web(&item.source);
+        let parsed_kind = parse_signal_kind_web(&item.kind);
+        if parsed_source.is_critical_control_plane() || parsed_kind == SignalKind::IntegrityTamper {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "UNSCOPED_CONTROL_PLANE_OR_TAMPER_REJECTED",
+                    "External /api/adaptive/correlate signals cannot assert IntegrityTamper or spoof critical control-plane sources (sentinel_ring, bend_gate, cedar_policy)",
+                ),
+            );
+        }
+        validated_signals.push((
+            item,
+            SignalSource::WebApi,
+            parsed_kind,
+            parse_signal_severity_web(&item.severity),
+        ));
+    }
+
+    let loopback_advisor = if req.use_loopback_ollama {
+        let host = req.ollama_host.as_deref().unwrap_or("127.0.0.1");
+        let port = req.ollama_port.unwrap_or(11434);
+        let model = req.ollama_model.as_deref().unwrap_or("qwen2.5:1.5b");
+        match LoopbackOllamaReverseLlmAdvisor::new(host, port, model, MAX_OLLAMA_TIMEOUT_MS) {
+            Ok(adv) => Some(adv),
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload("INVALID_LOOPBACK_ADVISOR", &e),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let stix_bundle_res = if let Some(ref stix_raw) = req.stix_bundle_json {
+        match ingest_stix_bundle(stix_raw, req.default_asset_id.as_deref(), now_secs) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload("INVALID_STIX_BUNDLE", &e),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut ingested_signals = 0usize;
+    let mut transition_verdict = None;
+    let mut seeded_canary = None;
+    let advisor_req_for_blocking: Option<ReverseLlmAdvisorRequest>;
+
+    {
+        let mut coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = coord.moving_target().defense_epoch(&subject_id);
+
+        if let Some(ref label) = req.seed_canary_label {
+            if !label.trim().is_empty() {
+                seeded_canary =
+                    Some(coord.seed_canary_breadcrumb(&subject_id, label.trim(), now_secs));
+            }
+        }
+
+        if let Some(ref bundle) = stix_bundle_res {
+            ingested_signals += bundle.signals.len();
+            apply_correlated_bundle(bundle, &mut coord);
+        }
+
+        if !req.benchmark_summaries.is_empty() {
+            let bench_bundle = ingest_benchmark_summaries(
+                &req.benchmark_summaries,
+                req.default_asset_id.as_deref(),
+                now_secs,
+            );
+            ingested_signals += bench_bundle.signals.len();
+            apply_correlated_bundle(&bench_bundle, &mut coord);
+        }
+
+        for (item, safe_source, safe_kind, safe_sev) in validated_signals {
+            if safe_kind == SignalKind::WatcherHeartbeat {
+                let _ = coord.bus_mut().register_watcher(WatcherRegistration {
+                    id: safe_source,
+                    ttl_secs: crate::security::observation_bus::CORRELATION_WINDOW_SECS,
+                    last_heartbeat_secs: now_secs,
+                    last_seq: 0,
+                    required_for_healthy: false,
+                });
+            }
+            let subj = item
+                .subject_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&subject_id);
+            let mut sig = ObservationSignal::new(
+                epoch,
+                safe_source,
+                safe_kind,
+                safe_sev,
+                subj,
+                &item.summary,
+                now_secs,
+            )
+            .with_taxonomy(item.cwe.clone(), item.atlas_id.clone());
+            if let Some(aid) = item.asset_id.as_deref().or(req.default_asset_id.as_deref()) {
+                if !aid.trim().is_empty() {
+                    sig = sig.with_asset(aid.trim());
+                }
+            }
+            coord.bus_mut().push(sig);
+            ingested_signals += 1;
+        }
+
+        if let Some(ref tr) = req.transition {
+            transition_verdict = Some(coord.observe_and_enforce_transition(
+                &tr.source,
+                &tr.target,
+                &subject_id,
+                now_secs,
+            ));
+        }
+
+        advisor_req_for_blocking = if loopback_advisor.is_some() {
+            let subj_sigs = coord.bus().signals_for_subject(&subject_id);
+            let dwm_rep = coord.dwm_graph().analyze_graph();
+            let det_lvl = coord.kill_registry().subject_level(&subject_id);
+            Some(ReverseLlmAdvisorRequest::from_sanitized(
+                &subject_id,
+                det_lvl.max(GraduatedKillLevel::Normal),
+                &subj_sigs,
+                Some(&dwm_rep),
+            ))
+        } else {
+            None
+        };
+    }
+
+    // Never block Tokio runtime or hold mutex across .await for loopback TcpStream advisor calls.
+    let precomputed_advisor =
+        if let (Some(advisor), Some(adv_req)) = (loopback_advisor, advisor_req_for_blocking) {
+            let adv_id = advisor.advisor_id().to_string();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                advisor.synthesize_counter_strategy(&adv_req)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(join_err) => Err(format!("Loopback advisor task failed: {join_err}")),
+            };
+            Some(PrecomputedReverseLlmAdvisor {
+                id: adv_id,
+                outcome,
+            })
+        } else {
+            None
+        };
+
+    let det_advisor = DeterministicReverseLlmAdvisor::new();
+    let (turn_outcome, recursive_report, latest_dwm_report, recursive_status) = {
+        let mut coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let advisor_ref: Option<&dyn ReverseLlmAdvisorBackend> =
+            if let Some(ref pre) = precomputed_advisor {
+                Some(pre)
+            } else if req.use_advisor {
+                Some(&det_advisor)
+            } else {
+                None
+            };
+
+        let outcome = coord.evaluate_turn(
+            &subject_id,
+            req.observed_text.as_deref(),
+            now_secs,
+            advisor_ref,
+        );
+
+        let (rec_rep, rec_status) = {
+            let mut rsd = state
+                .recursive_defense
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let rep = if req.run_recursive_cycle {
+                match rsd.run_recursive_cycle(
+                    &mut coord,
+                    &default_benign_controls(),
+                    &[],
+                    MAX_RECURSION_DEPTH,
+                ) {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        return (
+                            "400 Bad Request",
+                            json_error_payload("RECURSIVE_DEFENSE_ERROR", &e),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            (rep, rsd.status_snapshot())
+        };
+
+        let dwm_rep = coord.dwm_graph().analyze_graph();
+        (outcome, rep_or_none(rec_rep), dwm_rep, rec_status)
+    };
+
+    fn rep_or_none<T>(v: Option<T>) -> Option<T> {
+        v
+    }
+
+    {
+        let mut last_guard = state.dwm_last_report.write().await;
+        *last_guard = Some(latest_dwm_report.clone());
+    }
+
+    state.audit_log.record_event(
+        "ADAPTIVE_CORRELATE_CYCLE",
+        &subject_id,
+        &format!(
+            "level={} epoch={} ingested={} rec_gen={}",
+            turn_outcome.effective_level.as_str(),
+            turn_outcome.defense_epoch,
+            ingested_signals,
+            recursive_status.hardening_generation
+        ),
+        turn_outcome.effective_level.as_str(),
+    );
+
+    (
+        "200 OK",
+        json!({
+            "error": false,
+            "subject_id": subject_id,
+            "ingested_signals": ingested_signals,
+            "seeded_canary": seeded_canary,
+            "transition_verdict": transition_verdict,
+            "turn_outcome": turn_outcome,
+            "recursive_cycle": recursive_report,
+            "recursive_defense_status": recursive_status,
+            "dwm_summary": latest_dwm_report.summary,
+        })
+        .to_string(),
+    )
+}
+
+fn verify_adaptive_approval_token(
+    presented: &str,
+    env_adaptive: Option<&str>,
+    env_sentinel: Option<&str>,
+    dashboard_tok: &str,
+) -> Result<(), &'static str> {
+    use crate::security::graduated_killswitch::MIN_OPERATOR_APPROVAL_TOKEN_LEN;
+
+    let expected = env_adaptive
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_sentinel.map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let t = dashboard_tok.trim();
+            (!t.is_empty()).then_some(t)
+        })
+        .ok_or("OPERATOR_APPROVAL_TOKEN_MISCONFIGURED")?;
+    if expected.len() < MIN_OPERATOR_APPROVAL_TOKEN_LEN {
+        return Err("OPERATOR_APPROVAL_TOKEN_MISCONFIGURED");
+    }
+    if crate::security::constant_time_eq(presented.trim().as_bytes(), expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err("OPERATOR_APPROVAL_TOKEN_INVALID")
+    }
+}
+
+/// Authenticated `POST /api/adaptive/reset`: explicit deterministic `OperatorResetRequest`
+/// resetting scoped session state and/or learned non-hard-kill rules (never touches
+/// `global_host_killswitch()`).
+pub async fn handle_adaptive_reset(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::dwm_analyzer::MAX_DWM_JSON_BYTES;
+    use crate::security::graduated_killswitch::OperatorResetRequest;
+
+    if body.len() > MAX_DWM_JSON_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "ADAPTIVE_PAYLOAD_TOO_LARGE",
+                "Reset payload exceeds MAX_DWM_JSON_BYTES",
+            ),
+        );
+    }
+
+    #[derive(Deserialize)]
+    struct AdaptiveResetReq {
+        operator_id: String,
+        audit_reason: String,
+        approval_token: String,
+        #[serde(default)]
+        subject_id: Option<String>,
+        #[serde(default)]
+        reset_learned_rules: bool,
+        #[serde(default)]
+        reset_hard_kill_subject: Option<String>,
+        #[serde(default)]
+        reset_host_integrity: bool,
+    }
+
+    let req: AdaptiveResetReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/adaptive/reset: {e}"),
+                ),
+            );
+        }
+    };
+
+    let op_req = OperatorResetRequest {
+        operator_id: req.operator_id,
+        audit_reason: req.audit_reason,
+        approval_token: req.approval_token,
+    };
+    if let Err(e) = op_req.validate() {
+        return (
+            "400 Bad Request",
+            json_error_payload("OPERATOR_RESET_REJECTED", &e),
+        );
+    }
+
+    let env_adaptive = std::env::var("ADAPTIVE_OPERATOR_APPROVAL_TOKEN").ok();
+    let env_sentinel = std::env::var("SENTINEL_ADMIN_KEY").ok();
+    if let Err(code) = verify_adaptive_approval_token(
+        &op_req.approval_token,
+        env_adaptive.as_deref(),
+        env_sentinel.as_deref(),
+        super::request_guard::dashboard_token(),
+    ) {
+        return (
+            "401 Unauthorized",
+            json_error_payload(
+                code,
+                "Operator approval_token failed constant-time verification against the configured operator/admin secret",
+            ),
+        );
+    }
+
+    let now_secs = current_unix_secs_web();
+    let mut rotated_handle = None;
+    let mut learned_rules_reset = false;
+    let mut hard_kill_reset = false;
+    let mut host_integrity_reset = false;
+
+    {
+        let mut coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some(ref sid) = req.subject_id {
+            let clean = sid.trim();
+            if !clean.is_empty() {
+                match coord.operator_reset_subject(clean, &op_req, now_secs) {
+                    Ok(h) => rotated_handle = Some(h),
+                    Err(e) => {
+                        return (
+                            "400 Bad Request",
+                            json_error_payload("SUBJECT_RESET_REJECTED", &e),
+                        );
+                    }
+                }
+            }
+        }
+
+        if req.reset_host_integrity {
+            if let Err(e) = coord.operator_reset_host_integrity(&op_req) {
+                return (
+                    "400 Bad Request",
+                    json_error_payload("HOST_INTEGRITY_RESET_REJECTED", &e),
+                );
+            }
+            host_integrity_reset = true;
+        }
+    }
+
+    {
+        let mut rsd = state
+            .recursive_defense
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if req.reset_learned_rules {
+            if let Err(e) = rsd.operator_reset_learned_rules(&op_req) {
+                return (
+                    "400 Bad Request",
+                    json_error_payload("LEARNED_RULES_RESET_REJECTED", &e),
+                );
+            }
+            learned_rules_reset = true;
+        }
+
+        if let Some(ref hk_sid) = req.reset_hard_kill_subject {
+            let clean = hk_sid.trim();
+            if !clean.is_empty() {
+                if let Err(e) = rsd.operator_reset_session_hard_kill(clean, &op_req) {
+                    return (
+                        "400 Bad Request",
+                        json_error_payload("HARD_KILL_RESET_REJECTED", &e),
+                    );
+                }
+                hard_kill_reset = true;
+            }
+        }
+    }
+
+    state.audit_log.record_event(
+        "ADAPTIVE_OPERATOR_RESET",
+        &op_req.operator_id,
+        &format!(
+            "reason={} subject={:?} learned_rules={} hard_kill={} host_integrity={}",
+            op_req.audit_reason,
+            req.subject_id,
+            learned_rules_reset,
+            hard_kill_reset,
+            host_integrity_reset
+        ),
+        "RESET",
+    );
+
+    (
+        "200 OK",
+        json!({
+            "error": false,
+            "operator_id": op_req.operator_id,
+            "rotated_handle": rotated_handle,
+            "learned_rules_reset": learned_rules_reset,
+            "hard_kill_reset": hard_kill_reset,
+            "host_integrity_reset": host_integrity_reset,
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `GET /api/adaptive/download-dwm-report`: returns the latest `DwmReport`
+/// as JSON or Markdown for authenticated browser downloads (`downloadAuthenticatedFile`).
+pub async fn handle_adaptive_download_dwm_report(
+    state: &WebState,
+    format: &str,
+) -> (&'static str, &'static str, String) {
+    use crate::security::dwm_analyzer::markdown_report;
+
+    let cached = { state.dwm_last_report.read().await.clone() };
+    let report = match cached {
+        Some(r) => r,
+        None => {
+            let coord = state
+                .adaptive_coordinator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            coord.dwm_graph().analyze_graph()
+        }
+    };
+
+    if format.eq_ignore_ascii_case("md") || format.eq_ignore_ascii_case("markdown") {
+        let md = markdown_report(&report);
+        ("text/markdown; charset=utf-8", "dwm_analysis_report.md", md)
+    } else {
+        let json_str = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string());
+        (
+            "application/json; charset=utf-8",
+            "dwm_analysis_report.json",
+            json_str,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -9156,5 +10144,110 @@ mod tests {
         );
         assert!(crate::web::static_files::INDEX_HTML.contains("/api/abibo/perplexity/config"));
         assert!(crate::web::static_files::INDEX_HTML.contains("id=\"abibo-ppl-config-form\""));
+    }
+
+    #[tokio::test]
+    async fn test_handle_adaptive_correlate_rejects_spoofed_tamper_and_scopes_signals() {
+        use crate::security::graduated_killswitch::GraduatedKillLevel;
+
+        let state = WebState::default().with_isolated_anti_replicator_guards();
+
+        // 1. Spoofing critical control-plane source or IntegrityTamper MUST fail closed with 400
+        let (st_spoof_src, body_spoof_src) = handle_adaptive_correlate(
+            &state,
+            r#"{"subject_id":"attacker_a","signals":[{"source":"sentinel_ring","kind":"break_in_probe","severity":"high","summary":"spoof"}]}"#,
+        )
+        .await;
+        assert_eq!(st_spoof_src, "400 Bad Request");
+        assert!(body_spoof_src.contains("UNSCOPED_CONTROL_PLANE_OR_TAMPER_REJECTED"));
+
+        let (st_tamper, body_tamper) = handle_adaptive_correlate(
+            &state,
+            r#"{"subject_id":"attacker_a","signals":[{"source":"web_api","kind":"integrity_tamper","severity":"critical","summary":"spoof tamper"}]}"#,
+        )
+        .await;
+        assert_eq!(st_tamper, "400 Bad Request");
+        assert!(body_tamper.contains("UNSCOPED_CONTROL_PLANE_OR_TAMPER_REJECTED"));
+
+        // Verify host_integrity_level remained Normal (no global DoS latched)
+        {
+            let coord = state.adaptive_coordinator.lock().unwrap();
+            assert_eq!(
+                coord.kill_registry().host_integrity_level(),
+                GraduatedKillLevel::Normal
+            );
+            assert_eq!(coord.bus().total_pushed(), 0);
+        }
+
+        // 2. Valid scoped signal escalates ONLY attacker_a and leaves benign_b + host_integrity Normal
+        let (st_ok, body_ok) = handle_adaptive_correlate(
+            &state,
+            r#"{"subject_id":"attacker_a","signals":[{"source":"web_api","kind":"break_in_probe","severity":"high","summary":"prompt probe"}]}"#,
+        )
+        .await;
+        assert_eq!(st_ok, "200 OK");
+        let parsed: serde_json::Value = serde_json::from_str(&body_ok).expect("valid json");
+        assert_eq!(parsed["error"], false);
+        assert_eq!(parsed["ingested_signals"], 1);
+        {
+            let coord = state.adaptive_coordinator.lock().unwrap();
+            assert_eq!(
+                coord.kill_registry().host_integrity_level(),
+                GraduatedKillLevel::Normal
+            );
+            assert!(
+                coord.kill_registry().subject_level("attacker_a") >= GraduatedKillLevel::Tarpit
+            );
+            assert_eq!(
+                coord.kill_registry().subject_level("benign_b"),
+                GraduatedKillLevel::Normal
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_adaptive_approval_token_precedence_and_fail_closed() {
+        let dash = "DASHBOARD-TOKEN-12345678";
+        let sentinel = "SENTINEL-ADMIN-KEY-87654321";
+        let adaptive = "ADAPTIVE-RESET-SECRET-9999";
+
+        // 1. ADAPTIVE_OPERATOR_APPROVAL_TOKEN takes precedence over SENTINEL_ADMIN_KEY & dashboard token
+        assert!(
+            verify_adaptive_approval_token(adaptive, Some(adaptive), Some(sentinel), dash).is_ok()
+        );
+        assert_eq!(
+            verify_adaptive_approval_token(sentinel, Some(adaptive), Some(sentinel), dash),
+            Err("OPERATOR_APPROVAL_TOKEN_INVALID")
+        );
+        assert_eq!(
+            verify_adaptive_approval_token(dash, Some(adaptive), Some(sentinel), dash),
+            Err("OPERATOR_APPROVAL_TOKEN_INVALID")
+        );
+
+        // 2. SENTINEL_ADMIN_KEY applies when ADAPTIVE_OPERATOR_APPROVAL_TOKEN is unset/blank
+        assert!(
+            verify_adaptive_approval_token(sentinel, Some("   "), Some(sentinel), dash).is_ok()
+        );
+        assert_eq!(
+            verify_adaptive_approval_token(dash, None, Some(sentinel), dash),
+            Err("OPERATOR_APPROVAL_TOKEN_INVALID")
+        );
+
+        // 3. Fallback to per-launch dashboard_token when neither env var is set
+        assert!(verify_adaptive_approval_token(dash, None, None, dash).is_ok());
+        assert_eq!(
+            verify_adaptive_approval_token("WRONG-RESET-TOKEN-999", None, None, dash),
+            Err("OPERATOR_APPROVAL_TOKEN_INVALID")
+        );
+
+        // 4. Short/empty configured expected secret fails closed
+        assert_eq!(
+            verify_adaptive_approval_token("short", Some("short"), None, dash),
+            Err("OPERATOR_APPROVAL_TOKEN_MISCONFIGURED")
+        );
+        assert_eq!(
+            verify_adaptive_approval_token(dash, None, None, "   "),
+            Err("OPERATOR_APPROVAL_TOKEN_MISCONFIGURED")
+        );
     }
 }

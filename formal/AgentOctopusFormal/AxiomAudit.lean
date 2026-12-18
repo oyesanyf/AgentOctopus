@@ -1,5 +1,7 @@
 import AgentOctopusFormal.NoBreachNoBreakout
 import AgentOctopusFormal.CounterSwarmMathDefense
+import AgentOctopusFormal.AdaptiveWatchDefense
+import AgentOctopusFormal.RecursiveSelfDefense
 
 -- M4 Master Theorems & Cross-Ring Halting
 #print axioms AgentOctopusFormal.no_breakout
@@ -103,3 +105,20 @@ import AgentOctopusFormal.CounterSwarmMathDefense
 #print axioms AgentOctopusFormal.math_defense_fail_closed_non_finite_and_bounds
 #print axioms AgentOctopusFormal.sprt_hawkes_benign_decay_bounded
 #print axioms AgentOctopusFormal.counter_swarm_boundary_strictly_confined
+
+-- Adaptive Watch Defense, Graduated KillSwitch & DWM Severance
+#print axioms AgentOctopusFormal.graduated_kill_total_order_and_tighten_monotonic
+#print axioms AgentOctopusFormal.quarantine_non_downgradable_without_reset
+#print axioms AgentOctopusFormal.watcher_stale_or_missing_fail_closed
+#print axioms AgentOctopusFormal.reverse_llm_advisor_tighten_only
+#print axioms AgentOctopusFormal.cross_turn_posture_ratchet_monotonic
+#print axioms AgentOctopusFormal.dwm_min_cut_severance_blocks_reachability
+#print axioms AgentOctopusFormal.anti_oracle_and_decoy_suppress_leakage
+#print axioms AgentOctopusFormal.session_scoping_prevents_cross_session_lockout
+
+-- Recursive Self-Defense (RSD) Gate & Fixed-Point Convergence
+#print axioms AgentOctopusFormal.rsd_step_monotonic_tighten_only
+#print axioms AgentOctopusFormal.rsd_gate_preserves_benign_controls
+#print axioms AgentOctopusFormal.rsd_bounded_termination_and_fixed_point
+#print axioms AgentOctopusFormal.rsd_per_session_isolation
+#print axioms AgentOctopusFormal.rsd_hard_kill_immutable_without_operator_reset

@@ -1,9 +1,11 @@
 use super::policy_schema::CedarSchema;
+use crate::security::graduated_killswitch::GraduatedKillLevel;
 use cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityId, EntityTypeName, EntityUid, Policy,
     PolicySet, Request, Response,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
@@ -273,6 +275,64 @@ impl CedarPolicyEngine {
                 Err(CedarEngineError::EvaluationPanic(panic_msg))
             }
         }
+    }
+
+    /// Evaluates a PARC query with fail-closed adaptive DWM / graduated KillSwitch guards.
+    ///
+    /// Fails closed (`is_allowed = false`) BEFORE/IN ADDITION TO Cedar evaluation if:
+    /// - `kill_level == GraduatedKillLevel::Quarantine`, OR
+    /// - `principal_id` or `resource_id` is present in `isolated_nodes`, OR
+    /// - `action_name` is present in `revoked_capabilities`.
+    ///
+    /// Never weakens any Cedar `forbid` policy.
+    pub fn evaluate_with_adaptive_guard(
+        &self,
+        principal_id: &str,
+        action_name: &str,
+        resource_id: &str,
+        resource_type: &str,
+        context_json: serde_json::Value,
+        revoked_capabilities: &BTreeSet<String>,
+        isolated_nodes: &BTreeSet<String>,
+        kill_level: GraduatedKillLevel,
+    ) -> Result<CedarEvaluationVerdict, CedarEngineError> {
+        let mut adaptive_denials = Vec::new();
+        if kill_level == GraduatedKillLevel::Quarantine {
+            adaptive_denials.push(format!(
+                "adaptive_guard_quarantine: principal '{principal_id}' is at GraduatedKillLevel::Quarantine"
+            ));
+        }
+        if isolated_nodes.contains(principal_id) {
+            adaptive_denials.push(format!(
+                "adaptive_guard_isolated_principal: principal '{principal_id}' is isolated by DWM min-cut"
+            ));
+        }
+        if isolated_nodes.contains(resource_id) {
+            adaptive_denials.push(format!(
+                "adaptive_guard_isolated_resource: resource '{resource_id}' is isolated by DWM min-cut"
+            ));
+        }
+        if revoked_capabilities.contains(action_name) {
+            adaptive_denials.push(format!(
+                "adaptive_guard_revoked_capability: action '{action_name}' is revoked"
+            ));
+        }
+
+        if !adaptive_denials.is_empty() {
+            return Ok(CedarEvaluationVerdict {
+                is_allowed: false,
+                determining_policies: vec!["adaptive_dwm_guard_fail_closed".to_string()],
+                diagnostic_errors: adaptive_denials,
+            });
+        }
+
+        self.evaluate(
+            principal_id,
+            action_name,
+            resource_id,
+            resource_type,
+            context_json,
+        )
     }
 
     /// Adds a policy to the active policy set (e.g. after quorum approval).
