@@ -3,8 +3,10 @@ use super::policy_engine::{CedarEvaluationVerdict, CedarPolicyEngine};
 use crate::core::types::OctopusSecurityError;
 use crate::security::audit::SecurityAuditLog;
 use crate::security::capabilities::{CapabilityToken, ExternalAuthorizationEngine};
+use crate::security::graduated_killswitch::GraduatedKillLevel;
 use crate::security::identity::hmac_sha256;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Verifiable cryptographic supervisor approval receipt.
@@ -833,5 +835,54 @@ impl CedarAuthorizationGateway {
             untrusted_context,
             approval_receipt,
         )
+    }
+
+    /// Evaluates a PARC authorization query through `CedarPolicyEngine::evaluate_with_adaptive_guard`,
+    /// failing closed on `arm_ring.is_severed()`, `Quarantine`, `isolated_nodes`, or `revoked_capabilities`.
+    pub fn authorize_with_adaptive_guard(
+        &self,
+        principal_id: &str,
+        action_name: &str,
+        resource_id: &str,
+        resource_type: &str,
+        context_json: serde_json::Value,
+        revoked_capabilities: &BTreeSet<String>,
+        isolated_nodes: &BTreeSet<String>,
+        kill_level: GraduatedKillLevel,
+    ) -> Result<CedarEvaluationVerdict, OctopusSecurityError> {
+        if self.arm_ring.is_severed() {
+            return Err(OctopusSecurityError::LimbKilled);
+        }
+
+        let verdict = self
+            .engine
+            .evaluate_with_adaptive_guard(
+                principal_id,
+                action_name,
+                resource_id,
+                resource_type,
+                context_json,
+                revoked_capabilities,
+                isolated_nodes,
+                kill_level,
+            )
+            .map_err(|e| {
+                OctopusSecurityError::CapabilityDenied(format!("Cedar adaptive guard error: {e}"))
+            })?;
+
+        if let Some(ref audit) = self.audit_log {
+            audit.record_event(
+                "CEDAR_ADAPTIVE_AUTHORIZATION",
+                principal_id,
+                &format!(
+                    "Action: {action_name}, Resource: {resource_id} ({resource_type}), Level: {}, Allowed: {}",
+                    kill_level.as_str(),
+                    verdict.is_allowed
+                ),
+                if verdict.is_allowed { "ALLOW" } else { "DENY" },
+            );
+        }
+
+        Ok(verdict)
     }
 }

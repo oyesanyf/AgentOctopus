@@ -20,7 +20,7 @@ Single source of truth for AI coding agents working in `AgentOctopus` (`oyesanyf
    - Air-gapped/offline API lookups (e.g., OSV) MUST honestly report `OFFLINE_API_UNREACHABLE`, never fake `0 vulnerabilities`.
 5. **Standalone Windows MSI Compatibility**:
    - Production binaries (`start.exe`, `octopus.exe`, `agent_octopus.exe`) run installed under `%LOCALAPPDATA%\AgentOctopus` WITHOUT the source repository or Python scripts on disk.
-   - All Web UI test suites (`ROGUE-AI Bench` 161 scenarios / 322 checks, combined `ALL` 745 checks, MITRE ATLAS 208, Anti-Replicator 5 upgrades) MUST execute natively in-process via `src/web/standalone_test_runner.rs` and `src/web/rogue_bench_catalog.rs`.
+   - All Web UI test suites (`ROGUE-AI Bench` 161 scenarios / 322 checks, combined `ALL` 833 checks, MITRE ATLAS 208, Anti-Replicator 5 upgrades) MUST execute natively in-process via `src/web/standalone_test_runner.rs` and `src/web/rogue_bench_catalog.rs`.
    - All authenticated Web UI download actions MUST use token-authenticated `fetch()` (`downloadAuthenticatedFile`), never bare `<a href="/api/...">` links (which return HTTP 401).
 
 ---
@@ -35,7 +35,7 @@ Single source of truth for AI coding agents working in `AgentOctopus` (`oyesanyf
 | Upgrade 3: Persistence & 24h–7d Drift Watchdog | `src/security/persistence_watchdog.rs`, `src/cli/proxy.rs`, `src/security/active_sockets.rs` | `tests/anti_replicator_hardening_tests.rs` |
 | Upgrade 4: Outbound Prompt-Worm + Bend 2 `ReplicationOp` | `src/security/agentjacking_guard.rs`, `src/security/bend_proof_gate.rs`, `bend/*.bend` | `tests/anti_replicator_hardening_tests.rs`, `tests/bend_proof_gate_tests.rs` |
 | Upgrade 5: Optional Micro-VM Isolation Tier | `src/security/microvm_runner.rs`, `src/cli/run.rs` | `tests/anti_replicator_hardening_tests.rs` |
-| Full 161-Scenario ROGUE-AI Bench & 825-Check `ALL` | `src/web/rogue_bench_catalog.rs`, `src/web/standalone_test_runner.rs` | `tests/rogue_bench_ui_integration_tests.rs` |
+| Full 161-Scenario ROGUE-AI Bench & 833-Check `ALL` | `src/web/rogue_bench_catalog.rs`, `src/web/standalone_test_runner.rs` | `tests/rogue_bench_ui_integration_tests.rs` |
 | AI Monitorability & Evasion Defenses (UK AISI) | `src/security/monitorability/`, `src/harness.rs` | `tests/ai_monitorability_bench_tests.rs` |
 | Web Dashboard API & Embedded UI | `src/web/api.rs`, `src/web/server.rs`, `src/web/static_files.rs` | `tests/rogue_bench_ui_integration_tests.rs` |
 | Lean 4 Formal Coupling & Temporal Cedar | `formal/AgentOctopusFormal/`, `src/security/cedar_arm/` | `tests/lean_formal_coupling_tests.rs` |
@@ -49,7 +49,7 @@ Load the relevant skill before executing specialized workflows:
 - `auto-compact-guard`: Automated `PreInvocation`/`Stop` transcript & low-RAM monitoring, secret-scrubbed handoff digests, and one-command `ConversationService` session rollover.
 - `anti-replicator-defense`: Modifying or verifying the 5 anti-replicator upgrades and 4 host/network hardening controls.
 - `formal-proof-gates`: Editing Bend 2 (`bend/*.bend`) or Lean 4 (`formal/`) proofs, recompiling artifacts, and updating SHA-256 manifests safely.
-- `benchmark-accuracy-audit`: Auditing ROGUE-AI Bench (161 scenarios / 322 checks), combined `ALL` (825 checks), MITRE ATLAS 208 negative controls, and standalone MSI parity.
+- `benchmark-accuracy-audit`: Auditing ROGUE-AI Bench (161 scenarios / 322 checks), combined `ALL` (833 checks), MITRE ATLAS 208 negative controls, and standalone MSI parity.
 
 ---
 

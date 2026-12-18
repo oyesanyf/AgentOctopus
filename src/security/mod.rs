@@ -342,17 +342,69 @@ pub use universal_protocols::{
 };
 
 pub mod active_sockets;
+pub mod adaptive_engine;
 pub mod agent_hooks;
 pub mod circumvention;
+pub mod dwm_analyzer;
 pub mod exec_sensor;
+pub mod graduated_killswitch;
 pub mod microvm_runner;
+pub mod observation_bus;
 pub mod persistence_watchdog;
 pub mod process_immunity;
+pub mod recursive_self_defense;
+pub mod reverse_llm_advisor;
 pub mod semantic_command;
 pub mod semantic_dlp;
 pub mod sensitive_paths;
+pub mod signal_correlator;
 pub mod siquery;
 pub mod virtual_patch_shield;
+
+pub use adaptive_engine::{
+    AdaptiveDefenseCoordinator, AdaptiveTurnOutcome, AntiOraclePosture, CanaryBreadcrumb,
+    CanaryHit, MovingTargetState, SessionHandleState, MAX_ADAPTATION_PASSES, MAX_CANARIES,
+};
+pub use dwm_analyzer::{
+    analyze_model, atlas_tactic_capabilities, cwe_capabilities, is_inactive_finding_status,
+    is_sensitive_asset_type, is_sensitive_capability, load_dwm_model_from_path, markdown_report,
+    normalize_atlas_id, normalize_cwe, normalize_owasp_llm, owasp_llm_capabilities,
+    parse_dwm_model_str, severity_weight, CoverageGapKind, DwmAsset, DwmCoverageGap, DwmError,
+    DwmExposure, DwmFinding, DwmFindingSignal, DwmGraph, DwmModelInput, DwmRelationship, DwmReport,
+    DwmRiskPath, DwmSummary, MinCutSeverancePlan, PathDirection, RuntimeTransitionVerdict,
+    BASELINE_SENSITIVE_CAPABILITIES, BASELINE_SENSITIVE_TYPES, DWM_ANALYSIS_MODE, DWM_DISCLAIMER,
+    DWM_REPORT_VERSION, LLM_SENSITIVE_CAPABILITIES, LLM_SENSITIVE_TYPES, MAX_DWM_ASSETS,
+    MAX_DWM_EDGES, MAX_DWM_FINDINGS, MAX_DWM_JSON_BYTES, MAX_UNDECLARED_TRANSITIONS,
+};
+pub use graduated_killswitch::{
+    DecoyResponse, EscalationRecord, GraduatedEnforcementFlags, GraduatedKillLevel,
+    GraduatedKillSwitch, OperatorResetRequest, ScopedKillSwitchRegistry, TarpitAllocation,
+    TarpitBudgetConfig, TarpitBudgetTracker, MAX_SCOPED_SESSIONS, MIN_OPERATOR_APPROVAL_TOKEN_LEN,
+};
+pub use observation_bus::{
+    CorroboratedEvasion, MutualWatchReport, ObservationBus, ObservationSignal, SignalKind,
+    SignalSeverity, SignalSource, WatcherIssue, WatcherRegistration, CORRELATION_WINDOW_SECS,
+    MAX_BUS_EVENTS, MAX_QUORUM_LATCHED_SUBJECTS, MAX_SUBJECT_CORRELATIONS, MAX_WATCHERS,
+};
+pub use recursive_self_defense::{
+    default_benign_controls, evaluate_benign_controls, BenignControlCase, CandidateOrigin,
+    CandidateVerdict, DefenseLatticePolicy, HardeningAction, HardeningAuditReceipt,
+    HardeningCandidate, HardeningTier, RecursiveCycleReport, RecursiveDefenseStatus,
+    RecursiveSelfDefenseEngine, RejectionReason, MAX_AUDIT_RECEIPTS, MAX_BENIGN_CONTROLS_REPLAY,
+    MAX_CANDIDATES_PER_CYCLE, MAX_LEARNED_RULES, MAX_RECURSION_DEPTH, MAX_STATE_FILE_BYTES,
+};
+pub use reverse_llm_advisor::{
+    apply_reverse_llm_advice, is_strict_loopback_host, DeterministicReverseLlmAdvisor,
+    LoopbackOllamaReverseLlmAdvisor, ReverseLlmAdvice, ReverseLlmAdvisorBackend,
+    ReverseLlmAdvisorRequest, ReverseLlmRiskPathSummary, ReverseLlmSignalSummary,
+    MAX_ADVISOR_RISK_PATHS, MAX_ADVISOR_SIGNALS, MAX_OLLAMA_RESPONSE_BYTES, MAX_OLLAMA_TIMEOUT_MS,
+};
+pub use signal_correlator::{
+    ingest_audit_record, ingest_benchmark_results, ingest_benchmark_summaries,
+    ingest_harness_decision, ingest_harness_self_check, ingest_parsed_atlas_kb,
+    ingest_security_finding, ingest_stix_bundle, BenchmarkCheckSummary, CorrelatedSignalBundle,
+    SecurityFindingInput, MAX_STIX_JSON_BYTES, MAX_STIX_OBJECTS,
+};
 
 pub use bsd_sandbox::{build_bsd_confinement_posture, BsdConfinementPosture};
 pub use virtual_patch_shield::{

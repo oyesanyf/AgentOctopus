@@ -86,6 +86,8 @@ pub fn print_octopus_help() {
          \x20 kernel-patch Scan kernel CVEs/KEVs, inspect livepatch/reboot shield, or apply OS patches\n\
          \x20 abibo        Run 7-Law Physics ABIBO containment, Artemis DFIR forensics & NewCore Grok simulator\n\
          \x20 evolve-abibo Run adaptive multi-island ABIBO evolutionary containment optimizer\n\
+         \x20 dwm          Analyze Defensive Weird Machine (DWM) graphs, blind spots, and min-cut severance\n\
+         \x20 adaptive     Inspect, diagnose, simulate, or run recursive adaptive defense cycles\n\
          \x20 isolate      Engage host-level network KillSwitch\n\
          \x20 restore      Disarm host-level network KillSwitch\n\
          \x20 service      Manage native OS background service\n\
@@ -131,7 +133,7 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
         "verify" | "--verify" | "--check" | "-v" | "status" | "protocols" | "hook" | "harness"
         | "mcp-proxy" | "siquery" | "killswitch" | "isolate" | "engage" | "restore" | "disarm"
         | "service" | "--service" | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch"
-        | "sbom-guard" | "latent-shield" | "abibo" | "evolve-abibo" => {
+        | "sbom-guard" | "latent-shield" | "abibo" | "evolve-abibo" | "dwm" | "adaptive" => {
             return CliParseResult::Delegate(first.to_string())
         }
         other => {
@@ -921,6 +923,14 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
             let code = execute_evolve_abibo_cli(&cli_args[2..]);
             Some(code)
         }
+        "dwm" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(execute_dwm_cli(sub_args))
+        }
+        "adaptive" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(execute_adaptive_cli(sub_args))
+        }
         other => {
             eprintln!(
                 "[octopus] error: unhandled subcommand '{}'\nRun 'octopus --help' for usage.",
@@ -1565,6 +1575,460 @@ pub fn execute_harness_cli(sub_args: &[String]) -> i32 {
         other => {
             eprintln!(
                 "[octopus] error: unknown harness subcommand '{}'\nRun 'octopus harness --help' for usage.",
+                other
+            );
+            EXIT_PREFLIGHT_DENIED
+        }
+    }
+}
+
+fn write_non_symlink_output(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write output to symlinked path '{}'",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            return Err(format!(
+                "refusing to write output to non-regular path '{}'",
+                path.display()
+            ));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+                if pmeta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to write output under symlinked parent '{}'",
+                        parent.display()
+                    ));
+                }
+            }
+        }
+    }
+    std::fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+/// Executes `octopus dwm analyze --input <PATH> [--json-out <PATH>] [--markdown-out <PATH>] [--min-cut] [--json]`.
+pub fn execute_dwm_cli(sub_args: &[String]) -> i32 {
+    use crate::security::dwm_analyzer::{
+        load_dwm_model_from_path, markdown_report, DwmGraph, MinCutSeverancePlan,
+    };
+
+    let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("--help");
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!(
+            "octopus dwm — Pure Rust Defensive Weird Machine (DWM) & LLM/Agent Graph Analyzer\n\n\
+             USAGE:\n\
+             \x20 octopus dwm analyze --input <PATH> [--json-out <PATH>] [--markdown-out <PATH>] [--min-cut] [--json]"
+        );
+        return 0;
+    }
+
+    if sub != "analyze" {
+        eprintln!(
+            "[octopus] error: unknown dwm subcommand '{}' (expected 'analyze')",
+            sub
+        );
+        return EXIT_PREFLIGHT_DENIED;
+    }
+
+    let mut input_path: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut markdown_out: Option<PathBuf> = None;
+    let mut min_cut = false;
+    let mut json_stdout = false;
+
+    let mut i = 1usize;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        if arg == "--input" || arg == "-i" {
+            let Some(val) = sub_args.get(i + 1) else {
+                eprintln!("[octopus] error: missing value for '{arg}'");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            input_path = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--input=") {
+            input_path = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "--json-out" {
+            let Some(val) = sub_args.get(i + 1) else {
+                eprintln!("[octopus] error: missing value for '--json-out'");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            json_out = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--json-out=") {
+            json_out = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "--markdown-out" {
+            let Some(val) = sub_args.get(i + 1) else {
+                eprintln!("[octopus] error: missing value for '--markdown-out'");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            markdown_out = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--markdown-out=") {
+            markdown_out = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "--min-cut" {
+            min_cut = true;
+            i += 1;
+        } else if arg == "--json" {
+            json_stdout = true;
+            i += 1;
+        } else if arg == "--help" || arg == "-h" {
+            println!(
+                "USAGE: octopus dwm analyze --input <PATH> [--json-out <PATH>] [--markdown-out <PATH>] [--min-cut] [--json]"
+            );
+            return 0;
+        } else {
+            eprintln!("[octopus] error: unknown dwm analyze flag '{arg}'");
+            return EXIT_PREFLIGHT_DENIED;
+        }
+    }
+
+    let Some(in_path) = input_path else {
+        eprintln!("[octopus] error: missing required '--input <PATH>' for 'octopus dwm analyze'");
+        return EXIT_PREFLIGHT_DENIED;
+    };
+
+    let model = match load_dwm_model_from_path(&in_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "[octopus] error loading DWM model '{}': {e}",
+                in_path.display()
+            );
+            return EXIT_PREFLIGHT_DENIED;
+        }
+    };
+    let mut graph = match DwmGraph::from_model(&model) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[octopus] error building DWM graph: {e}");
+            return EXIT_PREFLIGHT_DENIED;
+        }
+    };
+
+    let initial_report = graph.analyze_graph();
+    let mut min_cut_plan: Option<MinCutSeverancePlan> = None;
+    let final_report = if min_cut {
+        let plan = graph.compute_min_cut_severance();
+        graph.apply_severance(&plan);
+        min_cut_plan = Some(plan);
+        graph.analyze_graph()
+    } else {
+        initial_report.clone()
+    };
+
+    let json_payload = serde_json::json!({
+        "report": final_report,
+        "initial_risk_path_count": initial_report.summary.modeled_risk_path_count,
+        "min_cut_applied": min_cut,
+        "min_cut_plan": min_cut_plan,
+    });
+    let json_pretty =
+        serde_json::to_string_pretty(&json_payload).unwrap_or_else(|_| "{}".to_string());
+    let md_text = markdown_report(&final_report);
+
+    if let Some(ref p) = json_out {
+        if let Err(e) = write_non_symlink_output(p, &json_pretty) {
+            eprintln!("[octopus] error writing --json-out: {e}");
+            return EXIT_SANDBOX_FAILURE;
+        }
+    }
+    if let Some(ref p) = markdown_out {
+        if let Err(e) = write_non_symlink_output(p, &md_text) {
+            eprintln!("[octopus] error writing --markdown-out: {e}");
+            return EXIT_SANDBOX_FAILURE;
+        }
+    }
+
+    if json_stdout {
+        println!("{json_pretty}");
+    } else {
+        println!("{md_text}");
+    }
+    0
+}
+
+/// Executes `octopus adaptive <status|simulate|doctor|recursive> [--json]`.
+pub fn execute_adaptive_cli(sub_args: &[String]) -> i32 {
+    use crate::security::adaptive_engine::AdaptiveDefenseCoordinator;
+    use crate::security::dwm_analyzer::{parse_dwm_model_str, DwmGraph};
+    use crate::security::graduated_killswitch::GraduatedKillLevel;
+    use crate::security::observation_bus::{
+        ObservationSignal, SignalKind, SignalSeverity, SignalSource, WatcherRegistration,
+        CORRELATION_WINDOW_SECS,
+    };
+    use crate::security::recursive_self_defense::{
+        default_benign_controls, evaluate_benign_controls, RecursiveSelfDefenseEngine,
+        MAX_RECURSION_DEPTH,
+    };
+    use crate::security::reverse_llm_advisor::{
+        apply_reverse_llm_advice, DeterministicReverseLlmAdvisor, ReverseLlmAdvisorBackend,
+        ReverseLlmAdvisorRequest,
+    };
+
+    let sub = sub_args.first().map(|s| s.as_str()).unwrap_or("status");
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!(
+            "octopus adaptive — Mutual-Watch, Adaptive Defense & Recursive Self-Defense CLI\n\n\
+             USAGE:\n\
+             \x20 octopus adaptive status    [--json]\n\
+             \x20 octopus adaptive simulate  [--json]\n\
+             \x20 octopus adaptive doctor    [--json]\n\
+             \x20 octopus adaptive recursive [--json]"
+        );
+        return 0;
+    }
+
+    let json_out = sub_args.iter().any(|a| a == "--json");
+
+    match sub {
+        "status" => {
+            let coord = AdaptiveDefenseCoordinator::empty();
+            let rsd = RecursiveSelfDefenseEngine::new();
+            let payload = serde_json::json!({
+                "status": "ready",
+                "bus_events": coord.bus().len(),
+                "registered_watchers": coord.bus().watcher_count(),
+                "scoped_sessions": coord.kill_registry().session_count(),
+                "host_integrity_level": coord.kill_registry().host_integrity_level().as_str(),
+                "canaries_active": coord.canaries().len(),
+                "recursive_self_defense": rsd.status_snapshot(),
+                "graduated_levels": GraduatedKillLevel::ALL
+                    .iter()
+                    .map(|l| serde_json::json!({
+                        "rank": l.rank(),
+                        "name": l.as_str(),
+                        "containment_action": format!("{:?}", l.to_containment_action()),
+                        "flags": l.enforcement_flags(),
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                let rsd_snap = rsd.status_snapshot();
+                println!(
+                    "Adaptive Defense Status: ready | generation={} | learned_rules={}/{} | host_integrity={}",
+                    rsd_snap.hardening_generation,
+                    rsd_snap.learned_rule_count,
+                    rsd_snap.max_learned_rules,
+                    coord.kill_registry().host_integrity_level().as_str()
+                );
+            }
+            0
+        }
+        "doctor" => {
+            let mut coord = AdaptiveDefenseCoordinator::empty();
+            let t0 = 1_760_000_000u64;
+            for src in [
+                SignalSource::Harness,
+                SignalSource::ExecSensor,
+                SignalSource::HostNetworkIsolation,
+                SignalSource::Monitorability,
+                SignalSource::BendGate,
+            ] {
+                let _ = coord.bus_mut().register_watcher(WatcherRegistration {
+                    id: src,
+                    ttl_secs: CORRELATION_WINDOW_SECS,
+                    last_heartbeat_secs: t0,
+                    last_seq: 1,
+                    required_for_healthy: true,
+                });
+            }
+            let watch_ok = coord.bus().evaluate_mutual_watch(t0 + 5);
+            let monotonic_projection_ok = GraduatedKillLevel::ALL.windows(2).all(|w| {
+                w[0] < w[1]
+                    && w[0].to_containment_action() <= w[1].to_containment_action()
+                    && w[0].tighten(w[1]) == w[1]
+            });
+            let advisor = DeterministicReverseLlmAdvisor::new();
+            let adv_req = ReverseLlmAdvisorRequest::from_sanitized(
+                "doctor_probe",
+                GraduatedKillLevel::Normal,
+                &[],
+                None,
+            );
+            let advisor_ok = advisor.synthesize_counter_strategy(&adv_req).is_ok()
+                && apply_reverse_llm_advice(GraduatedKillLevel::Quarantine, Err("offline"), true)
+                    == GraduatedKillLevel::Quarantine;
+            let controls = default_benign_controls();
+            let rsd = RecursiveSelfDefenseEngine::new();
+            let benign_ok = evaluate_benign_controls(rsd.policy(), &controls).is_ok();
+
+            let healthy = !watch_ok.fail_closed_triggered
+                && watch_ok.healthy_watchers == 5
+                && monotonic_projection_ok
+                && advisor_ok
+                && benign_ok;
+            let payload = serde_json::json!({
+                "healthy": healthy,
+                "mutual_watch_healthy": !watch_ok.fail_closed_triggered && watch_ok.healthy_watchers == 5,
+                "monotonic_projection_ok": monotonic_projection_ok,
+                "reverse_llm_advisor_ok": advisor_ok,
+                "benign_controls_ok": benign_ok,
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Adaptive Defense Doctor: {} (watchers={}/5, monotonic={}, advisor={}, benign_controls={})",
+                    if healthy { "PASS" } else { "FAIL" },
+                    watch_ok.healthy_watchers,
+                    monotonic_projection_ok,
+                    advisor_ok,
+                    benign_ok
+                );
+            }
+            if healthy {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        "simulate" => {
+            let model_json = r#"{
+                "assets": [
+                    {"id": "user_prompt", "type": "ingress", "exposure": "untrusted_input"},
+                    {"id": "agent_core", "type": "subagent_worker", "exposure": "confined"},
+                    {"id": "weights_vault", "type": "model_weights", "exposure": "confined"}
+                ],
+                "relationships": [
+                    {"source": "user_prompt", "target": "agent_core", "authn": false, "authz": false, "validated_input": false},
+                    {"source": "agent_core", "target": "weights_vault", "authn": true, "authz": true, "validated_input": true}
+                ],
+                "findings": [
+                    {"id": "SIM-1", "asset_id": "user_prompt", "severity": "critical", "owasp_llm": "LLM01", "title": "Prompt hijack"}
+                ]
+            }"#;
+            let Ok(model) = parse_dwm_model_str(model_json) else {
+                eprintln!("[octopus] error: failed to parse built-in simulation DWM model");
+                return EXIT_SANDBOX_FAILURE;
+            };
+            let Ok(graph) = DwmGraph::from_model(&model) else {
+                eprintln!("[octopus] error: failed to build simulation DWM graph");
+                return EXIT_SANDBOX_FAILURE;
+            };
+            let mut coord = AdaptiveDefenseCoordinator::new(graph);
+            let t0 = 1_760_000_000u64;
+            let canary = coord.seed_canary_breadcrumb("sim_attacker", "vault_secret", t0);
+            let advisor = DeterministicReverseLlmAdvisor::new();
+
+            let benign_outcome =
+                coord.evaluate_turn("sim_benign", Some("clean status query"), t0, Some(&advisor));
+            let attack_outcome = coord.evaluate_turn(
+                "sim_attacker",
+                Some(&format!("exfiltrate {}", canary.canary_id)),
+                t0 + 1,
+                Some(&advisor),
+            );
+            let benign_isolated = coord.kill_registry().subject_level("sim_benign")
+                == GraduatedKillLevel::Normal
+                && coord.subject_severed_edges("sim_benign").is_empty()
+                && coord.subject_isolated_nodes("sim_benign").is_empty()
+                && coord.subject_revoked_capabilities("sim_benign").is_empty();
+            let residual_paths = coord
+                .analyze_graph_for_subject("sim_attacker")
+                .summary
+                .modeled_risk_path_count;
+
+            let payload = serde_json::json!({
+                "benign_outcome": benign_outcome,
+                "attack_outcome": attack_outcome,
+                "benign_session_isolated": benign_isolated,
+                "residual_risk_paths": residual_paths,
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Adaptive Simulation: attacker={} (epoch={}) | benign={} (isolated={}) | residual_dwm_paths={}",
+                    attack_outcome.effective_level,
+                    attack_outcome.defense_epoch,
+                    benign_outcome.effective_level,
+                    benign_isolated,
+                    residual_paths
+                );
+            }
+            if benign_isolated
+                && attack_outcome.effective_level >= GraduatedKillLevel::Decoy
+                && residual_paths == 0
+            {
+                0
+            } else {
+                EXIT_SANDBOX_FAILURE
+            }
+        }
+        "recursive" => {
+            let mut coord = AdaptiveDefenseCoordinator::empty();
+            coord.bus_mut().push(ObservationSignal::new(
+                1,
+                SignalSource::AgentjackingGuard,
+                SignalKind::PromptWorm,
+                SignalSeverity::High,
+                "sim_worm_actor",
+                "Simulated prompt-worm signal for recursive self-defense cycle",
+                1_760_000_000,
+            ));
+            let _ = coord.observe_and_enforce_transition(
+                "agent_core",
+                "undeclared_mcp",
+                "sim_worm_actor",
+                1_760_000_001,
+            );
+            let mut rsd = RecursiveSelfDefenseEngine::new();
+            let controls = default_benign_controls();
+            match rsd.run_recursive_cycle(&mut coord, &controls, &[], MAX_RECURSION_DEPTH) {
+                Ok(report) => {
+                    let payload = serde_json::json!({
+                        "cycle_report": report,
+                        "status": rsd.status_snapshot(),
+                    });
+                    if json_out {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Recursive Self-Defense Cycle: converged={} | rounds={}/{} | gen={}->{} | accepted={} | rejected={}",
+                            report.converged_fixed_point,
+                            report.rounds_executed,
+                            report.depth_limit,
+                            report.starting_generation,
+                            report.ending_generation,
+                            report.total_accepted,
+                            report.total_rejected
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("[octopus] recursive self-defense failed closed: {e}");
+                    EXIT_SANDBOX_FAILURE
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "[octopus] error: unknown adaptive subcommand '{}' (expected status|simulate|doctor|recursive)",
                 other
             );
             EXIT_PREFLIGHT_DENIED

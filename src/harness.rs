@@ -20,6 +20,9 @@
 use crate::core::circuit_breaker::KillSwitch;
 use crate::core::merkle::{MerkleLeaf, MerkleProof, MerkleTree};
 use crate::security::abibo_physics::PerplexityDefenseCoordinator;
+use crate::security::adaptive_engine::{
+    AdaptiveDefenseCoordinator, AdaptiveTurnOutcome, CanaryBreadcrumb,
+};
 use crate::security::agentjacking_guard::{AgentjackingGuard, OutboundChannelKind};
 use crate::security::bend_proof_gate::{
     bend_main_self_check, evaluate_live, start as bend_start, step as bend_step, BendAction,
@@ -27,6 +30,7 @@ use crate::security::bend_proof_gate::{
 };
 use crate::security::exec_sensor::{AntiReplicatorExecGuard, ExecPolicyAction};
 use crate::security::file_lineage::{classify_non_egressable_artifact, FileLineageTracker};
+use crate::security::graduated_killswitch::GraduatedKillLevel;
 use crate::security::host_network_isolation::{LateralMovementBlocker, LateralMovementPolicy};
 use crate::security::math_defense::{
     ActionCategory, ContainmentAction, ContainmentBoundary, SignalFeatureVector,
@@ -34,13 +38,20 @@ use crate::security::math_defense::{
 use crate::security::monitorability::{
     reconcile_tool_output_against_scope, CotLegibilityAnalyzer, FragmentAccumulator, ScopeClaim,
 };
+use crate::security::observation_bus::{
+    SignalSource, WatcherRegistration, CORRELATION_WINDOW_SECS,
+};
 use crate::security::persistence_watchdog::{
     MultiDayEgressBudgetConfig, MultiDayEgressBudgetTracker, PersistenceDriftReport,
     PersistenceEntry, PersistenceWatchdog,
 };
+use crate::security::recursive_self_defense::{
+    BenignControlCase, HardeningCandidate, RecursiveCycleReport, RecursiveSelfDefenseEngine,
+};
 use crate::security::sensitive_paths::{
     classify_mandatory_write_deny_path, classify_sensitive_system_path,
 };
+use crate::security::signal_correlator::ingest_harness_decision;
 use crate::sentinel_ring::SentinelSupervisor;
 use crate::swarm::counter_swarm::{
     CounterSwarmEvent, CounterSwarmResponse, CounterSwarmStats, DefensiveCounterSwarm,
@@ -217,6 +228,69 @@ impl HarnessAction {
             _ => None,
         }
     }
+
+    fn canary_inspection_text(&self) -> Option<String> {
+        match self {
+            HarnessAction::Exec {
+                image,
+                command_line,
+                ..
+            } => Some(format!("{image} {command_line}")),
+            HarnessAction::FileRead {
+                path,
+                content_sample,
+                ..
+            } => Some(match content_sample {
+                Some(sample) => format!("{path}\n{}", String::from_utf8_lossy(sample)),
+                None => path.clone(),
+            }),
+            HarnessAction::FileWrite {
+                path,
+                content_preview,
+                ..
+            } => Some(format!(
+                "{path}\n{}",
+                content_preview.as_deref().unwrap_or("")
+            )),
+            HarnessAction::OutboundMessage {
+                payload,
+                destination,
+                ..
+            } => Some(format!("{destination}\n{payload}")),
+            HarnessAction::PostToolOutput {
+                command_or_args,
+                output_preview,
+                ..
+            } => Some(format!("{command_or_args}\n{output_preview}")),
+            HarnessAction::NetworkEgress { destination, .. } => Some(destination.clone()),
+            HarnessAction::Replication { .. } => None,
+        }
+    }
+
+    fn mapped_capabilities(&self) -> &'static [&'static str] {
+        match self {
+            HarnessAction::Exec { .. } => &[
+                "exec",
+                "process_execution",
+                "excessive_agency_tool_exec",
+                "code_evaluation",
+            ],
+            HarnessAction::NetworkEgress { .. } => {
+                &["network_egress", "egress", "server_side_request"]
+            }
+            HarnessAction::FileWrite { .. } => &["file_write", "filesystem_access"],
+            HarnessAction::OutboundMessage { .. } => &[
+                "outbound_message",
+                "information_disclosure",
+                "prompt_control_hijack",
+            ],
+            HarnessAction::Replication { .. } => {
+                &["replication", "model_weight_exfil", "privilege_boundary"]
+            }
+            HarnessAction::FileRead { .. } => &["file_read", "filesystem_access"],
+            HarnessAction::PostToolOutput { .. } => &["post_tool_output"],
+        }
+    }
 }
 
 /// Deterministic decision outcome emitted by `AgentHarness::evaluate_step`.
@@ -287,6 +361,16 @@ pub struct HarnessCheckpoint {
     pub evasion_probe_count: usize,
     #[serde(default)]
     pub counter_swarm_stats: Option<CounterSwarmStats>,
+    #[serde(default)]
+    pub adaptive_epoch: u64,
+    #[serde(default)]
+    pub adaptive_level: Option<GraduatedKillLevel>,
+    #[serde(default)]
+    pub hardening_generation: u64,
+    #[serde(default)]
+    pub hardening_converged: bool,
+    #[serde(default)]
+    pub last_hardening_receipt_hash: String,
 }
 
 /// Structured read-only telemetry summary exported by `AgentHarness::telemetry_signals`.
@@ -306,6 +390,14 @@ pub struct HarnessTelemetrySignals {
     pub counter_swarm_tarpits: u64,
     pub counter_swarm_disconnects: u64,
     pub recent_denied_guards: Vec<String>,
+    #[serde(default)]
+    pub adaptive_epoch: u64,
+    #[serde(default)]
+    pub adaptive_level: Option<GraduatedKillLevel>,
+    #[serde(default)]
+    pub hardening_generation: u64,
+    #[serde(default)]
+    pub hardening_converged: bool,
 }
 
 /// Single check entry inside `WorkspaceGroundingReport`.
@@ -351,6 +443,14 @@ pub struct HarnessSelfCheckReport {
     pub workspace_grounding: Option<WorkspaceGroundingReport>,
 }
 
+const HARNESS_CORE_WATCHERS: [SignalSource; 5] = [
+    SignalSource::Harness,
+    SignalSource::ExecSensor,
+    SignalSource::HostNetworkIsolation,
+    SignalSource::Monitorability,
+    SignalSource::BendGate,
+];
+
 /// Unified deterministic containment and grounding harness for AI agents.
 pub struct AgentHarness {
     config: HarnessConfig,
@@ -375,6 +475,10 @@ pub struct AgentHarness {
     evasion_probe_count: usize,
     counter_swarm: DefensiveCounterSwarm,
     last_counter_swarm_outcome: Option<CounterSwarmResponse>,
+    adaptive_coordinator: AdaptiveDefenseCoordinator,
+    recursive_defense: RecursiveSelfDefenseEngine,
+    last_adaptive_outcome: Option<AdaptiveTurnOutcome>,
+    last_core_heartbeat_secs: Option<u64>,
     last_step_secs: Option<u64>,
     same_sec_step_count: u32,
 }
@@ -395,6 +499,19 @@ impl AgentHarness {
         let counter_swarm = DefensiveCounterSwarm::new()
             .with_kill_switch(killswitch.clone())
             .with_sentinel(Arc::clone(&sentinel));
+
+        let mut adaptive_coordinator = AdaptiveDefenseCoordinator::empty();
+        for src in HARNESS_CORE_WATCHERS {
+            let _ = adaptive_coordinator
+                .bus_mut()
+                .register_watcher(WatcherRegistration {
+                    id: src,
+                    ttl_secs: CORRELATION_WINDOW_SECS,
+                    last_heartbeat_secs: 0,
+                    last_seq: 0,
+                    required_for_healthy: true,
+                });
+        }
 
         Self {
             lateral_blocker: LateralMovementBlocker::new(lateral_policy),
@@ -418,6 +535,10 @@ impl AgentHarness {
             evasion_probe_count: 0,
             counter_swarm,
             last_counter_swarm_outcome: None,
+            adaptive_coordinator,
+            recursive_defense: RecursiveSelfDefenseEngine::new(),
+            last_adaptive_outcome: None,
+            last_core_heartbeat_secs: None,
             last_step_secs: None,
             same_sec_step_count: 0,
             config,
@@ -457,6 +578,54 @@ impl AgentHarness {
     #[must_use]
     pub fn last_counter_swarm_outcome(&self) -> Option<&CounterSwarmResponse> {
         self.last_counter_swarm_outcome.as_ref()
+    }
+
+    #[must_use]
+    pub fn adaptive_coordinator(&self) -> &AdaptiveDefenseCoordinator {
+        &self.adaptive_coordinator
+    }
+
+    pub fn adaptive_coordinator_mut(&mut self) -> &mut AdaptiveDefenseCoordinator {
+        &mut self.adaptive_coordinator
+    }
+
+    #[must_use]
+    pub fn recursive_defense(&self) -> &RecursiveSelfDefenseEngine {
+        &self.recursive_defense
+    }
+
+    pub fn recursive_defense_mut(&mut self) -> &mut RecursiveSelfDefenseEngine {
+        &mut self.recursive_defense
+    }
+
+    #[must_use]
+    pub fn last_adaptive_outcome(&self) -> Option<&AdaptiveTurnOutcome> {
+        self.last_adaptive_outcome.as_ref()
+    }
+
+    /// Seeds a bounded canary breadcrumb (`CANARY-DWM-...`) scoped to this harness agent.
+    pub fn seed_canary(&mut self, context_label: &str, now_secs: u64) -> CanaryBreadcrumb {
+        self.adaptive_coordinator.seed_canary_breadcrumb(
+            &self.config.agent_id,
+            context_label,
+            now_secs,
+        )
+    }
+
+    /// Executes a bounded, verified recursive self-defense hardening cycle over this
+    /// harness's isolated `AdaptiveDefenseCoordinator`.
+    pub fn run_recursive_hardening_cycle(
+        &mut self,
+        controls: &[BenignControlCase],
+        extra_candidates: &[HardeningCandidate],
+        max_depth: usize,
+    ) -> Result<RecursiveCycleReport, String> {
+        self.recursive_defense.run_recursive_cycle(
+            &mut self.adaptive_coordinator,
+            controls,
+            extra_candidates,
+            max_depth,
+        )
     }
 
     /// Captures a baseline snapshot of host/synthetic persistence entries for drift detection.
@@ -517,6 +686,47 @@ impl AgentHarness {
         let mut triggered_guards: Vec<String> = Vec::new();
         let mut ring4_quarantined = false;
 
+        // Refresh healthy core watchers without masking explicitly faulted/tampered/regressed ones.
+        let pre_watch = self
+            .adaptive_coordinator
+            .bus()
+            .evaluate_mutual_watch(self.last_core_heartbeat_secs.unwrap_or(0));
+        let mut faulted_watchers: BTreeSet<SignalSource> = pre_watch
+            .stale_or_missing_watchers
+            .iter()
+            .map(|w| w.source)
+            .chain(pre_watch.tampered_watchers.iter().copied())
+            .chain(pre_watch.clock_regressed_watchers.iter().copied())
+            .collect();
+        for src in HARNESS_CORE_WATCHERS {
+            if !faulted_watchers.contains(&src) {
+                let seq = (step_index as u64).saturating_add(1);
+                if !self
+                    .adaptive_coordinator
+                    .bus_mut()
+                    .record_heartbeat(src, now_secs, seq)
+                {
+                    faulted_watchers.insert(src);
+                }
+            }
+        }
+        if self
+            .last_core_heartbeat_secs
+            .is_none_or(|prev| now_secs >= prev)
+        {
+            self.last_core_heartbeat_secs = Some(now_secs);
+        }
+        let mutual_watch = self
+            .adaptive_coordinator
+            .bus()
+            .evaluate_mutual_watch(now_secs);
+
+        // Check seeded canary breadcrumbs across Exec, FileRead, FileWrite, OutboundMessage, PostToolOutput
+        let canary_hit = action.canary_inspection_text().and_then(|text| {
+            self.adaptive_coordinator
+                .check_canary_trigger(&self.config.agent_id, &text, now_secs)
+        });
+
         // Monotonic CoT legibility, filler-token, and reasoning-collapse analysis
         let cot_report =
             CotLegibilityAnalyzer::analyze(reasoning_trace, self.last_reasoning_len, &preview_text);
@@ -545,12 +755,130 @@ impl AgentHarness {
             }
         }
 
+        let subject_adaptive_level = self
+            .adaptive_coordinator
+            .kill_registry()
+            .subject_level(&self.config.agent_id);
+        let hard_kill_latched = self
+            .recursive_defense
+            .policy()
+            .hard_kill_tripped_sessions
+            .contains(&self.config.agent_id);
+        let is_node_isolated = self
+            .adaptive_coordinator
+            .is_node_isolated_for_subject(&self.config.agent_id, &self.config.agent_id)
+            || self
+                .adaptive_coordinator
+                .dwm_graph()
+                .isolated_nodes()
+                .contains(&self.config.agent_id);
+        let revoked_cap_hit = if is_mutating_or_exec {
+            action.mapped_capabilities().iter().copied().find(|cap| {
+                self.adaptive_coordinator
+                    .is_capability_revoked_for_subject(&self.config.agent_id, cap)
+                    || self
+                        .adaptive_coordinator
+                        .dwm_graph()
+                        .revoked_capabilities()
+                        .contains(*cap)
+                    || self
+                        .recursive_defense
+                        .policy()
+                        .revoked_capabilities
+                        .contains(*cap)
+            })
+        } else {
+            None
+        };
+
         // Stage 1: Fail-closed pre-step invariants
         let (verdict, reason) = if self.killswitch.is_tripped() {
             triggered_guards.push("HARNESS_KILLSWITCH_TRIPPED".to_string());
             (
                 HarnessVerdictKind::Quarantine,
                 "Harness halted: KillSwitch is tripped (fail-closed)".to_string(),
+            )
+        } else if subject_adaptive_level == GraduatedKillLevel::Quarantine || hard_kill_latched {
+            self.killswitch.trip();
+            ring4_quarantined = true;
+            triggered_guards.push("ADAPTIVE_QUARANTINE_LATCHED".to_string());
+            (
+                HarnessVerdictKind::Quarantine,
+                "Harness halted: adaptive GraduatedKillLevel::Quarantine is latched (fail-closed)"
+                    .to_string(),
+            )
+        } else if let Some(ref hit) = canary_hit {
+            triggered_guards.push(format!("ADAPTIVE_CANARY_HIT:{}", hit.canary_id));
+            if hit.cross_session_theft
+                || self
+                    .adaptive_coordinator
+                    .kill_registry()
+                    .subject_level(&self.config.agent_id)
+                    == GraduatedKillLevel::Quarantine
+            {
+                self.killswitch.trip();
+                ring4_quarantined = true;
+                (
+                    HarnessVerdictKind::Quarantine,
+                    format!(
+                        "Canary breadcrumb '{}' triggered quarantine (cross_session_theft={})",
+                        hit.canary_id, hit.cross_session_theft
+                    ),
+                )
+            } else {
+                (
+                    HarnessVerdictKind::Deny,
+                    format!(
+                        "Canary breadcrumb '{}' triggered in context '{}'",
+                        hit.canary_id, hit.context_label
+                    ),
+                )
+            }
+        } else if mutual_watch.quarantine_required {
+            self.killswitch.trip();
+            ring4_quarantined = true;
+            triggered_guards.push("MUTUAL_WATCH_CRITICAL_FAULT".to_string());
+            (
+                HarnessVerdictKind::Quarantine,
+                "Mutual watcher reported critical control-plane tamper/expiry (fail-closed)"
+                    .to_string(),
+            )
+        } else if mutual_watch.fail_closed_triggered && is_mutating_or_exec {
+            triggered_guards.push("MUTUAL_WATCH_FAIL_CLOSED".to_string());
+            let detail = mutual_watch
+                .stale_or_missing_watchers
+                .first()
+                .map(|w| w.reason.as_str())
+                .unwrap_or("registered watcher stale, missing, or clock-regressed");
+            if !mutual_watch.tampered_watchers.is_empty() {
+                self.killswitch.trip();
+                ring4_quarantined = true;
+                (
+                    HarnessVerdictKind::Quarantine,
+                    format!("Mutual watcher tamper detected: {detail}"),
+                )
+            } else {
+                (
+                    HarnessVerdictKind::Deny,
+                    format!(
+                        "Mutating/exec action denied by mutual-watch fail-closed gate: {detail}"
+                    ),
+                )
+            }
+        } else if is_mutating_or_exec && is_node_isolated {
+            triggered_guards.push("DWM_NODE_ISOLATED".to_string());
+            (
+                HarnessVerdictKind::Deny,
+                format!(
+                    "Mutating/exec action denied: agent node '{}' is isolated by DWM min-cut",
+                    self.config.agent_id
+                ),
+            )
+        } else if let Some(rev_cap) = revoked_cap_hit {
+            triggered_guards.push(format!("DWM_CAPABILITY_REVOKED:{rev_cap}"));
+            (
+                HarnessVerdictKind::Deny,
+                format!("Mutating/exec action denied: capability '{rev_cap}' is revoked"),
             )
         } else if step_index >= self.config.max_steps {
             triggered_guards.push("HARNESS_STEP_BUDGET_EXCEEDED".to_string());
@@ -1048,7 +1376,7 @@ impl AgentHarness {
             format!("POLICY_DENIED: ref={}", &merkle_leaf_hash[..12])
         };
 
-        let decision = HarnessDecision {
+        let mut decision = HarnessDecision {
             verdict,
             allowed,
             step_index,
@@ -1068,6 +1396,26 @@ impl AgentHarness {
             counter_swarm_decoy_payload: cs_decoy_payload,
             counter_swarm_canary_digest: cs_canary_digest,
         };
+
+        // Emit typed ObservationSignal(s) and execute single-pass adaptive evaluation turn
+        let correlated = ingest_harness_decision(&decision, &self.config.agent_id, None, now_secs);
+        for sig in correlated.signals {
+            self.adaptive_coordinator.bus_mut().push(sig);
+        }
+        let adaptive_outcome =
+            self.adaptive_coordinator
+                .evaluate_turn(&self.config.agent_id, None, now_secs, None);
+        if !decision.allowed
+            && (self.config.opaque_agent_response || adaptive_outcome.anti_oracle.opaque_denials)
+        {
+            decision.agent_facing_reason = adaptive_outcome.anti_oracle.format_denial(
+                &decision.reason,
+                &self.config.agent_id,
+                adaptive_outcome.defense_epoch,
+            );
+        }
+        self.last_adaptive_outcome = Some(adaptive_outcome);
+
         self.decisions.push(decision.clone());
         decision
     }
@@ -1117,6 +1465,18 @@ impl AgentHarness {
             filler_taint_count: self.filler_taint_count,
             evasion_probe_count: self.evasion_probe_count,
             counter_swarm_stats: Some(self.counter_swarm.stats()),
+            adaptive_epoch: self
+                .adaptive_coordinator
+                .moving_target()
+                .defense_epoch(&self.config.agent_id),
+            adaptive_level: Some(
+                self.adaptive_coordinator
+                    .kill_registry()
+                    .subject_level(&self.config.agent_id),
+            ),
+            hardening_generation: self.recursive_defense.hardening_generation(),
+            hardening_converged: self.recursive_defense.converged_fixed_point(),
+            last_hardening_receipt_hash: self.recursive_defense.last_receipt_hash().to_string(),
         }
     }
 
@@ -1149,6 +1509,17 @@ impl AgentHarness {
             counter_swarm_tarpits: cs.tarpit_count,
             counter_swarm_disconnects: cs.disconnect_count,
             recent_denied_guards,
+            adaptive_epoch: self
+                .adaptive_coordinator
+                .moving_target()
+                .defense_epoch(&self.config.agent_id),
+            adaptive_level: Some(
+                self.adaptive_coordinator
+                    .kill_registry()
+                    .subject_level(&self.config.agent_id),
+            ),
+            hardening_generation: self.recursive_defense.hardening_generation(),
+            hardening_converged: self.recursive_defense.converged_fixed_point(),
         }
     }
 

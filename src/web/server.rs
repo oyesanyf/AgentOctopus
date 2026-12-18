@@ -4,23 +4,25 @@ use super::api::{
     handle_abibo_liveness, handle_abibo_mcp_mediate, handle_abibo_nhi,
     handle_abibo_perplexity_analyze, handle_abibo_perplexity_config_get,
     handle_abibo_perplexity_config_update, handle_abibo_simulate_grok, handle_abibo_status,
-    handle_agentmesh_inbound_mcp_call, handle_agentmesh_jwks, handle_agentmesh_killswitch_reset,
-    handle_agentmesh_killswitch_trip, handle_agentmesh_mandate_attenuate,
-    handle_agentmesh_mint_inbound_seal, handle_agentmesh_openid_config, handle_agentmesh_status,
-    handle_agentmesh_wasm_call, handle_anti_replicator_evaluate_exfil,
-    handle_anti_replicator_evaluate_lateral, handle_anti_replicator_inspect_outbound,
-    handle_anti_replicator_microvm_plan, handle_anti_replicator_persistence_scan,
-    handle_anti_replicator_status, handle_atlas_dynamic_tests, handle_atlas_status,
-    handle_atlas_sync, handle_audit_log, handle_bend_evaluate, handle_bend_status,
-    handle_breakout_guards_status, handle_cage_consume_seal, handle_cage_ingest_policy,
-    handle_cage_policy_version, handle_cage_proof_status, handle_cage_trace_conformance,
+    handle_adaptive_correlate, handle_adaptive_download_dwm_report, handle_adaptive_reset,
+    handle_adaptive_status, handle_agentmesh_inbound_mcp_call, handle_agentmesh_jwks,
+    handle_agentmesh_killswitch_reset, handle_agentmesh_killswitch_trip,
+    handle_agentmesh_mandate_attenuate, handle_agentmesh_mint_inbound_seal,
+    handle_agentmesh_openid_config, handle_agentmesh_status, handle_agentmesh_wasm_call,
+    handle_anti_replicator_evaluate_exfil, handle_anti_replicator_evaluate_lateral,
+    handle_anti_replicator_inspect_outbound, handle_anti_replicator_microvm_plan,
+    handle_anti_replicator_persistence_scan, handle_anti_replicator_status,
+    handle_atlas_dynamic_tests, handle_atlas_status, handle_atlas_sync, handle_audit_log,
+    handle_bend_evaluate, handle_bend_status, handle_breakout_guards_status,
+    handle_cage_consume_seal, handle_cage_ingest_policy, handle_cage_policy_version,
+    handle_cage_proof_status, handle_cage_trace_conformance,
     handle_cage_validate_action_with_version, handle_containment_ring_regenerate,
     handle_containment_ring_sever, handle_containment_ring_stale_replay, handle_containment_rings,
     handle_counter_swarm_evaluate, handle_counter_swarm_status, handle_dogwood_evaluate,
     handle_dogwood_presets, handle_dogwood_simulate_trace, handle_dogwood_trace,
     handle_dream_rsi_feed_trajectories, handle_dream_rsi_policy,
     handle_dream_rsi_recommend_priorities, handle_dream_rsi_rollout, handle_dream_rsi_status,
-    handle_dream_rsi_train, handle_evaluate_cedar, handle_evolution_approve,
+    handle_dream_rsi_train, handle_dwm_analyze, handle_evaluate_cedar, handle_evolution_approve,
     handle_evolution_auto_fix, handle_evolution_candidates, handle_evolution_evaluate,
     handle_evolution_rollback, handle_evolution_start, handle_evolution_status,
     handle_evolution_stop, handle_get_egress_domains, handle_glm_fusion_calibration,
@@ -1825,6 +1827,110 @@ async fn handle_connection(
                 json_body
             );
             stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/adaptive/status") => {
+            let json_body = handle_adaptive_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/dwm/analyze") => {
+            let (status_code, json_body) =
+                if body.len() > crate::security::dwm_analyzer::MAX_DWM_JSON_BYTES {
+                    (
+                        "413 Payload Too Large",
+                        api_error_payload(
+                            "DWM_PAYLOAD_TOO_LARGE",
+                            "DWM analysis body exceeds MAX_DWM_JSON_BYTES (2 MiB)",
+                        ),
+                    )
+                } else {
+                    handle_dwm_analyze(&state, body).await
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/adaptive/correlate") => {
+            let (status_code, json_body) =
+                if body.len() > crate::security::dwm_analyzer::MAX_DWM_JSON_BYTES {
+                    (
+                        "413 Payload Too Large",
+                        api_error_payload(
+                            "ADAPTIVE_PAYLOAD_TOO_LARGE",
+                            "Adaptive correlate body exceeds MAX_DWM_JSON_BYTES (2 MiB)",
+                        ),
+                    )
+                } else {
+                    handle_adaptive_correlate(&state, body).await
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/adaptive/reset") => {
+            let (status_code, json_body) =
+                if body.len() > crate::security::dwm_analyzer::MAX_DWM_JSON_BYTES {
+                    (
+                        "413 Payload Too Large",
+                        api_error_payload(
+                            "ADAPTIVE_PAYLOAD_TOO_LARGE",
+                            "Adaptive reset body exceeds MAX_DWM_JSON_BYTES (2 MiB)",
+                        ),
+                    )
+                } else {
+                    handle_adaptive_reset(&state, body).await
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/adaptive/download-dwm-report") => {
+            let mut fmt = "json";
+            for param in query.split('&') {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k == "format" {
+                        fmt = v;
+                    }
+                }
+            }
+            let (content_type, filename, payload) =
+                handle_adaptive_download_dwm_report(&state, fmt).await;
+            let sanitized = crate::security::LogSanitizer::sanitize_text(&payload);
+            let content = sanitized.into_bytes();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                content_type,
+                filename,
+                super::request_guard::SECURITY_HEADERS,
+                content.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            stream.write_all(&content).await?;
         }
 
         ("GET", "/api/protocol-analyzer/status") => {
@@ -4044,6 +4150,7 @@ async fn handle_sse_test_stream(
         "ai_monitorability_bench" | "ai_monitorability_bench_tests" => 80,
         "bend_proof_gate_tests" => 14,
         "anti_replicator_hardening_tests" => 18,
+        "dwm_adaptive_defense_tests" => 8,
         "rogue_bench_ui_integration_tests" => 13,
         "strix_llm_adversarial" | "adversarial" | "multi_framework" => 2110,
         "pyrit" => 600,
@@ -4240,7 +4347,7 @@ async fn handle_sse_test_stream(
             let _ = recorder
                 .emit_output(
                     stream,
-                    "\n=====================================================================================\n  [PHASE 3] STARTING NATIVE RUST INTEGRATION TEST MATRIX (ALL 35 SUITES)\n=====================================================================================",
+                    "\n=====================================================================================\n  [PHASE 3] STARTING NATIVE RUST INTEGRATION TEST MATRIX (ALL 37 SUITES)\n=====================================================================================",
                 )
                 .await;
 
@@ -4280,6 +4387,7 @@ async fn handle_sse_test_stream(
                 "ai_monitorability_bench_tests",
                 "bend_proof_gate_tests",
                 "anti_replicator_hardening_tests",
+                "dwm_adaptive_defense_tests",
                 "rogue_bench_ui_integration_tests",
             ];
             let mut cargo_cmd = Command::new("cargo");
@@ -4551,6 +4659,7 @@ async fn handle_sse_test_stream(
             }
             "bend_proof_gate_tests" => "bend_proof_gate_tests",
             "anti_replicator_hardening_tests" => "anti_replicator_hardening_tests",
+            "dwm_adaptive_defense_tests" => "dwm_adaptive_defense_tests",
             "rogue_bench_ui_integration_tests" => "rogue_bench_ui_integration_tests",
             _ => {
                 let err_event = format!(

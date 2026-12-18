@@ -13,4 +13,6 @@ import AgentOctopusFormal.RtAspAndCredentialMasking
 import AgentOctopusFormal.PreExecReaAndLatentShield
 import AgentOctopusFormal.MerkleAuditLog
 import AgentOctopusFormal.CounterSwarmMathDefense
+import AgentOctopusFormal.AdaptiveWatchDefense
+import AgentOctopusFormal.RecursiveSelfDefense
 import AgentOctopusFormal.NoBreachNoBreakout

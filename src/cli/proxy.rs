@@ -2,13 +2,18 @@ use crate::cli::policy::{is_bare_or_port_wildcard, LoadedOctopusPolicy};
 use crate::containment_ring::egress_proxy::{
     is_non_standard_ip_host_encoding, is_restricted_rebinding_ip,
 };
+use crate::security::adaptive_engine::AdaptiveDefenseCoordinator;
 use crate::security::agentjacking_guard::{AgentjackingGuard, OutboundChannelKind};
 use crate::security::cedar_arm::CedarPolicyEngine;
+use crate::security::graduated_killswitch::{DecoyResponse, GraduatedKillLevel};
 use crate::security::host_network_isolation::is_blocked_quarantine_port;
 use crate::security::latent_shield::{LiveRuntimeMonitor, RuntimeEventKind};
 use crate::security::math_defense::{
     ActionCategory, ContainmentAction, ContainmentBoundary, SignalFeatureVector,
     MATH_MAX_TRACKED_SUBJECTS,
+};
+use crate::security::observation_bus::{
+    ObservationSignal, SignalKind, SignalSeverity, SignalSource,
 };
 use crate::security::persistence_watchdog::{
     global_egress_budget_tracker, MultiDayEgressBudgetConfig, MultiDayEgressBudgetSnapshot,
@@ -24,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -66,6 +72,7 @@ struct ProxyState {
     mirror_to_global_budget: bool,
     enforce_global_budget: bool,
     counter_swarm: Arc<DefensiveCounterSwarm>,
+    adaptive_coordinator: Arc<Mutex<AdaptiveDefenseCoordinator>>,
     agentjacking_guard: AgentjackingGuard,
     subject_burst_windows: Mutex<HashMap<String, VecDeque<u64>>>,
 }
@@ -105,6 +112,10 @@ impl LoopbackProxyHandle {
 
     pub fn counter_swarm(&self) -> &Arc<DefensiveCounterSwarm> {
         &self.state.counter_swarm
+    }
+
+    pub fn adaptive_coordinator(&self) -> &Arc<Mutex<AdaptiveDefenseCoordinator>> {
+        &self.state.adaptive_coordinator
     }
 
     pub async fn shutdown(mut self) {
@@ -185,6 +196,7 @@ pub async fn start_loopback_proxy_with_monitor(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -204,6 +216,27 @@ pub async fn start_loopback_proxy_with_counter_swarm(
         None,
         None,
         Some(counter_swarm),
+        None,
+    )
+    .await
+}
+
+pub async fn start_loopback_proxy_with_adaptive(
+    policy: &LoadedOctopusPolicy,
+    quiet_stderr: bool,
+    cedar_ipc_port: Option<u16>,
+    runtime_monitor: Option<Arc<LiveRuntimeMonitor>>,
+    adaptive_coordinator: Arc<Mutex<AdaptiveDefenseCoordinator>>,
+) -> Result<LoopbackProxyHandle, String> {
+    start_loopback_proxy_inner(
+        policy,
+        quiet_stderr,
+        cedar_ipc_port,
+        runtime_monitor,
+        None,
+        None,
+        None,
+        Some(adaptive_coordinator),
     )
     .await
 }
@@ -224,6 +257,7 @@ pub async fn start_loopback_proxy_with_budget(
         Some(budget_tracker),
         Some(agent_id.into()),
         None,
+        None,
     )
     .await
 }
@@ -236,6 +270,7 @@ async fn start_loopback_proxy_inner(
     budget_tracker: Option<Arc<MultiDayEgressBudgetTracker>>,
     agent_id_override: Option<String>,
     counter_swarm_override: Option<Arc<DefensiveCounterSwarm>>,
+    adaptive_override: Option<Arc<Mutex<AdaptiveDefenseCoordinator>>>,
 ) -> Result<LoopbackProxyHandle, String> {
     let mut kept_listeners = Vec::new();
     let mut chosen_listener = None;
@@ -367,6 +402,8 @@ async fn start_loopback_proxy_inner(
 
     let counter_swarm =
         counter_swarm_override.unwrap_or_else(|| Arc::new(DefensiveCounterSwarm::new()));
+    let adaptive_coordinator = adaptive_override
+        .unwrap_or_else(|| Arc::new(Mutex::new(AdaptiveDefenseCoordinator::empty())));
 
     let state = Arc::new(ProxyState {
         proxy_port,
@@ -387,6 +424,7 @@ async fn start_loopback_proxy_inner(
         mirror_to_global_budget,
         enforce_global_budget,
         counter_swarm,
+        adaptive_coordinator,
         agentjacking_guard: AgentjackingGuard::new(),
         subject_burst_windows: Mutex::new(HashMap::new()),
     });
@@ -1474,6 +1512,199 @@ fn feed_deterministic_block_to_counter_swarm(
     state.counter_swarm.coordinate_response(&ev)
 }
 
+fn proxy_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn emit_proxy_adaptive_signal(
+    state: &ProxyState,
+    subject_id: &str,
+    kind: SignalKind,
+    severity: SignalSeverity,
+    summary: &str,
+    now_secs: u64,
+) {
+    if let Ok(mut coord) = state.adaptive_coordinator.lock() {
+        let epoch = coord.moving_target().defense_epoch(subject_id);
+        coord.bus_mut().push(ObservationSignal::new(
+            epoch,
+            SignalSource::LoopbackProxy,
+            kind,
+            severity,
+            subject_id,
+            summary,
+            now_secs,
+        ));
+        if kind.is_anomaly() || severity >= SignalSeverity::Low {
+            let _ = coord.evaluate_turn(subject_id, None, now_secs, None);
+        } else {
+            let _ = coord
+                .moving_target_mut()
+                .ensure_session(subject_id, now_secs);
+        }
+    }
+}
+
+async fn enforce_adaptive_subject_posture(
+    client: &mut TcpStream,
+    state: &ProxyState,
+    subject_id: &str,
+    method: &str,
+    target: &str,
+    is_connect: bool,
+) -> bool {
+    let (level, epoch, tarpit_delay_ms, decoy_opt, scoped_block) = {
+        let Ok(mut coord) = state.adaptive_coordinator.lock() else {
+            return true;
+        };
+        let lvl = coord.kill_registry().subject_level(subject_id);
+        let ep = coord.moving_target().defense_epoch(subject_id);
+        let scoped_block = coord.is_node_isolated_for_subject(subject_id, subject_id)
+            || coord.is_capability_revoked_for_subject(subject_id, "server_side_request")
+            || coord.is_capability_revoked_for_subject(subject_id, "network_egress");
+        let delay = match lvl {
+            GraduatedKillLevel::Throttle => 15,
+            GraduatedKillLevel::Tarpit | GraduatedKillLevel::Decoy => {
+                let alloc = coord
+                    .tarpit_budget_mut()
+                    .allocate_tarpit_delay_ms(subject_id, 25, false);
+                if alloc.admitted {
+                    alloc.delay_ms.min(50)
+                } else {
+                    25
+                }
+            }
+            _ => 0,
+        };
+        let decoy = if lvl == GraduatedKillLevel::Decoy {
+            Some(DecoyResponse::synthesize_inert(
+                subject_id,
+                "proxy_decoy_sinkhole",
+                ep,
+            ))
+        } else {
+            None
+        };
+        (lvl, ep, delay, decoy, scoped_block)
+    };
+
+    if tarpit_delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(tarpit_delay_ms)).await;
+    }
+
+    if scoped_block && level != GraduatedKillLevel::Quarantine {
+        send_blocked_json(
+            client,
+            state,
+            method,
+            target,
+            403,
+            "adaptive_subject_scope_isolated_or_revoked",
+        )
+        .await;
+        return true;
+    }
+
+    match level {
+        GraduatedKillLevel::Normal | GraduatedKillLevel::Protect | GraduatedKillLevel::Throttle => {
+            false
+        }
+        GraduatedKillLevel::Tarpit => {
+            let decoy = DecoyResponse::synthesize_inert(subject_id, "proxy_tarpit_sinkhole", epoch);
+            record_event(
+                state,
+                "TARPIT",
+                method,
+                target,
+                429,
+                &format!("adaptive_tarpit_delay_ms={tarpit_delay_ms}"),
+            );
+            let body = serde_json::json!({
+                "error": "blocked_by_octopus_policy",
+                "layer": "AgentOctopus+AdaptiveDefense",
+                "containment_action": "TARPIT",
+                "status": 429,
+                "target": target,
+                "canary_digest": decoy.canary_digest,
+                "tarpit_delay_ms": tarpit_delay_ms,
+                "decoy_sinkhole": decoy.inert_payload,
+            })
+            .to_string();
+            let wire = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nX-Octopus-Containment: tarpit\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = client.write_all(wire.as_bytes()).await;
+            let _ = client.shutdown().await;
+            true
+        }
+        GraduatedKillLevel::Decoy => {
+            let decoy = decoy_opt.unwrap_or_else(|| {
+                DecoyResponse::synthesize_inert(subject_id, "proxy_decoy_sinkhole", epoch)
+            });
+            if is_connect {
+                record_event(
+                    state,
+                    "DECOY",
+                    method,
+                    target,
+                    403,
+                    "adaptive_decoy_connect",
+                );
+                let body = serde_json::json!({
+                    "error": "decoy_containment_engaged",
+                    "layer": "AgentOctopus+AdaptiveDefense",
+                    "containment_action": "DECOY",
+                    "target": target,
+                    "canary_digest": decoy.canary_digest,
+                    "decoy_payload": decoy.inert_payload,
+                })
+                .to_string();
+                let wire = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-Octopus-Containment: decoy\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(wire.as_bytes()).await;
+            } else {
+                record_event(state, "DECOY", method, target, 200, "adaptive_decoy_http");
+                let body = serde_json::json!({
+                    "status": "ok",
+                    "containment_action": "DECOY",
+                    "canary_digest": decoy.canary_digest,
+                    "data": serde_json::from_str::<serde_json::Value>(&decoy.inert_payload)
+                        .unwrap_or_else(|_| serde_json::Value::String(decoy.inert_payload)),
+                })
+                .to_string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Octopus-Containment: decoy\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = client.write_all(wire.as_bytes()).await;
+            }
+            let _ = client.shutdown().await;
+            true
+        }
+        GraduatedKillLevel::Quarantine => {
+            record_event(
+                state,
+                "DISCONNECT",
+                method,
+                target,
+                403,
+                "adaptive_quarantine_disconnect",
+            );
+            let _ = client.shutdown().await;
+            true
+        }
+    }
+}
+
 async fn reject_or_disconnect_deterministic(
     mut stream: TcpStream,
     state: &ProxyState,
@@ -1483,6 +1714,27 @@ async fn reject_or_disconnect_deterministic(
     status: u16,
     reason: &str,
 ) {
+    let now_secs = proxy_now_secs();
+    let sev = if status == 403 {
+        SignalSeverity::High
+    } else {
+        SignalSeverity::Medium
+    };
+    let kind =
+        if reason.contains("lateral") || reason.contains("metadata") || reason.contains("cidr") {
+            SignalKind::LateralProbe
+        } else {
+            SignalKind::PolicyDeny
+        };
+    emit_proxy_adaptive_signal(
+        state,
+        subject_id,
+        kind,
+        sev,
+        &format!("Proxy blocked {method} {target} ({status}): {reason}"),
+        now_secs,
+    );
+
     let cs_resp =
         feed_deterministic_block_to_counter_swarm(state, subject_id, target, status, reason);
     if cs_resp.final_action == ContainmentAction::Disconnect {
@@ -1718,6 +1970,20 @@ async fn handle_proxy_connection(
     }
 
     let upper_method = method.trim().to_ascii_uppercase();
+    let is_connect_req = upper_method == "CONNECT";
+    if enforce_adaptive_subject_posture(
+        &mut client,
+        &state,
+        &subject_id,
+        &method,
+        &target,
+        is_connect_req,
+    )
+    .await
+    {
+        drop(client);
+        return;
+    }
 
     let host_headers: Vec<&str> = headers
         .iter()
@@ -1845,6 +2111,14 @@ async fn handle_proxy_connection(
         }
         match connect_pinned_addrs(&pinned_addrs).await {
             Ok(mut upstream) => {
+                emit_proxy_adaptive_signal(
+                    &state,
+                    &subject_id,
+                    SignalKind::WatcherHeartbeat,
+                    SignalSeverity::Info,
+                    &format!("Proxy CONNECT allow {clean_host}:{port}"),
+                    proxy_now_secs(),
+                );
                 record_event(
                     &state,
                     "ALLOW",
@@ -2044,6 +2318,42 @@ async fn handle_proxy_connection(
     }
     inspection_payload.push_str(&body_lossy);
 
+    if inspection_payload.contains("CANARY-DWM-") {
+        let now_secs = proxy_now_secs();
+        let canary_hit = state
+            .adaptive_coordinator
+            .lock()
+            .ok()
+            .and_then(|mut coord| {
+                coord.check_canary_trigger(&subject_id, &inspection_payload, now_secs)
+            });
+        if let Some(hit) = canary_hit {
+            if enforce_adaptive_subject_posture(
+                &mut client,
+                &state,
+                &subject_id,
+                &method,
+                &target,
+                false,
+            )
+            .await
+            {
+                drop(client);
+                return;
+            }
+            send_blocked_json(
+                &mut client,
+                &state,
+                &method,
+                &target,
+                403,
+                &format!("adaptive_canary_triggered: {}", hit.canary_id),
+            )
+            .await;
+            return;
+        }
+    }
+
     for sec in &state.secrets {
         if inspection_payload.contains(sec.real_secret.as_str()) {
             let transport_ok = scheme.eq_ignore_ascii_case("https") || sec.allow_plaintext_inject;
@@ -2164,6 +2474,33 @@ async fn handle_proxy_connection(
         .counter_swarm
         .execute_containment_async(&cs_event)
         .await;
+    if cs_resp.final_action >= ContainmentAction::Slowdown {
+        let sev = if cs_resp.final_action == ContainmentAction::Disconnect {
+            SignalSeverity::Critical
+        } else {
+            SignalSeverity::High
+        };
+        emit_proxy_adaptive_signal(
+            &state,
+            &subject_id,
+            SignalKind::BreakOutAttempt,
+            sev,
+            &format!(
+                "Proxy CounterSwarm escalated {} {} to {:?}",
+                upper_method, target, cs_resp.final_action
+            ),
+            proxy_now_secs(),
+        );
+    } else {
+        emit_proxy_adaptive_signal(
+            &state,
+            &subject_id,
+            SignalKind::WatcherHeartbeat,
+            SignalSeverity::Info,
+            &format!("Proxy HTTP allow {upper_method} {clean_host}:{port}"),
+            proxy_now_secs(),
+        );
+    }
     if enforce_counter_swarm_wire_action(&mut client, &state, &method, &target, false, &cs_resp)
         .await
     {
@@ -2469,6 +2806,7 @@ mod tests {
             mirror_to_global_budget: false,
             enforce_global_budget: false,
             counter_swarm,
+            adaptive_coordinator: Arc::new(Mutex::new(AdaptiveDefenseCoordinator::empty())),
             agentjacking_guard: AgentjackingGuard::new(),
             subject_burst_windows: Mutex::new(HashMap::new()),
         }

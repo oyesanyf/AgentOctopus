@@ -627,14 +627,29 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
         .expect("continuous_rl standalone");
         assert_eq!(rec4.passed, 28);
         assert_eq!(rec4.failed, 0);
+
+        let mut rec5 = SseRunRecorder::new("dwm_adaptive_defense_tests");
+        run_standalone_rust_suite(
+            &mut stream,
+            "dwm_adaptive_defense_tests",
+            "dwm_adaptive_defense_tests",
+            &ws_root2,
+            &st2,
+            &mut rec5,
+        )
+        .await
+        .expect("dwm_adaptive_defense_tests standalone");
+        assert_eq!(rec5.passed, 8);
+        assert_eq!(rec5.failed, 0);
     })
     .await;
 
     // 3. Complete `all` standalone master suite MUST combine EVERY official benchmark:
     //    ROGUE-AI Bench (322) + MITRE ATLAS STIX (208) + OSS-Fuzz (6 checks / 1,000 mutations)
     //    + OSV-Scanner (5 checks) + 13 Red-Team Frameworks (70) + Continuous RL (28 probes)
-    //    + AI Monitorability & Evasion Bench (80 checks) + Anti-Replicator (9 checks)
-    //    + All 24 Native Rust Suites (106 checks) = 825 exact checks!
+    //    + AI Monitorability & Evasion Bench (80 checks)
+    //    + All 25 Native Rust Suites (114 checks, incl. Anti-Replicator 9 & DWM Adaptive 8) = 833 exact checks!
+    assert_eq!(STANDALONE_ALL_EXPECTED_CHECKS, 833);
     let ws_root3 = ws.root().to_path_buf();
     let st3 = Arc::clone(&state);
     let sse_all = run_with_sink(move |mut stream| async move {
@@ -649,7 +664,7 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
             .collect();
         assert_eq!(
             rec.passed, STANDALONE_ALL_EXPECTED_CHECKS,
-            "Expected exact {} live checks in combined ALL (ROGUE 322 + ATLAS 208 + OSS-Fuzz 6 + OSV 5 + Red-Team 70 + Continuous 28 + 24 Rust suites 106), got {}; failures: {:?}",
+            "Expected exact {} live checks in combined ALL (ROGUE 322 + ATLAS 208 + OSS-Fuzz 6 + OSV 5 + Red-Team 70 + Continuous 28 + Monitorability 80 + 25 Rust suites 114), got {}; failures: {:?}",
             STANDALONE_ALL_EXPECTED_CHECKS,
             rec.passed,
             failures
@@ -692,7 +707,7 @@ async fn test_standalone_in_process_rogue_bench_and_all_suites_pass_with_artifac
     })
     .await;
 
-    // Verify EVERY SSE test_result frame in combined ALL carries the unified suite_total (745)
+    // Verify EVERY SSE test_result frame in combined ALL carries the unified suite_total (833)
     // so the browser progress bar scales smoothly from 0% to 100% instead of freezing at test #322.
     let mut sse_test_result_frames = 0usize;
     for raw_line in sse_all.lines() {
@@ -981,5 +996,271 @@ async fn test_rogue_bench_log_reports_local_counts_on_prefilled_recorder() {
         log_text.contains("10 scenarios (20 evaluations), 20 passed, 0 failed"),
         "ROGUE execution log must record local ROGUE counts (20 passed, 0 failed), not cumulative recorder totals (999+20); got:\n{}",
         log_text
+    );
+}
+
+#[tokio::test]
+async fn test_adaptive_dwm_web_api_auth_bounds_and_ui_compliance() {
+    use agent_octopus::security::dwm_analyzer::MAX_DWM_JSON_BYTES;
+    use agent_octopus::web::api::{
+        handle_adaptive_correlate, handle_adaptive_download_dwm_report, handle_adaptive_reset,
+        handle_adaptive_status, handle_dwm_analyze, WebState,
+    };
+    use agent_octopus::web::request_guard::{authorize_request, dashboard_token, GuardRequest};
+
+    // 1. UI compliance & authenticated download verification (zero bare href="/api/")
+    assert!(
+        !INDEX_HTML.contains(r#"href="/api/"#),
+        "All /api/* downloads must use token-authenticated downloadAuthenticatedFile"
+    );
+    for needle in [
+        r#"value="dwm_adaptive_defense_tests""#,
+        r#"id="dwm-adaptive-view""#,
+        "/api/adaptive/status",
+        "/api/dwm/analyze",
+        "/api/adaptive/correlate",
+        "downloadAuthenticatedFile('/api/adaptive/download-dwm-report'",
+        "downloadAuthenticatedFile('/api/adaptive/download-dwm-report?format=markdown'",
+    ] {
+        assert!(
+            INDEX_HTML.contains(needle),
+            "Expected Web UI INDEX_HTML to contain `{}`",
+            needle
+        );
+    }
+
+    // 2. HTTP 401 auth checks across all 5 adaptive/DWM routes when token is missing or invalid
+    let tok = dashboard_token();
+    for (method, path) in [
+        ("GET", "/api/adaptive/status"),
+        ("POST", "/api/dwm/analyze"),
+        ("POST", "/api/adaptive/correlate"),
+        ("POST", "/api/adaptive/reset"),
+        ("GET", "/api/adaptive/download-dwm-report"),
+    ] {
+        let unauth_hdr = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:5050\r\n");
+        let unauth_req = GuardRequest {
+            method,
+            path,
+            query: "",
+            headers: &unauth_hdr,
+            local_port: 5050,
+        };
+        let err =
+            authorize_request(&unauth_req, tok).expect_err("missing token must fail with 401");
+        assert!(
+            err.status_line().starts_with("401"),
+            "Expected HTTP 401 for {method} {path}, got {}",
+            err.status_line()
+        );
+
+        let bad_tok_hdr = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:5050\r\nX-Octopus-Token: wrong-token\r\n"
+        );
+        let bad_req = GuardRequest {
+            method,
+            path,
+            query: "",
+            headers: &bad_tok_hdr,
+            local_port: 5050,
+        };
+        let err2 = authorize_request(&bad_req, tok).expect_err("wrong token must fail with 401");
+        assert!(err2.status_line().starts_with("401"));
+
+        let ok_hdr = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:5050\r\nX-Octopus-Token: {tok}\r\n"
+        );
+        let ok_req = GuardRequest {
+            method,
+            path,
+            query: "",
+            headers: &ok_hdr,
+            local_port: 5050,
+        };
+        assert!(
+            authorize_request(&ok_req, tok).is_ok(),
+            "Expected valid token to authorize {method} {path}"
+        );
+    }
+
+    // 3. Real handler integration on isolated WebState (never touches global_host_killswitch())
+    let state = WebState::default().with_isolated_anti_replicator_guards();
+
+    let status_val: serde_json::Value =
+        serde_json::from_str(&handle_adaptive_status(&state)).expect("valid status json");
+    assert_eq!(status_val["status"], "ACTIVE");
+    assert_eq!(
+        status_val["scoped_killswitch"]["host_integrity"]["scoped_only_no_global_host_killswitch"],
+        true
+    );
+
+    // Oversized body rejection on /api/dwm/analyze and /api/adaptive/correlate
+    let oversized = " ".repeat(MAX_DWM_JSON_BYTES + 32);
+    let (st_big_dwm, big_dwm_body) = handle_dwm_analyze(&state, &oversized).await;
+    assert_eq!(st_big_dwm, "413 Payload Too Large");
+    assert!(big_dwm_body.contains("DWM_PAYLOAD_TOO_LARGE"));
+
+    let (st_big_corr, big_corr_body) = handle_adaptive_correlate(&state, &oversized).await;
+    assert_eq!(st_big_corr, "413 Payload Too Large");
+    assert!(big_corr_body.contains("ADAPTIVE_PAYLOAD_TOO_LARGE"));
+
+    // Valid /api/dwm/analyze with min-cut + sync_coordinator
+    let dwm_req = serde_json::json!({
+        "model": {
+            "assets": [
+                {"id": "ext_prompt", "type": "ingress", "exposure": "untrusted_input"},
+                {"id": "agent_core", "type": "subagent_worker", "exposure": "confined"},
+                {"id": "weights_vault", "type": "model_weights", "exposure": "confined"}
+            ],
+            "relationships": [
+                {"source": "ext_prompt", "target": "agent_core", "authn": false, "authz": false, "validated_input": false},
+                {"source": "agent_core", "target": "weights_vault", "authn": true, "authz": true, "validated_input": true}
+            ],
+            "findings": [
+                {"id": "WEB-1", "asset_id": "ext_prompt", "severity": "critical", "owasp_llm": "LLM01", "atlas_id": "AML.T0051"}
+            ]
+        },
+        "compute_min_cut": true,
+        "apply_min_cut": true,
+        "sync_coordinator": true
+    })
+    .to_string();
+    let (dwm_code, dwm_body) = handle_dwm_analyze(&state, &dwm_req).await;
+    assert_eq!(dwm_code, "200 OK");
+    let dwm_val: serde_json::Value = serde_json::from_str(&dwm_body).expect("valid dwm response");
+    assert_eq!(dwm_val["error"], false);
+    assert_eq!(dwm_val["report"]["summary"]["modeled_risk_path_count"], 2);
+    assert_eq!(
+        dwm_val["post_cut_report"]["summary"]["modeled_risk_path_count"],
+        0
+    );
+
+    // /api/adaptive/download-dwm-report in JSON & Markdown formats
+    let (ct_json, fname_json, body_json) =
+        handle_adaptive_download_dwm_report(&state, "json").await;
+    assert!(ct_json.contains("application/json"));
+    assert_eq!(fname_json, "dwm_analysis_report.json");
+    let dl_json: serde_json::Value = serde_json::from_str(&body_json).expect("valid report json");
+    assert_eq!(dl_json["report_version"], "1.0");
+
+    let (ct_md, fname_md, body_md) = handle_adaptive_download_dwm_report(&state, "md").await;
+    assert!(ct_md.contains("text/markdown"));
+    assert_eq!(fname_md, "dwm_analysis_report.md");
+    assert!(body_md.contains("# Defensive Weird Machine Analysis"));
+
+    // /api/adaptive/correlate rejects non-loopback Ollama host fail-closed
+    let non_loopback_req = serde_json::json!({
+        "subject_id": "web_actor_bad_host",
+        "use_loopback_ollama": true,
+        "ollama_host": "evil.example.com"
+    })
+    .to_string();
+    let (nl_code, nl_body) = handle_adaptive_correlate(&state, &non_loopback_req).await;
+    assert_eq!(nl_code, "400 Bad Request");
+    assert!(nl_body.contains("INVALID_LOOPBACK_ADVISOR"));
+
+    // /api/adaptive/correlate ingests signals + canary + recursive self-defense cycle
+    let corr_req = serde_json::json!({
+        "subject_id": "web_attacker_A",
+        "seed_canary_label": "web_canary",
+        "signals": [
+            {
+                "source": "web_api",
+                "kind": "prompt_worm",
+                "severity": "high",
+                "summary": "Prompt-worm exfil probe"
+            }
+        ],
+        "benchmark_summaries": [
+            {
+                "name": "benign_ok",
+                "suite": "ui_smoke",
+                "passed": true,
+                "detail": "ok"
+            }
+        ],
+        "use_advisor": true,
+        "run_recursive_cycle": true
+    })
+    .to_string();
+    let (corr_code, corr_body) = handle_adaptive_correlate(&state, &corr_req).await;
+    assert_eq!(corr_code, "200 OK");
+    let corr_val: serde_json::Value =
+        serde_json::from_str(&corr_body).expect("valid correlate json");
+    assert_eq!(corr_val["error"], false);
+    assert_eq!(corr_val["recursive_cycle"]["converged_fixed_point"], true);
+    assert!(
+        corr_val["recursive_defense_status"]["hardening_generation"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // /api/adaptive/reset rejects short token fail-closed, accepts valid OperatorResetRequest
+    let bad_reset = serde_json::json!({
+        "operator_id": "secops",
+        "audit_reason": "test",
+        "approval_token": "bad",
+        "subject_id": "web_attacker_A"
+    })
+    .to_string();
+    let (bad_rst_code, bad_rst_body) = handle_adaptive_reset(&state, &bad_reset).await;
+    assert_eq!(bad_rst_code, "400 Bad Request");
+    assert!(bad_rst_body.contains("OPERATOR_RESET_REJECTED"));
+
+    let wrong_reset = serde_json::json!({
+        "operator_id": "secops_lead",
+        "audit_reason": "Verified test cleanup",
+        "approval_token": "WRONG-RESET-TOKEN-999",
+        "subject_id": "web_attacker_A"
+    })
+    .to_string();
+    let (wrong_rst_code, wrong_rst_body) = handle_adaptive_reset(&state, &wrong_reset).await;
+    assert_eq!(wrong_rst_code, "401 Unauthorized");
+    assert!(wrong_rst_body.contains("OPERATOR_APPROVAL_TOKEN_INVALID"));
+
+    let expected_approval_token = std::env::var("ADAPTIVE_OPERATOR_APPROVAL_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SENTINEL_ADMIN_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| agent_octopus::web::request_guard::dashboard_token().to_string());
+    let good_reset = serde_json::json!({
+        "operator_id": "secops_lead",
+        "audit_reason": "Verified test cleanup",
+        "approval_token": expected_approval_token,
+        "subject_id": "web_attacker_A",
+        "reset_learned_rules": true
+    })
+    .to_string();
+    let (good_rst_code, good_rst_body) = handle_adaptive_reset(&state, &good_reset).await;
+    assert_eq!(good_rst_code, "200 OK");
+    let rst_val: serde_json::Value =
+        serde_json::from_str(&good_rst_body).expect("valid reset json");
+    assert_eq!(rst_val["error"], false);
+    assert_eq!(rst_val["learned_rules_reset"], true);
+
+    // Reject spoofed critical control-plane / IntegrityTamper signal via /api/adaptive/correlate
+    let spoof_req = serde_json::json!({
+        "signals": [{
+            "source": "sentinel_ring",
+            "kind": "integrity_tamper",
+            "severity": "critical",
+            "subject_id": "attacker",
+            "summary": "spoof"
+        }]
+    })
+    .to_string();
+    let (spoof_code, spoof_body) = handle_adaptive_correlate(&state, &spoof_req).await;
+    assert_eq!(spoof_code, "400 Bad Request");
+    assert!(spoof_body.contains("UNSCOPED_CONTROL_PLANE_OR_TAMPER_REJECTED"));
+    let post_spoof_status: serde_json::Value =
+        serde_json::from_str(&handle_adaptive_status(&state)).expect("status json");
+    assert_eq!(
+        post_spoof_status["scoped_killswitch"]["host_integrity"]["level"],
+        "NORMAL"
     );
 }

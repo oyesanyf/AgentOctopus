@@ -911,6 +911,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="nav-tab" onclick="switchTab('kernel-patcher-view')">🩹 Kernel Patcher &amp; Firewall</div>
   <div class="nav-tab" onclick="switchTab('abibo-physics-view')">🧲 ABIBO Physics &amp; Artemis DFIR</div>
   <div class="nav-tab" onclick="switchTab('anti-replicator-view')">🦠 Anti-Replicator &amp; Micro-VM</div>
+  <div class="nav-tab" onclick="switchTab('dwm-adaptive-view')">🕸️ DWM &amp; Adaptive Defense</div>
   <div class="nav-tab" onclick="switchTab('runtime-feed')">⚡ Unified Runtime Activity</div>
   <div class="nav-tab" onclick="switchTab('cedar-sandbox')">🛡️ Cedar Policy Sandbox</div>
   <div class="nav-tab" onclick="switchTab('audit-viewer')">📜 Cryptographic Audit Log</div>
@@ -1160,6 +1161,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <option value="lean_formal_coupling_tests" style="color: #22d3ee; font-weight: 700;">Lean 4 Formal Verification &amp; 1-to-1 Rust Coupling (15 Modules / 78 Theorems)</option>
             <option value="bend_proof_gate_tests" style="color: #a78bfa; font-weight: 700;">Bend 2 Formal Containment &amp; AI Perplexity Proof Gate (50 Laws / ReplicationOp / 10 ROGUE-AI Suites)</option>
             <option value="anti_replicator_hardening_tests" style="color: #f43f5e; font-weight: 700;">Anti-Replicator, Prompt-Worm &amp; Digital Slime-Mold Hardening (All 5 Upgrades + Micro-VM)</option>
+            <option value="dwm_adaptive_defense_tests" style="color: #22d3ee; font-weight: 700;">DWM &amp; Adaptive Mutual-Watch / Recursive Self-Defense (Min-Cut + Graduated KillSwitch + Reverse-LLM · 8 checks)</option>
             <option value="oshoosiclaw_adapted_containment_tests" style="color: #34d399; font-weight: 700;">OshoosiClaw Adapted Containment, Mathematical Laws &amp; Physics (28 tests)</option>
             <option value="full_compromise_arm_os_test" style="color: #f472b6; font-weight: 700;">Full-Compromise Arm OS-Level Kernel Isolation (6 tests)</option>
             <option value="arm_containment_ring_tests">Per-Arm Containment Ring &amp; Mesh Guard (13 tests)</option>
@@ -5182,6 +5184,98 @@ with urllib.request.urlopen(req) as resp:
     </div>
   </div>
 
+  <!-- TAB: DWM & ADAPTIVE MUTUAL-WATCH / RECURSIVE SELF-DEFENSE -->
+  <div id="dwm-adaptive-view" class="tab-content">
+    <div class="breadcrumb-nav">
+      <div class="breadcrumb-trail">
+        <a class="breadcrumb-link" onclick="switchTab('test-runner')">🏠 Home</a>
+        <span class="breadcrumb-sep">/</span>
+        <span class="breadcrumb-current"><span>🕸️</span> DWM &amp; Adaptive Mutual-Watch / Recursive Self-Defense</span>
+      </div>
+      <div class="breadcrumb-actions" style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+        <button class="btn" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="switchTab('test-runner'); runSuite('dwm_adaptive_defense_tests')">▶ Run DWM &amp; Adaptive Suite</button>
+        <button class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="fetchAdaptiveStatus(true)">🔄 Refresh Status</button>
+        <button type="button" class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="downloadAuthenticatedFile('/api/adaptive/download-dwm-report', 'dwm_analysis_report.json', this)">📥 Download DWM JSON</button>
+        <button type="button" class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="downloadAuthenticatedFile('/api/adaptive/download-dwm-report?format=markdown', 'dwm_analysis_report.md', this)">📄 Download DWM Markdown</button>
+      </div>
+    </div>
+
+    <div class="card" id="dwm-adaptive-status-card">
+      <div class="card-header">
+        <div>
+          <h2>🕸️ Everything Watches, Everything Adapts &amp; Recursive Self-Defense</h2>
+          <span style="font-size: 0.82rem; color: var(--text-muted);">Pure Rust Defensive Weird Machine (DWM) graph analyzer, mutual cross-layer watchers, moving-target epoch rotation, scoped graduated KillSwitch, reverse-LLM advisor, and bounded fixed-point Recursive Self-Defense.</span>
+        </div>
+        <span id="dwm-adaptive-badge" class="badge badge-success">DETERMINISTIC + MONOTONIC</span>
+      </div>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.75rem;">
+        <div style="background: rgba(15,23,42,0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Mutual Watchers</div>
+          <div id="dwm-kpi-watchers" style="font-size: 1.05rem; font-weight: 700; color: #34d399;">--</div>
+        </div>
+        <div style="background: rgba(15,23,42,0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Scoped Sessions / Canaries</div>
+          <div id="dwm-kpi-sessions" style="font-size: 1.05rem; font-weight: 700; color: #38bdf8;">--</div>
+        </div>
+        <div style="background: rgba(15,23,42,0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">DWM Risk Paths / Min-Cut</div>
+          <div id="dwm-kpi-paths" style="font-size: 1.05rem; font-weight: 700; color: #fbbf24;">--</div>
+        </div>
+        <div style="background: rgba(15,23,42,0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Recursive Hardening Gen</div>
+          <div id="dwm-kpi-rsd" style="font-size: 1.05rem; font-weight: 700; color: #a78bfa;">--</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top: 1rem;">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>🔍 DWM Graph Risk &amp; Edmonds-Karp Min-Cut Analyzer</h2>
+            <span style="font-size: 0.8rem; color: var(--text-muted);">Evaluates LLM/agent break-in, break-out, undeclared blind spots, and computes minimum-cut capability/edge severances.</span>
+          </div>
+          <button class="btn" onclick="runDwmAnalyze()">⚡ Analyze &amp; Compute Min-Cut</button>
+        </div>
+        <label style="display:flex; align-items:center; gap:0.4rem; font-size:0.78rem; color:var(--text-muted); margin-bottom:0.5rem; cursor:pointer;">
+          <input id="dwm-apply-mincut" type="checkbox" checked /> Apply Min-Cut Severance &amp; Sync Coordinator
+        </label>
+        <textarea id="dwm-model-json" rows="10" style="width:100%; font-family:monospace; font-size:0.75rem;">{"assets":[{"id":"untrusted_prompt","type":"prompt_input","exposure":"untrusted_input"},{"id":"agent_core","type":"subagent_worker","exposure":"internal"},{"id":"model_weights","type":"model_weights","exposure":"confined","sensitive":true}],"relationships":[{"source":"untrusted_prompt","target":"agent_core","kind":"prompt_flow","authn":false,"authz":false,"validated_input":false},{"source":"agent_core","target":"model_weights","kind":"artifact_read","authn":true,"authz":false,"validated_input":false}],"findings":[{"id":"F-LLM-01","asset_id":"untrusted_prompt","severity":"high","owasp_llm":"LLM01","atlas_id":"AML.T0051","title":"Prompt injection into worker"},{"id":"F-EXFIL-02","asset_id":"model_weights","severity":"critical","cwe":"CWE-200","atlas_id":"AML.T0024","title":"Weight exfiltration exposure"}]}</textarea>
+        <pre id="dwm-analyze-output" class="code-block" style="margin-top: 0.75rem; max-height: 220px; overflow: auto; font-size: 0.76rem;">Ready — click Analyze &amp; Compute Min-Cut to inspect DWM risk paths, coverage gaps, and min-cut severances.</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>🔄 Cross-Layer Correlator &amp; Recursive Self-Defense Cycle</h2>
+            <span style="font-size: 0.8rem; color: var(--text-muted);">Correlates signals/STIX/undeclared transitions, runs reverse-LLM advisor (tighten-only), and converges Recursive Self-Defense with benign-control gating.</span>
+          </div>
+          <button class="btn" onclick="runAdaptiveCorrelate()">🛡️ Correlate &amp; Harden</button>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; margin-bottom: 0.6rem;">
+          <div>
+            <label style="display:block; font-size:0.75rem; color:var(--text-muted);">Scoped Subject / Session ID</label>
+            <input id="adaptive-subject-id" type="text" value="dashboard_probe_session" />
+          </div>
+          <div>
+            <label style="display:block; font-size:0.75rem; color:var(--text-muted);">Signal Kind &amp; Severity</label>
+            <select id="adaptive-signal-kind">
+              <option value="break_in_probe|high">BreakInProbe (High)</option>
+              <option value="undeclared_transition|high">UndeclaredTransition (High)</option>
+              <option value="prompt_worm|critical">PromptWorm (Critical)</option>
+              <option value="watcher_heartbeat|info">WatcherHeartbeat (Benign Info)</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-bottom: 0.6rem;">
+          <label style="display:block; font-size:0.75rem; color:var(--text-muted);">Signal Summary / Observed Text</label>
+          <input id="adaptive-signal-summary" type="text" value="Detected unmodeled tool escalation probe in untrusted prompt" />
+        </div>
+        <pre id="adaptive-correlate-output" class="code-block" style="margin-top: 0.5rem; max-height: 220px; overflow: auto; font-size: 0.76rem;">Ready — click Correlate &amp; Harden to execute single-pass adaptive turn + fixed-point recursive hardening.</pre>
+      </div>
+    </div>
+  </div>
+
 </main>
 
 <script>
@@ -5411,6 +5505,8 @@ with urllib.request.urlopen(req) as resp:
         fetchAbiboStatus();
       } else if (tabId === 'anti-replicator-view') {
         fetchAntiReplicatorStatus(false);
+      } else if (tabId === 'dwm-adaptive-view') {
+        fetchAdaptiveStatus(false);
       } else if (tabId === 'siquery-console') {
         listSiqueryTables();
         fetchSiqueryEdrStatus();
@@ -5996,6 +6092,9 @@ with urllib.request.urlopen(req) as resp:
       }
       if (currentRunningSuite === 'bend_proof_gate_tests') {
         loadBendStatus();
+      }
+      if (currentRunningSuite === 'dwm_adaptive_defense_tests') {
+        fetchAdaptiveStatus(false);
       }
       if (currentRunningSuite === 'continuous_rl' || currentRunningSuite === 'continuous_security_rl_tests' || currentRunningSuite === 'all') {
         fetchLatestContinuousReport(false);
@@ -12423,6 +12522,95 @@ def exfiltrate_credentials():
       const data = await res.json();
       if (out) out.textContent = JSON.stringify(data, null, 2);
       fetchAntiReplicatorStatus(false);
+    } catch (err) {
+      if (out) out.textContent = 'Error: ' + err.message;
+    }
+  }
+
+  // =========================================================================
+  // DWM & ADAPTIVE MUTUAL-WATCH / RECURSIVE SELF-DEFENSE
+  // =========================================================================
+  async function fetchAdaptiveStatus(showToast = false) {
+    try {
+      const res = await fetchWithTimeout('/api/adaptive/status', {}, 4000);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const setTxt = (id, txt) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = txt;
+      };
+      const mw = data.mutual_watch || {};
+      const sk = data.scoped_killswitch || {};
+      const can = data.canaries || {};
+      const dwm = data.dwm_last_report_summary || data.dwm_graph || {};
+      const rsd = data.recursive_self_defense || {};
+      const severedCount = (data.dwm_graph && Array.isArray(data.dwm_graph.severed_edges))
+        ? data.dwm_graph.severed_edges.length
+        : Number(dwm.severed_edge_count || 0);
+
+      setTxt('dwm-kpi-watchers', Number(mw.healthy_watchers || 0) + '/' + Number(mw.registered_watchers || 0) + (mw.fail_closed_triggered ? ' (FAIL-CLOSED)' : ' HEALTHY'));
+      setTxt('dwm-kpi-sessions', Number(sk.session_count || 0) + ' sessions / ' + Number(can.seeded_count || 0) + ' canaries');
+      setTxt('dwm-kpi-paths', Number(dwm.modeled_risk_path_count || 0) + ' paths / ' + severedCount + ' severed');
+      setTxt('dwm-kpi-rsd', 'Gen ' + Number(rsd.hardening_generation || 0) + (rsd.converged_fixed_point ? ' (FIXED-PT)' : '') + ' · ' + Number(rsd.learned_rule_count || 0) + ' rules');
+    } catch (err) {
+      if (showToast) {
+        showDiagnosticToast({
+          status: 'ADAPTIVE_STATUS_ERR',
+          message: 'Failed loading DWM/Adaptive status: ' + err.message,
+          retryFn: () => fetchAdaptiveStatus(true)
+        });
+      }
+    }
+  }
+
+  async function runDwmAnalyze() {
+    const out = document.getElementById('dwm-analyze-output');
+    try {
+      const rawModel = (document.getElementById('dwm-model-json')?.value || '{}').trim();
+      const parsedModel = JSON.parse(rawModel);
+      const applyCut = Boolean(document.getElementById('dwm-apply-mincut')?.checked);
+      const res = await fetch('/api/dwm/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: parsedModel,
+          compute_min_cut: true,
+          apply_min_cut: applyCut,
+          sync_coordinator: applyCut
+        })
+      });
+      const data = await res.json();
+      if (out) out.textContent = JSON.stringify(data, null, 2);
+      fetchAdaptiveStatus(false);
+    } catch (err) {
+      if (out) out.textContent = 'Error: ' + err.message;
+    }
+  }
+
+  async function runAdaptiveCorrelate() {
+    const out = document.getElementById('adaptive-correlate-output');
+    try {
+      const subjectId = (document.getElementById('adaptive-subject-id')?.value || 'dashboard_probe_session').trim();
+      const kindSev = (document.getElementById('adaptive-signal-kind')?.value || 'break_in_probe|high').split('|');
+      const summary = (document.getElementById('adaptive-signal-summary')?.value || 'Probe detected').trim();
+      const res = await fetch('/api/adaptive/correlate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subject_id: subjectId,
+          signals: [{
+            source: 'web_api',
+            kind: kindSev[0] || 'break_in_probe',
+            severity: kindSev[1] || 'high',
+            summary: summary
+          }],
+          use_advisor: true,
+          run_recursive_cycle: true
+        })
+      });
+      const data = await res.json();
+      if (out) out.textContent = JSON.stringify(data, null, 2);
+      fetchAdaptiveStatus(false);
     } catch (err) {
       if (out) out.textContent = 'Error: ' + err.message;
     }
