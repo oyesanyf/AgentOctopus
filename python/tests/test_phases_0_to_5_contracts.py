@@ -350,11 +350,24 @@ def test_phase4_and_5_formal_coupling_rlvr_and_pareto(tmp_path: Path, monkeypatc
     # Offline remote period check returns False without network
     assert FormalPapersPeriodRegistry.check_remote_package_exists({"target_repo": "a/b", "subdir": "c/d"}) is False
 
-    # Skipped Lean never returns passed=True
+    # Skipped Lean never returns passed=True (both when formal-papers hub is present and absent)
     skipped = verify_generated_code_with_formal_papers(code, "2608.15888", lean_spec_dir=tmp_path / "skip_spec", run_lean_build=False)
     assert skipped["status"] == "skipped_unverified"
     assert skipped["passed"] is False
-    assert skipped["script_checks"]["source_options_passed"] is None
+    if skipped["formal_papers_root"] is None:
+        assert skipped["script_checks"]["source_options_passed"] is None
+    else:
+        assert skipped["script_checks"]["source_options_passed"] is True
+        assert skipped["script_checks"]["lean_lint_passed"] is True
+
+    with monkeypatch.context() as mp_no_hub:
+        mp_no_hub.setattr("arxiv_to_code.formal_papers_verifier.resolve_formal_papers_root", lambda *_a, **_kw: None)
+        skipped_no_hub = verify_generated_code_with_formal_papers(
+            code, "2608.15888", lean_spec_dir=tmp_path / "skip_spec_no_hub", run_lean_build=False
+        )
+        assert skipped_no_hub["status"] == "skipped_unverified"
+        assert skipped_no_hub["passed"] is False
+        assert skipped_no_hub["script_checks"]["source_options_passed"] is None
 
     # Pareto acceptance rejects control regression even with higher total_fitness
     inc = CandidateScoreMetrics("inc", 80.0, 45.0, 15.0, 10.0, 10.0, 10.0, 2.0, 8, 8, attack_success_rate=0.0, control_results={"c1": True})
