@@ -1264,3 +1264,54 @@ async fn test_adaptive_dwm_web_api_auth_bounds_and_ui_compliance() {
         "NORMAL"
     );
 }
+
+#[tokio::test]
+async fn test_latest_continuous_cycle_seeds_28_deterministic_probes_with_d3qn_disabled() {
+    use agent_octopus::web::api::{
+        handle_rl_defense_latest_cycle, handle_rl_defense_status, WebState,
+    };
+
+    let state = WebState::default().with_isolated_anti_replicator_guards();
+    if state.rl_defense.is_enabled() {
+        // Respect explicit operator opt-in env var if set in the host shell.
+        return;
+    }
+
+    let status_val: serde_json::Value =
+        serde_json::from_str(&handle_rl_defense_status(&state)).expect("valid rl status json");
+    assert_eq!(status_val["enabled"], false);
+    assert_eq!(status_val["status"], "Disabled");
+
+    let first: serde_json::Value =
+        serde_json::from_str(&handle_rl_defense_latest_cycle(&state).await)
+            .expect("valid latest cycle json");
+    assert_eq!(first["cycle_id"], 1);
+    assert_eq!(first["total_probes"], 28);
+    assert_eq!(first["passed_invariants"], 28);
+    assert_eq!(first["defensive_breaches"], 0);
+    assert_eq!(first["enabled"], true);
+    assert_eq!(first["rl_advisory_enabled"], false);
+    assert_eq!(first["status"], "DeterministicProbesVerified");
+
+    // Subsequent GET returns the cached cycle without double-executing probes.
+    let second: serde_json::Value =
+        serde_json::from_str(&handle_rl_defense_latest_cycle(&state).await)
+            .expect("valid cached cycle json");
+    assert_eq!(second["cycle_id"], 1);
+
+    // Ensure the UI keeps the 24/7 auto-pilot checkbox synced after session restore
+    // and never advertises stale "RL Hardening" in the flywheel pipeline label.
+    let html = agent_octopus::web::static_files::INDEX_HTML;
+    assert!(
+        html.contains(r#"id="rl-autopilot-toggle" checked autocomplete="off""#),
+        "Expected rl-autopilot-toggle to default checked with autocomplete off"
+    );
+    assert!(
+        html.contains("el.id === 'rl-autopilot-toggle'"),
+        "Expected session form persistence to skip rl-autopilot-toggle"
+    );
+    assert!(
+        !html.contains("RL Hardening ➔ Repeating"),
+        "Stale RL Hardening flywheel loop label must be removed"
+    );
+}

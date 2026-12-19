@@ -239,7 +239,9 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
         });
     }
 
-    // Spawn periodic continuous fuzzing & optional RL advisory evaluation loop
+    // Spawn autonomous 24/7 background continuous evaluation (28 deterministic probes),
+    // OSS-Fuzz runtime fuzzing, mutual-watch heartbeats, and optional D3QN advisory scoring.
+    // ContinuousEvaluationEngine skips all D3QN RL stepping whenever `rl_defense.is_enabled()` is false.
     let state_auto = Arc::clone(&state);
     tokio::spawn(async move {
         // Initial delay before background loop begins to allow server initialization
@@ -247,28 +249,51 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(8));
         loop {
             interval.tick().await;
-            if state_auto.rl_defense.is_enabled() {
-                let report = state_auto
-                    .continuous_eval
-                    .run_continuous_training_cycle()
-                    .await;
-                tracing::info!(
-                    "[RL-ADVISORY] Cycle #{}: Passed: {}/{} | Breaches: {} | Advisory Posture: {} | MTTD: {:.2}ms | MTTR: {:.2}ms | Survival: {:.2}%",
-                    report.cycle_id, report.passed_invariants, report.total_probes, report.defensive_breaches,
-                    if report.epsilon_after_cycle < 0.1 { "CONVERGED" } else { "CALIBRATING" },
-                    report.mttd_ms, report.mttr_ms, report.cumulative_survival_prob * 100.0
+            let rl_enabled = state_auto.rl_defense.is_enabled();
+            let report = state_auto
+                .continuous_eval
+                .run_continuous_training_cycle()
+                .await;
+            let loop_tag = if rl_enabled {
+                "[AUTONOMOUS-24/7+RL-ADVISORY]"
+            } else {
+                "[AUTONOMOUS-24/7]"
+            };
+            let posture = if !rl_enabled {
+                "DETERMINISTIC_ONLY"
+            } else if report.epsilon_after_cycle < 0.1 {
+                "CONVERGED"
+            } else {
+                "CALIBRATING"
+            };
+            tracing::info!(
+                "{} Cycle #{}: Passed: {}/{} | Breaches: {} | Posture: {} | MTTD: {:.2}ms | MTTR: {:.2}ms | Survival: {:.2}%",
+                loop_tag,
+                report.cycle_id,
+                report.passed_invariants,
+                report.total_probes,
+                report.defensive_breaches,
+                posture,
+                report.mttd_ms,
+                report.mttr_ms,
+                report.cumulative_survival_prob * 100.0
+            );
+            if std::env::var("OCTOPUS_CONSOLE")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "{} Cycle #{}: Passed: {}/{} | Breaches: {} | Posture: {} | MTTD: {:.2}ms | MTTR: {:.2}ms | Survival: {:.2}%",
+                    loop_tag,
+                    report.cycle_id,
+                    report.passed_invariants,
+                    report.total_probes,
+                    report.defensive_breaches,
+                    posture,
+                    report.mttd_ms,
+                    report.mttr_ms,
+                    report.cumulative_survival_prob * 100.0
                 );
-                if std::env::var("OCTOPUS_CONSOLE")
-                    .map(|v| v == "1" || v == "true")
-                    .unwrap_or(false)
-                {
-                    eprintln!(
-                        "[RL-ADVISORY] Cycle #{}: Passed: {}/{} | Breaches: {} | Advisory Posture: {} | MTTD: {:.2}ms | MTTR: {:.2}ms | Survival: {:.2}%",
-                        report.cycle_id, report.passed_invariants, report.total_probes, report.defensive_breaches,
-                        if report.epsilon_after_cycle < 0.1 { "CONVERGED" } else { "CALIBRATING" },
-                        report.mttd_ms, report.mttr_ms, report.cumulative_survival_prob * 100.0
-                    );
-                }
             }
 
             // Continuous Google OSS-Fuzz dynamic runtime fuzzing pass
@@ -289,6 +314,25 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
                         "[OSS-FUZZ] Executed: {} total | Exec/s: {:.1} | Crashes Contained: {} | Hangs Intercepted: {}",
                         fuzz_rep.total_executions, fuzz_rep.execs_per_sec, fuzz_rep.crashes_prevented, fuzz_rep.hangs_intercepted
                     );
+                }
+            }
+
+            // Record mutual-watch heartbeats strictly for subsystems exercised in this cycle;
+            // withhold probe-backed heartbeats fail-closed if any deterministic breach occurred.
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let seq = report.cycle_id as u64;
+            if let Ok(mut coord) = state_auto.adaptive_coordinator.lock() {
+                use crate::security::observation_bus::SignalSource;
+                let bus = coord.bus_mut();
+                let _ = bus.record_heartbeat(SignalSource::WebApi, now_secs, seq);
+                if report.total_probes > 0 && report.defensive_breaches == 0 {
+                    let _ = bus.record_heartbeat(SignalSource::BenchmarkRunner, now_secs, seq);
+                    let _ = bus.record_heartbeat(SignalSource::CedarPolicy, now_secs, seq);
+                    let _ = bus.record_heartbeat(SignalSource::AgentjackingGuard, now_secs, seq);
+                    let _ = bus.record_heartbeat(SignalSource::HostNetworkIsolation, now_secs, seq);
                 }
             }
         }

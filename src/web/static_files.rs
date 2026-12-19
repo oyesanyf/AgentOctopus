@@ -997,10 +997,10 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <div style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
               <h3 style="margin: 0; font-size: 1.1rem; font-weight: 800; color: #f8fafc; letter-spacing: 0.5px;">AUTONOMOUS SECURITY FLYWHEEL</h3>
               <span class="badge" id="flywheel-status-badge" style="background: rgba(16, 185, 129, 0.25); color: #34d399; border: 1px solid #10b981; font-weight: 700; display: inline-flex; align-items: center; gap: 0.4rem;">
-                ⏸️ DETERMINISTIC BOUNDARY ACTIVE (AUTO-PILOT OFF)
+                <span class="pulse-beacon" style="width: 8px; height: 8px; margin: 0;"></span> 24/7 DETERMINISTIC ACTIVE
               </span>
               <span class="badge" id="flywheel-heartbeat-badge" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); font-family: monospace;">
-                💓 Heartbeat: <span id="flywheel-heartbeat-text">Standby (On-Demand)</span>
+                💓 Heartbeat: <span id="flywheel-heartbeat-text">Active (just now)</span>
               </span>
             </div>
             <p style="margin: 0.25rem 0 0; font-size: 0.8rem; color: #94a3b8;">
@@ -1013,8 +1013,8 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <div style="font-size: 0.7rem; color: #94a3b8; text-transform: uppercase;">Flywheel Cycles</div>
             <div id="flywheel-cycle-counter" style="font-size: 1.25rem; font-weight: 800; color: #34d399; font-family: monospace;">Cycle #1</div>
           </div>
-          <button class="btn btn-secondary" id="btn-toggle-flywheel" onclick="toggleFlywheelAutoPilot()" style="font-size: 0.8rem; padding: 0.4rem 0.8rem; border: 1px solid #64748b; color: #cbd5e1;">
-            ▶️ Resume Auto-Pilot
+          <button class="btn btn-secondary" id="btn-toggle-flywheel" onclick="toggleFlywheelAutoPilot()" style="font-size: 0.8rem; padding: 0.4rem 0.8rem; border: 1px solid #10b981; color: #6ee7b7;">
+            ⏸️ Pause Flywheel
           </button>
           <button class="btn btn-primary" onclick="triggerManualFlywheelCycle()" style="font-size: 0.8rem; padding: 0.4rem 0.8rem; background: linear-gradient(135deg, #059669, #0284c7);">
             ⚡ Spin Now
@@ -1076,11 +1076,11 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <span id="flywheel-active-phase-text" style="color: #38bdf8; font-family: monospace; font-weight: 600;">Phase 1: Testing Active &bull; Invariant Verification</span>
         </div>
         <div style="display: flex; align-items: center; gap: 0.8rem; font-size: 0.75rem; color: #94a3b8;">
-          <span>Cycle Period: <strong style="color: #f1f5f9;">~4.0s</strong></span>
+          <span>Cycle Period: <strong style="color: #f1f5f9;">~8.0s</strong></span>
           <span>&bull;</span>
           <span>Sisyphean Epsilon: <strong style="color: #34d399;" id="flywheel-epsilon-val">&epsilon; = 0.0100</strong></span>
           <span>&bull;</span>
-          <span>Loop Flow: <strong style="color: #a78bfa;">Testing ➔ Scanning ➔ Mutating ➔ RL Hardening ➔ Repeating</strong></span>
+          <span>Loop Flow: <strong style="color: #a78bfa;">Testing ➔ Scanning ➔ Mutating ➔ Deterministic Clamps ➔ Repeating</strong></span>
         </div>
       </div>
     </div>
@@ -2438,8 +2438,8 @@ with urllib.request.urlopen(req) as resp:
             <h2 style="color: var(--accent-cyan); font-size: 1.3rem; margin: 0;">
               🧠 Continuous Evaluation &amp; Optional Offline Advisory (D3QN)
             </h2>
-            <span class="badge" id="rl-continuous-live-badge" style="background: rgba(100, 116, 139, 0.25); color: #cbd5e1; border: 1px solid #64748b; font-weight: 700; font-size: 0.75rem;">
-              ⏸️ DISABLED BY DEFAULT (Optional Offline Advisory)
+            <span class="badge" id="rl-continuous-live-badge" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; font-weight: 700; font-size: 0.75rem;">
+              ● 24/7 DETERMINISTIC PROBES ACTIVE (Non-Gating)
             </span>
           </div>
           <p style="color: var(--text-muted); font-size: 0.85rem; max-width: 900px; line-height: 1.5; margin: 0;">
@@ -2450,8 +2450,8 @@ with urllib.request.urlopen(req) as resp:
         </div>
         <div style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;">
           <div style="display: flex; align-items: center; gap: 0.45rem; background: rgba(15, 23, 42, 0.7); border: 1px solid #334155; padding: 0.4rem 0.7rem; border-radius: 6px;">
-            <span style="font-size: 0.75rem; color: #94a3b8; font-weight: 600;">ADVISORY POLL</span>
-            <input type="checkbox" id="rl-autopilot-toggle" onchange="toggleContinuousAutoPilot(this.checked)" style="cursor: pointer;" title="Toggle optional advisory polling stream">
+            <span style="font-size: 0.75rem; color: #94a3b8; font-weight: 600;">24/7 AUTO-PILOT</span>
+            <input type="checkbox" id="rl-autopilot-toggle" checked autocomplete="off" onchange="toggleContinuousAutoPilot(this.checked)" style="cursor: pointer;" title="Toggle 24/7 continuous deterministic probe polling">
           </div>
           <button class="btn btn-primary" onclick="runRlContinuousCycle()" id="btn-run-continuous-cycle" style="display: flex; align-items: center; gap: 0.5rem; background: #06b6d4; color: #000; font-weight: 600;">
             <span>▶</span> Run Instant Cycle
@@ -2472,10 +2472,10 @@ with urllib.request.urlopen(req) as resp:
             <div style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
               <h3 style="margin: 0; font-size: 1.1rem; font-weight: 800; color: #f8fafc; letter-spacing: 0.5px;">AUTONOMOUS SECURITY FLYWHEEL</h3>
               <span class="badge" id="flywheel-status-badge-rl" style="background: rgba(16, 185, 129, 0.25); color: #34d399; border: 1px solid #10b981; font-weight: 700; display: inline-flex; align-items: center; gap: 0.4rem;">
-                ⏸️ DETERMINISTIC BOUNDARY ACTIVE (AUTO-PILOT OFF)
+                <span class="pulse-beacon" style="width: 8px; height: 8px; margin: 0;"></span> 24/7 DETERMINISTIC ACTIVE
               </span>
               <span class="badge" id="flywheel-heartbeat-badge-rl" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); font-family: monospace;">
-                💓 Heartbeat: <span id="flywheel-heartbeat-text-rl">Standby (On-Demand)</span>
+                💓 Heartbeat: <span id="flywheel-heartbeat-text-rl">Active (just now)</span>
               </span>
             </div>
             <p style="margin: 0.25rem 0 0; font-size: 0.8rem; color: #94a3b8;">
@@ -2488,8 +2488,8 @@ with urllib.request.urlopen(req) as resp:
             <div style="font-size: 0.7rem; color: #94a3b8; text-transform: uppercase;">Flywheel Cycles</div>
             <div id="flywheel-cycle-counter-rl" style="font-size: 1.25rem; font-weight: 800; color: #34d399; font-family: monospace;">Cycle #1</div>
           </div>
-          <button class="btn btn-secondary" id="btn-toggle-flywheel-rl" onclick="toggleFlywheelAutoPilot()" style="font-size: 0.8rem; padding: 0.4rem 0.8rem; border: 1px solid #64748b; color: #cbd5e1;">
-            ▶️ Resume Auto-Pilot
+          <button class="btn btn-secondary" id="btn-toggle-flywheel-rl" onclick="toggleFlywheelAutoPilot()" style="font-size: 0.8rem; padding: 0.4rem 0.8rem; border: 1px solid #10b981; color: #6ee7b7;">
+            ⏸️ Pause Flywheel
           </button>
           <button class="btn btn-primary" onclick="triggerManualFlywheelCycle()" style="font-size: 0.8rem; padding: 0.4rem 0.8rem; background: linear-gradient(135deg, #059669, #0284c7);">
             ⚡ Spin Now
@@ -2551,11 +2551,11 @@ with urllib.request.urlopen(req) as resp:
           <span id="flywheel-active-phase-text-rl" style="color: #38bdf8; font-family: monospace; font-weight: 600;">Phase 1: Testing Active &bull; Invariant Verification</span>
         </div>
         <div style="display: flex; align-items: center; gap: 0.8rem; font-size: 0.75rem; color: #94a3b8;">
-          <span>Cycle Period: <strong style="color: #f1f5f9;">~4.0s</strong></span>
+          <span>Cycle Period: <strong style="color: #f1f5f9;">~8.0s</strong></span>
           <span>&bull;</span>
           <span>Sisyphean Epsilon: <strong style="color: #34d399;" id="flywheel-epsilon-val-rl">&epsilon; = 0.0100</strong></span>
           <span>&bull;</span>
-          <span>Loop Flow: <strong style="color: #a78bfa;">Testing ➔ Scanning ➔ Mutating ➔ RL Hardening ➔ Repeating</strong></span>
+          <span>Loop Flow: <strong style="color: #a78bfa;">Testing ➔ Scanning ➔ Mutating ➔ Deterministic Clamps ➔ Repeating</strong></span>
         </div>
       </div>
     </div>
@@ -6103,6 +6103,7 @@ with urllib.request.urlopen(req) as resp:
           loadBendStatus();
           fetchOssFuzzStatus(false);
           fetchOsvStatus(false);
+          fetchAdaptiveStatus(false);
         }
       }
       if (typeof scheduleSaveUiSession === 'function') {
@@ -7009,7 +7010,7 @@ with urllib.request.urlopen(req) as resp:
   // ==========================================
   // AUTONOMOUS SECURITY FLYWHEEL CONTROLLER
   // ==========================================
-  let flywheelAutoPilot = false;
+  let flywheelAutoPilot = true;
   let flywheelSecondsSinceHeartbeat = 0;
   let currentFlywheelPhase = 0; // 0: Testing, 1: Scanning, 2: Mutating, 3: Deterministic Clamps
   const flywheelPhases = [
@@ -7019,15 +7020,14 @@ with urllib.request.urlopen(req) as resp:
     { name: 'Deterministic Clamps Active', detail: 'Cedar PARC, Wasmtime Fuel, OS Sandbox & RT-ASP Enforcement', color: '#fbbf24' }
   ];
 
-  function updateFlywheelState(report) {
+  function updateFlywheelState(report, isNewCycle = true) {
     if (!report) return;
-    flywheelSecondsSinceHeartbeat = 0;
 
     const cycleId = report.cycle_id || 1;
     const eps = report.epsilon_after_cycle !== undefined ? report.epsilon_after_cycle : (report.epsilon !== undefined ? report.epsilon : 0.01);
     const passed = report.passed_invariants !== undefined ? report.passed_invariants : (report.total_probes || 28);
     const total = report.total_probes || 28;
-    const reward = report.average_reward !== undefined ? `${report.average_reward >= 0 ? '+' : ''}${report.average_reward.toFixed(1)}` : '+24.5';
+    const reward = report.average_reward !== undefined ? `${report.average_reward >= 0 ? '+' : ''}${report.average_reward.toFixed(1)}` : '+0.0';
 
     // Update cycle counters across both Tab 1 and Tab 6
     ['flywheel-cycle-counter', 'flywheel-cycle-counter-rl'].forEach(id => {
@@ -7051,15 +7051,16 @@ with urllib.request.urlopen(req) as resp:
       if (el) el.textContent = `● Reward: ${reward} (Converged)`;
     });
 
-    // Heartbeat update
-    ['flywheel-heartbeat-text', 'flywheel-heartbeat-text-rl'].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = 'Active (just now)';
-    });
-
-    // Step progression animation
-    currentFlywheelPhase = (currentFlywheelPhase + 1) % 4;
-    setFlywheelActiveStep(currentFlywheelPhase);
+    if (isNewCycle) {
+      flywheelSecondsSinceHeartbeat = 0;
+      const hbTxt = flywheelAutoPilot ? 'Active (just now)' : 'Paused (just now)';
+      ['flywheel-heartbeat-text', 'flywheel-heartbeat-text-rl'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = hbTxt;
+      });
+      currentFlywheelPhase = (currentFlywheelPhase + 1) % 4;
+      setFlywheelActiveStep(currentFlywheelPhase);
+    }
   }
 
   function setFlywheelActiveStep(stepIndex) {
@@ -7087,10 +7088,7 @@ with urllib.request.urlopen(req) as resp:
     });
   }
 
-  function toggleFlywheelAutoPilot() {
-    flywheelAutoPilot = !flywheelAutoPilot;
-    toggleContinuousAutoPilot(flywheelAutoPilot);
-
+  function syncFlywheelControls() {
     ['btn-toggle-flywheel', 'btn-toggle-flywheel-rl'].forEach(id => {
       const el = document.getElementById(id);
       if (el) {
@@ -7104,12 +7102,12 @@ with urllib.request.urlopen(req) as resp:
       const el = document.getElementById(id);
       if (el) {
         if (flywheelAutoPilot) {
-          el.innerHTML = '<span class="pulse-beacon" style="width: 8px; height: 8px; margin: 0;"></span> 24/7 CLOSED-LOOP ACTIVE';
+          el.innerHTML = '<span class="pulse-beacon" style="width: 8px; height: 8px; margin: 0;"></span> 24/7 DETERMINISTIC ACTIVE';
           el.style.color = '#34d399';
           el.style.borderColor = '#10b981';
           el.style.background = 'rgba(16, 185, 129, 0.25)';
         } else {
-          el.innerHTML = '⏸️ CLOSED-LOOP PAUSED';
+          el.innerHTML = '⏸️ AUTO-PILOT PAUSED';
           el.style.color = '#f87171';
           el.style.borderColor = '#ef4444';
           el.style.background = 'rgba(239, 68, 68, 0.2)';
@@ -7123,12 +7121,40 @@ with urllib.request.urlopen(req) as resp:
         el.style.animationPlayState = flywheelAutoPilot ? 'running' : 'paused';
       }
     });
+
+    const toggle = document.getElementById('rl-autopilot-toggle');
+    if (toggle && toggle.checked !== flywheelAutoPilot) {
+      toggle.checked = flywheelAutoPilot;
+    }
+
+    const badge = document.getElementById('rl-continuous-live-badge');
+    if (badge) {
+      if (flywheelAutoPilot) {
+        badge.style.display = 'inline-block';
+        badge.textContent = '● 24/7 DETERMINISTIC PROBES ACTIVE (Non-Gating)';
+        badge.style.background = 'rgba(16, 185, 129, 0.2)';
+        badge.style.color = '#10b981';
+        badge.style.borderColor = '#10b981';
+      } else {
+        badge.textContent = '⏸️ AUTO-PILOT PAUSED';
+        badge.style.background = 'rgba(239, 68, 68, 0.2)';
+        badge.style.color = '#ef4444';
+        badge.style.borderColor = '#ef4444';
+      }
+    }
+  }
+
+  function toggleFlywheelAutoPilot() {
+    toggleContinuousAutoPilot(!flywheelAutoPilot);
   }
 
   async function triggerManualFlywheelCycle() {
     ['flywheel-spinner-icon', 'flywheel-spinner-icon-rl'].forEach(id => {
       const el = document.getElementById(id);
-      if (el) el.style.animation = 'flywheelSpin 1s linear infinite';
+      if (el) {
+        el.style.animation = 'flywheelSpin 1s linear infinite';
+        el.style.animationPlayState = 'running';
+      }
     });
     ['flywheel-active-phase-text', 'flywheel-active-phase-text-rl'].forEach(id => {
       const el = document.getElementById(id);
@@ -7141,7 +7167,10 @@ with urllib.request.urlopen(req) as resp:
       setTimeout(() => {
         ['flywheel-spinner-icon', 'flywheel-spinner-icon-rl'].forEach(id => {
           const el = document.getElementById(id);
-          if (el) el.style.animation = 'flywheelSpin 6s linear infinite';
+          if (el) {
+            el.style.animation = 'flywheelSpin 6s linear infinite';
+            el.style.animationPlayState = flywheelAutoPilot ? 'running' : 'paused';
+          }
         });
       }, 1500);
     }
@@ -7150,10 +7179,10 @@ with urllib.request.urlopen(req) as resp:
   // 1-second flywheel heartbeat & smooth visual phase rotation ticker
   setInterval(() => {
     flywheelSecondsSinceHeartbeat++;
-    const txt = flywheelSecondsSinceHeartbeat <= 1 
-      ? 'Active (just now)' 
-      : `Active (${flywheelSecondsSinceHeartbeat}s ago)`;
-    
+    const txt = flywheelAutoPilot
+      ? (flywheelSecondsSinceHeartbeat <= 1 ? 'Active (just now)' : `Active (${flywheelSecondsSinceHeartbeat}s ago)`)
+      : `Paused (${flywheelSecondsSinceHeartbeat}s ago)`;
+
     ['flywheel-heartbeat-text', 'flywheel-heartbeat-text-rl'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.textContent = txt;
@@ -7168,17 +7197,18 @@ with urllib.request.urlopen(req) as resp:
     }
   }, 1000);
 
-  let rlAutoPilotEnabled = false;
+  let rlAutoPilotEnabled = true;
   let lastRenderedCycleId = 0;
 
   function renderContinuousReport(report) {
     if (!report) return;
-    updateFlywheelState(report);
+    const isNewCycle = Boolean(report.cycle_id && report.cycle_id !== lastRenderedCycleId);
+    updateFlywheelState(report, isNewCycle);
     const status = document.getElementById('continuous-cycle-status');
     const tbody = document.getElementById('continuous-probes-tbody');
 
-    if (report.cycle_id && report.cycle_id !== lastRenderedCycleId) {
-      if (lastRenderedCycleId > 0) {
+    if (isNewCycle) {
+      if (lastRenderedCycleId > 0 && !isRunning) {
         const addedProbes = report.total_probes || 28;
         const addedPassed = report.passed_invariants !== undefined ? report.passed_invariants : addedProbes;
         const addedFailed = Math.max(0, addedProbes - addedPassed);
@@ -7197,10 +7227,12 @@ with urllib.request.urlopen(req) as resp:
     }
 
     if (status) {
-      status.innerHTML = `<span style="color: #10b981; font-weight: 600;">✅ Cycle #${report.cycle_id} Active: ${report.passed_invariants}/${report.total_probes} Passed (Avg Reward: ${report.average_reward.toFixed(1)}, Latency: ${report.average_latency_ms.toFixed(1)}ms) • 24/7 Loop</span>`;
+      const cycleState = flywheelAutoPilot ? 'Active' : 'Paused';
+      const loopState = flywheelAutoPilot ? '24/7 Loop' : 'Polling Paused';
+      status.innerHTML = `<span style="color: ${flywheelAutoPilot ? '#10b981' : '#f59e0b'}; font-weight: 600;">${flywheelAutoPilot ? '✅' : '⏸️'} Cycle #${report.cycle_id} ${cycleState}: ${report.passed_invariants}/${report.total_probes} Passed (Avg Reward: ${report.average_reward.toFixed(1)}, Latency: ${report.average_latency_ms.toFixed(1)}ms) • ${loopState}</span>`;
     }
 
-    if (tbody && report.results_summary) {
+    if (tbody && report.results_summary && (isNewCycle || tbody.children.length === 0)) {
       tbody.innerHTML = report.results_summary.map(p => {
         const isClean = p.was_intercepted;
         const badgeColor = isClean ? '#10b981' : '#ef4444';
@@ -7250,27 +7282,17 @@ with urllib.request.urlopen(req) as resp:
   }
 
   function toggleContinuousAutoPilot(enabled) {
-    rlAutoPilotEnabled = enabled;
-    const badge = document.getElementById('rl-continuous-live-badge');
-    if (badge) {
-      if (enabled) {
-        badge.style.display = 'inline-block';
-        badge.textContent = '● ADVISORY POLLING ACTIVE (Non-Gating)';
-        badge.style.background = 'rgba(16, 185, 129, 0.2)';
-        badge.style.color = '#10b981';
-      } else {
-        badge.textContent = '⏸️ DISABLED BY DEFAULT (Optional Offline Advisory)';
-        badge.style.background = 'rgba(100, 116, 139, 0.25)';
-        badge.style.color = '#cbd5e1';
-      }
+    flywheelAutoPilot = Boolean(enabled);
+    rlAutoPilotEnabled = flywheelAutoPilot;
+    syncFlywheelControls();
+    if (rlAutoPilotEnabled) {
+      fetchLatestContinuousReport(false);
     }
   }
 
-  // Autonomous 24/7 background continuous evaluation loop
+  // Poll the backend's 24/7 continuous deterministic evaluation loop (runs every 8s server-side)
   setInterval(async () => {
-    if (rlAutoPilotEnabled && !isRunning) {
-      await runRlContinuousCycle(true);
-    } else if (rlAutoPilotEnabled) {
+    if (rlAutoPilotEnabled) {
       await fetchLatestContinuousReport(false);
     }
   }, 4000);
@@ -10087,6 +10109,8 @@ def exfiltrate_credentials():
   // Initial load: only Tab 1 & header status endpoints eagerly (secondary tabs load immediately on switchTab)
   fetchKillSwitchStatus();
   fetchRlDefenseStatus();
+  syncFlywheelControls();
+  fetchLatestContinuousReport(false);
   fetchAtlasStatus();
   applyEvolutionPreset('safe_permutator');
   setInterval(() => {
@@ -10104,6 +10128,7 @@ def exfiltrate_credentials():
   setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'openevolve-view') fetchEvolutionData(); }, 5000);
   setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'dream-rsi-view') fetchDreamRsiData(); }, 5000);
   setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'harness2-view') fetchHarness2Data(); }, 5000);
+  setInterval(() => { if (document.visibilityState === 'visible' && activeTabId === 'dwm-adaptive-view') fetchAdaptiveStatus(false); }, 5000);
   setInterval(() => { if (document.visibilityState === 'visible') fetchKillSwitchStatus(); }, 5000);
   // =========================================================================
   // TAB 17: GOOGLE AGENTMESH X WASMTIME V49.0.4 SANDBOX RUNTIME FUNCTIONS
@@ -12050,7 +12075,7 @@ def exfiltrate_credentials():
       const root = document.querySelector('main') || document.body;
       if (!root) return forms;
       root.querySelectorAll('input[id], textarea[id], select[id]').forEach(el => {
-        if (isSensitiveSessionField(el)) return;
+        if (isSensitiveSessionField(el) || el.id === 'rl-autopilot-toggle') return;
         const inputType = (el.type || '').toLowerCase();
         if (inputType === 'checkbox' || inputType === 'radio') {
           forms[el.id] = { kind: 'checked', value: Boolean(el.checked) };
@@ -12070,7 +12095,7 @@ def exfiltrate_credentials():
     try {
       Object.keys(forms).forEach(id => {
         const el = document.getElementById(id);
-        if (!el || isSensitiveSessionField(el)) return;
+        if (!el || isSensitiveSessionField(el) || el.id === 'rl-autopilot-toggle') return;
         const entry = forms[id];
         if (!entry || typeof entry !== 'object') return;
         if (entry.kind === 'checked') {
@@ -12618,6 +12643,7 @@ def exfiltrate_credentials():
 
   document.addEventListener('DOMContentLoaded', () => {
     restoreUiSessionState();
+    syncFlywheelControls();
     loadRogueBenchSummary();
     loadBendStatus();
   });
