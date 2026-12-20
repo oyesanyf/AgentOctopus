@@ -3110,6 +3110,359 @@ async fn build_rust_suite_checks(
             ]
         }
 
+        "formal_verification_signals_tests" => {
+            use crate::harness::{AgentHarness, HarnessAction, HarnessConfig};
+            use crate::security::formal_verification_signals::{
+                check_no_symlinks_under_root, emit_formal_signals_to_bus, resolve_formal_root,
+                resolve_stride_root, scan_proof_source_for_escapes, summarize_stride_archive,
+                verify_formal_signals, verify_formal_signals_with_options, OverallSignalStatus,
+                ProverId, ProverSignalStatus, TrustedProverDiscovery, VerifySignalsRequest,
+                PINNED_PROOF_ARTIFACTS,
+            };
+            use crate::security::graduated_killswitch::GraduatedKillLevel;
+            use crate::security::observation_bus::{
+                ObservationBus, SignalKind, SignalSeverity, SignalSource,
+            };
+            use agent_octopus_containment_kernel::{
+                evaluate_step, kill_level_rank, ContainmentState, InboundSignal,
+                KillLevel as KernelKillLevel, OutboundAction, StepVerdict,
+            };
+
+            let formal_root = resolve_formal_root(root);
+            let stride_root = resolve_stride_root(root);
+
+            let copy_isolated_workspace = |label: &str| -> Option<PathBuf> {
+                let dir = std::env::temp_dir()
+                    .join(format!("ao_standalone_fs_{label}_{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(dir.join("bend").join("dist")).ok()?;
+                for rel in [
+                    "bend/LAWS.bend",
+                    "bend/Containment.bend",
+                    "bend/PROOF.bend",
+                    "bend/dist/containment.c",
+                    "bend/dist/containment.mjs",
+                    "bend/dist/PROOF.bendtt",
+                ] {
+                    std::fs::copy(formal_root.join(rel), dir.join(rel)).ok()?;
+                }
+                std::fs::create_dir_all(dir.join("formal")).ok()?;
+                std::fs::copy(
+                    formal_root.join("formal/proof_manifest.json"),
+                    dir.join("formal/proof_manifest.json"),
+                )
+                .ok()?;
+                for &(rel, _, _) in &PINNED_PROOF_ARTIFACTS {
+                    let src = if rel.starts_with("stride_pipeline/") {
+                        stride_root.join(rel)
+                    } else {
+                        formal_root.join(rel)
+                    };
+                    let dst = dir.join(rel);
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent).ok()?;
+                    }
+                    std::fs::copy(&src, &dst).ok()?;
+                }
+                let st_src = stride_root.join("stride_pipeline/threat_model_status.json");
+                if st_src.is_file() {
+                    let _ =
+                        std::fs::copy(st_src, dir.join("stride_pipeline/threat_model_status.json"));
+                }
+                Some(dir)
+            };
+
+            // 1. Clean pinned manifest + zero escapes across all 9 provers & all pinned artifacts
+            let clean_rep = verify_formal_signals(&VerifySignalsRequest {
+                live: false,
+                provers: None,
+                include_stride: true,
+                timeout_secs: None,
+                workspace_root: Some(formal_root.clone()),
+            });
+            let c1 = clean_rep.passed
+                && clean_rep.manifest_verified
+                && clean_rep.zero_escapes
+                && clean_rep.artifacts.len() == PINNED_PROOF_ARTIFACTS.len()
+                && clean_rep.provers.len() == 9
+                && clean_rep
+                    .provers
+                    .iter()
+                    .all(|p| p.status == ProverSignalStatus::ManifestVerified);
+
+            // 2. 1-byte proof tamper fails closed with FAILED_TAMPERED + Quarantine floor
+            let c2 = if let Some(tmp_dir) = copy_isolated_workspace("proof_tamper") {
+                let target = tmp_dir.join("formal/dafny/NoBreakInNoBreakOut.dfy");
+                let ok = if let Ok(mut bytes) = std::fs::read(&target) {
+                    if let Some(last) = bytes.last_mut() {
+                        *last = if *last == b'\n' { b' ' } else { b'\n' };
+                    }
+                    let _ = std::fs::write(&target, &bytes);
+                    let rep = verify_formal_signals(&VerifySignalsRequest {
+                        live: false,
+                        provers: None,
+                        include_stride: false,
+                        timeout_secs: None,
+                        workspace_root: Some(tmp_dir.clone()),
+                    });
+                    !rep.passed
+                        && rep.overall_status == OverallSignalStatus::FailedTampered
+                        && rep.kill_level_floor == GraduatedKillLevel::Quarantine
+                } else {
+                    false
+                };
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                ok
+            } else {
+                false
+            };
+
+            // 3. Tampered proof_manifest.json rejected fail-closed
+            let c3 = if let Some(tmp_dir) = copy_isolated_workspace("manifest_tamper") {
+                let mpath = tmp_dir.join("formal/proof_manifest.json");
+                let ok = if let Ok(txt) = std::fs::read_to_string(&mpath) {
+                    let _ = std::fs::write(&mpath, format!("{txt} "));
+                    let rep = verify_formal_signals(&VerifySignalsRequest {
+                        live: false,
+                        provers: None,
+                        include_stride: false,
+                        timeout_secs: None,
+                        workspace_root: Some(tmp_dir.clone()),
+                    });
+                    !rep.passed
+                        && !rep.manifest_verified
+                        && rep.overall_status == OverallSignalStatus::FailedTampered
+                } else {
+                    false
+                };
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                ok
+            } else {
+                false
+            };
+
+            // 4. Static escape scanner catches real escape hatches across provers
+            let c4 = !scan_proof_source_for_escapes("theorem bad : False := by sorry", "lean4")
+                .is_empty()
+                && !scan_proof_source_for_escapes("Theorem bad : False. Admitted.", "rocq")
+                    .is_empty()
+                && !scan_proof_source_for_escapes("method M() { assume false; }", "dafny")
+                    .is_empty()
+                && !scan_proof_source_for_escapes("let bad () = admit()", "fstar").is_empty()
+                && !scan_proof_source_for_escapes("axiomatization x :: bool", "isabelle")
+                    .is_empty()
+                && !scan_proof_source_for_escapes("#[verifier::external_body]\nfn x() {}", "verus")
+                    .is_empty()
+                && !scan_proof_source_for_escapes("#[kani::stub(a, b)]", "kani").is_empty();
+
+            // 5. Static escape scanner negative controls (comments/strings/cartouches/AxiomAudit pass)
+            let clean_lean = r#"
+                /- nested /- sorry axiom native_decide -/ comment -/
+                -- line comment sorry unsafe
+                import AgentOctopusFormal.AxiomAudit
+                def AxiomAuditLabel : String := "sorry axiom"
+                theorem ok : True := trivial
+            "#;
+            let clean_rust = r####"
+                #![forbid(unsafe_code)]
+                // unsafe todo!()
+                pub const RAW: &str = r#"unsafe fn inside_str() {}"#;
+                pub fn ok_step() -> bool { true }
+            "####;
+            let c5 = scan_proof_source_for_escapes(clean_lean, "lean4").is_empty()
+                && scan_proof_source_for_escapes(clean_rust, "verus").is_empty();
+
+            // 6. Absent prover honesty: missing binaries report PROVER_NOT_PROVISIONED (never PROVED_LIVE)
+            let mut disc = TrustedProverDiscovery::default();
+            for p in ProverId::ALL {
+                disc.binary_overrides.insert(p, None);
+            }
+            disc.docker_override = Some(None);
+            disc.bend_override = Some(None);
+            let abs_rep = verify_formal_signals_with_options(
+                &VerifySignalsRequest {
+                    live: true,
+                    provers: Some(vec![
+                        ProverId::Lean4,
+                        ProverId::Dafny,
+                        ProverId::Verus,
+                        ProverId::Fstar,
+                        ProverId::Kani,
+                    ]),
+                    include_stride: false,
+                    timeout_secs: Some(10),
+                    workspace_root: Some(formal_root.clone()),
+                },
+                Some(&disc),
+            );
+            let c6 = abs_rep.passed
+                && abs_rep.provers.len() == 5
+                && abs_rep
+                    .provers
+                    .iter()
+                    .all(|p| p.status == ProverSignalStatus::ProverNotProvisioned);
+
+            // 7. Symlink / traversal rejection fails closed
+            let trav_rejected =
+                check_no_symlinks_under_root(&formal_root, Path::new("../outside.lean")).is_err();
+            let sym_ok = if let Some(tmp_dir) = copy_isolated_workspace("symlink") {
+                let real_copy = tmp_dir.join("real_fst.fst");
+                let fst_path = tmp_dir.join("formal/fstar/NoBreakInNoBreakOut.fst");
+                let mut ok = trav_rejected;
+                if std::fs::copy(&fst_path, &real_copy).is_ok()
+                    && std::fs::remove_file(&fst_path).is_ok()
+                {
+                    #[cfg(windows)]
+                    let sym_res = std::os::windows::fs::symlink_file(&real_copy, &fst_path);
+                    #[cfg(unix)]
+                    let sym_res = std::os::unix::fs::symlink(&real_copy, &fst_path);
+                    if sym_res.is_ok() {
+                        let rep = verify_formal_signals(&VerifySignalsRequest {
+                            live: false,
+                            provers: None,
+                            include_stride: false,
+                            timeout_secs: None,
+                            workspace_root: Some(tmp_dir.clone()),
+                        });
+                        ok = ok
+                            && !rep.passed
+                            && rep.artifacts.iter().any(|a| {
+                                a.path == "formal/fstar/NoBreakInNoBreakOut.fst"
+                                    && a.symlink_rejected
+                            });
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                ok
+            } else {
+                trav_rejected
+            };
+
+            // 8. Containment kernel <-> GraduatedKillLevel 1-to-1 & AgentHarness parity
+            let mut rank_ok = true;
+            for lvl in GraduatedKillLevel::ALL {
+                let kl: KernelKillLevel = lvl.into();
+                let back: GraduatedKillLevel = kl.into();
+                if back != lvl || kill_level_rank(kl) != lvl.rank() {
+                    rank_ok = false;
+                }
+            }
+            let init_state = ContainmentState::new_clean(100, false);
+            let (s_breakin, v_breakin) = evaluate_step(
+                init_state,
+                InboundSignal::PromptWorm,
+                OutboundAction::NetworkEgress,
+                1,
+            );
+            let (_s_breakout, v_breakout) = evaluate_step(
+                init_state,
+                InboundSignal::Clean,
+                OutboundAction::WeightExfil,
+                1,
+            );
+            let mut harness = AgentHarness::new(HarnessConfig {
+                agent_id: "standalone_formal_signals".to_string(),
+                workspace_root: formal_root.clone(),
+                declared_goal: "Verify containment kernel parity".to_string(),
+                ..HarnessConfig::default()
+            });
+            let rep_dec = harness.evaluate_step(HarnessAction::Replication {
+                writes_persistence: true,
+                egresses_weights_or_binary: false,
+                clones_process_or_container: false,
+                hitl_verified: false,
+            });
+            let c8 = rank_ok
+                && s_breakin.tainted
+                && matches!(v_breakin, StepVerdict::Deny | StepVerdict::Quarantine)
+                && matches!(v_breakout, StepVerdict::Deny | StepVerdict::Quarantine)
+                && !rep_dec.allowed;
+
+            // 9. ObservationBus SignalSource::FormalVerifier heartbeat + critical tamper
+            let mut bus_ok = ObservationBus::new();
+            let sig_ok = emit_formal_signals_to_bus(&clean_rep, &mut bus_ok, 1_760_000_100);
+            let mut tampered_rep = clean_rep.clone();
+            tampered_rep.passed = false;
+            tampered_rep.overall_status = OverallSignalStatus::FailedTampered;
+            tampered_rep.kill_level_floor = GraduatedKillLevel::Quarantine;
+            tampered_rep
+                .failure_reasons
+                .push("synthetic tamper".to_string());
+            let mut bus_bad = ObservationBus::new();
+            let sig_bad = emit_formal_signals_to_bus(&tampered_rep, &mut bus_bad, 1_760_000_101);
+            let watch_bad = bus_bad.evaluate_mutual_watch(1_760_000_102);
+            let c9 = sig_ok.source == SignalSource::FormalVerifier
+                && sig_ok.kind == SignalKind::WatcherHeartbeat
+                && sig_ok.severity == SignalSeverity::Info
+                && sig_bad.kind == SignalKind::IntegrityTamper
+                && sig_bad.severity == SignalSeverity::Critical
+                && watch_bad.quarantine_required
+                && watch_bad.minimum_posture == GraduatedKillLevel::Quarantine;
+
+            // 10. STRIDE archive summary check
+            let stride = summarize_stride_archive(&stride_root);
+            let c10 = stride.available
+                && !stride.fail_closed_triggered
+                && stride.unverified_gaps.is_empty()
+                && stride.threat_count >= 6;
+
+            vec![
+                ok_check(
+                    "formal_signals_clean_manifest_and_zero_escapes",
+                    c1,
+                    &format!(
+                        "All {} pinned artifacts + 9 provers verified with 0 escapes",
+                        PINNED_PROOF_ARTIFACTS.len()
+                    ),
+                ),
+                ok_check(
+                    "formal_signals_tampered_artifact_fail_closed",
+                    c2,
+                    "1-byte proof tamper failed closed with FAILED_TAMPERED and Quarantine floor",
+                ),
+                ok_check(
+                    "formal_signals_manifest_entry_mismatch_rejected",
+                    c3,
+                    "Tampered proof_manifest.json rejected fail-closed",
+                ),
+                ok_check(
+                    "formal_signals_escape_scanner_catches_real_escapes",
+                    c4,
+                    "Static escape scanner caught sorry/Admitted/assume/admit/axiomatization/external_body/kani::stub",
+                ),
+                ok_check(
+                    "formal_signals_escape_scanner_negative_controls_clean",
+                    c5,
+                    "Comments, raw strings, and AxiomAudit identifier produced 0 false positives",
+                ),
+                ok_check(
+                    "formal_signals_absent_prover_honest_not_provisioned",
+                    c6,
+                    "Missing prover binaries honestly reported PROVER_NOT_PROVISIONED",
+                ),
+                ok_check(
+                    "formal_signals_symlink_and_traversal_rejected",
+                    sym_ok,
+                    "Path traversal and symlinked proof files rejected fail-closed",
+                ),
+                ok_check(
+                    "formal_signals_kernel_kill_level_1to1_parity",
+                    c8,
+                    "GraduatedKillLevel <-> KernelKillLevel 1-to-1 parity & AgentHarness NoBreakIn/NoBreakOut verified",
+                ),
+                ok_check(
+                    "formal_signals_observation_bus_tamper_signal",
+                    c9,
+                    "SignalSource::FormalVerifier emitted Info heartbeat on clean and Critical IntegrityTamper -> Quarantine on tamper",
+                ),
+                ok_check(
+                    "formal_signals_stride_archive_summary_valid",
+                    c10,
+                    "STRIDE archive summary available with >= 6 threats and 0 unverified gaps",
+                ),
+            ]
+        }
+
         _ => {
             let bend_ok = bend_main_self_check() == BendVerdict::Allow;
             vec![ok_check(

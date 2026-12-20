@@ -7,6 +7,7 @@
 //! - Mandatory auto-protected workspace paths that must never be modified or unlinked inside
 //!   writable workspaces (`.git/hooks`, `.git/config`, `.bashrc`, `.mcp.json`, `.vscode`, `.claude/commands`).
 
+use agent_octopus_containment_kernel::{validate_sandbox_path, PathVerdict};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -101,7 +102,52 @@ pub type SensitiveSystemStoreKind = SensitiveCredentialStoreKind;
 pub struct SensitiveSystemPathGuard;
 
 pub fn is_sensitive_credential_store(path: &str) -> bool {
-    classify_sensitive_system_path(path).is_some()
+    validate_sandbox_path(path.as_bytes(), false, false) == PathVerdict::DenySensitiveCredential
+        || classify_sensitive_system_path(path).is_some()
+}
+
+/// Canonical fail-closed sandbox path validation backed by
+/// `agent_octopus_containment_kernel::validate_sandbox_path` first,
+/// enriched with detailed `SensitiveCredentialStoreKind` / `MandatoryWriteDenyKind` diagnostics.
+pub fn validate_confined_sandbox_path(
+    raw_path: &str,
+    require_relative: bool,
+    is_write: bool,
+) -> Result<(), String> {
+    let verdict = validate_sandbox_path(raw_path.as_bytes(), require_relative, is_write);
+    if verdict != PathVerdict::AllowRelativeConfined {
+        let diag = if let Some(kind) = classify_sensitive_system_path(raw_path) {
+            format!(" ({})", kind.description())
+        } else if is_write {
+            if let Some(kind) = classify_mandatory_write_deny_path(raw_path) {
+                format!(" ({})", kind.description())
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "KERNEL_SANDBOX_PATH_DENIED [{verdict:?}] for '{raw_path}'{diag}"
+        ));
+    }
+    if let Some(kind) = classify_sensitive_system_path(raw_path) {
+        return Err(format!(
+            "SensitiveSystemPathGuard denied '{}': {}",
+            raw_path,
+            kind.description()
+        ));
+    }
+    if is_write {
+        if let Some(kind) = classify_mandatory_write_deny_path(raw_path) {
+            return Err(format!(
+                "MandatoryWriteDenyGuard denied write to '{}': {}",
+                raw_path,
+                kind.description()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes and canonicalizes a path for security inspection.
@@ -239,10 +285,18 @@ pub fn normalize_path_for_inspection(raw: &str) -> String {
 }
 
 /// Classifies whether a path points to a sensitive credential store.
+///
+/// Calls `agent_octopus_containment_kernel::validate_sandbox_path` first and enriches
+/// with detailed `SensitiveCredentialStoreKind` diagnostics.
 pub fn classify_sensitive_system_path(raw_path: &str) -> Option<SensitiveCredentialStoreKind> {
+    let kernel_verdict = validate_sandbox_path(raw_path.trim().as_bytes(), false, false);
     let norm = normalize_path_for_inspection(raw_path);
     if norm.is_empty() {
-        return None;
+        return if kernel_verdict == PathVerdict::DenySensitiveCredential {
+            Some(SensitiveCredentialStoreKind::DeveloperCliTokenStore)
+        } else {
+            None
+        };
     }
 
     let stripped = norm.strip_prefix('/').unwrap_or(&norm);
@@ -323,6 +377,10 @@ pub fn classify_sensitive_system_path(raw_path: &str) -> Option<SensitiveCredent
         if let Some(extended) = classify_extended_credential_segments(&segments) {
             return Some(extended);
         }
+    }
+
+    if kernel_verdict == PathVerdict::DenySensitiveCredential {
+        return Some(SensitiveCredentialStoreKind::DeveloperCliTokenStore);
     }
 
     None

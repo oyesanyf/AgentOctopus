@@ -18,6 +18,15 @@
 use crate::core::circuit_breaker::KillSwitch;
 use crate::security::log_sanitizer::LogSanitizer;
 use crate::security::math_defense::ContainmentAction;
+use agent_octopus_containment_kernel::{
+    effective_subject_level as kernel_effective_subject_level,
+    escalate_lattice_level as kernel_escalate_lattice_level,
+    kill_level_from_rank as kernel_kill_level_from_rank, kill_level_rank as kernel_kill_level_rank,
+    project_containment_action as kernel_project_containment_action,
+    project_enforcement_flags as kernel_project_enforcement_flags,
+    select_eviction_slot as kernel_select_eviction_slot, tighten_level as kernel_tighten_level,
+    KernelContainmentAction, KillLevel as KernelKillLevel, SessionSlotMeta,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -74,85 +83,82 @@ impl GraduatedKillLevel {
         Self::Quarantine,
     ];
 
-    /// Numeric rank in `0..=5`.
+    #[inline]
+    #[must_use]
+    pub const fn to_kernel_level(self) -> KernelKillLevel {
+        match self {
+            Self::Normal => KernelKillLevel::Normal,
+            Self::Protect => KernelKillLevel::Protect,
+            Self::Throttle => KernelKillLevel::Throttle,
+            Self::Tarpit => KernelKillLevel::Tarpit,
+            Self::Decoy => KernelKillLevel::Decoy,
+            Self::Quarantine => KernelKillLevel::Quarantine,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_kernel_level(level: KernelKillLevel) -> Self {
+        match level {
+            KernelKillLevel::Normal => Self::Normal,
+            KernelKillLevel::Protect => Self::Protect,
+            KernelKillLevel::Throttle => Self::Throttle,
+            KernelKillLevel::Tarpit => Self::Tarpit,
+            KernelKillLevel::Decoy => Self::Decoy,
+            KernelKillLevel::Quarantine => Self::Quarantine,
+        }
+    }
+
+    /// Numeric rank in `0..=5` (delegated to `agent_octopus_containment_kernel`).
     #[must_use]
     pub const fn rank(self) -> u8 {
-        self as u8
+        kernel_kill_level_rank(self.to_kernel_level())
     }
 
-    /// Reconstructs a `GraduatedKillLevel` from its rank in `0..=5`.
+    /// Reconstructs a `GraduatedKillLevel` from its rank in `0..=5`
+    /// (delegated to `agent_octopus_containment_kernel`).
     #[must_use]
     pub const fn from_rank(rank: u8) -> Option<Self> {
-        match rank {
-            0 => Some(Self::Normal),
-            1 => Some(Self::Protect),
-            2 => Some(Self::Throttle),
-            3 => Some(Self::Tarpit),
-            4 => Some(Self::Decoy),
-            5 => Some(Self::Quarantine),
-            _ => None,
+        match kernel_kill_level_from_rank(rank) {
+            Some(k) => Some(Self::from_kernel_level(k)),
+            None => None,
         }
     }
 
-    /// Monotonic lattice join (`max`): `a <= a.tighten(b)` and `b <= a.tighten(b)`.
+    /// Monotonic lattice join (`max`): `a <= a.tighten(b)` and `b <= a.tighten(b)`
+    /// (delegated to `agent_octopus_containment_kernel`).
     #[must_use]
     pub const fn tighten(self, other: Self) -> Self {
-        if self.rank() >= other.rank() {
-            self
-        } else {
-            other
-        }
+        Self::from_kernel_level(kernel_tighten_level(
+            self.to_kernel_level(),
+            other.to_kernel_level(),
+        ))
     }
 
-    /// Strictly monotone one-way projection onto `ContainmentAction`.
+    /// Strictly monotone one-way projection onto `ContainmentAction`
+    /// (delegated to `agent_octopus_containment_kernel::project_containment_action`).
     ///
     /// Preserves order across all pairs: `a <= b => a.to_containment_action() <= b.to_containment_action()`.
     #[must_use]
     pub const fn to_containment_action(&self) -> ContainmentAction {
-        match self {
-            Self::Normal => ContainmentAction::Allow,
-            Self::Protect => ContainmentAction::Slowdown,
-            Self::Throttle => ContainmentAction::RateLimit,
-            Self::Tarpit => ContainmentAction::Tarpit,
-            Self::Decoy => ContainmentAction::Tarpit,
-            Self::Quarantine => ContainmentAction::Disconnect,
+        match kernel_project_containment_action(self.to_kernel_level()) {
+            KernelContainmentAction::Allow => ContainmentAction::Allow,
+            KernelContainmentAction::Slowdown => ContainmentAction::Slowdown,
+            KernelContainmentAction::RateLimit => ContainmentAction::RateLimit,
+            KernelContainmentAction::Tarpit => ContainmentAction::Tarpit,
+            KernelContainmentAction::Disconnect => ContainmentAction::Disconnect,
         }
     }
 
-    /// Returns the orthogonal enforcement flags for this level.
+    /// Returns the orthogonal enforcement flags for this level
+    /// (delegated to `agent_octopus_containment_kernel::project_enforcement_flags`).
     #[must_use]
     pub const fn enforcement_flags(&self) -> GraduatedEnforcementFlags {
-        match self {
-            Self::Normal => GraduatedEnforcementFlags {
-                tarpit_active: false,
-                decoy_active: false,
-                anti_oracle_active: false,
-            },
-            Self::Protect => GraduatedEnforcementFlags {
-                tarpit_active: false,
-                decoy_active: false,
-                anti_oracle_active: true,
-            },
-            Self::Throttle => GraduatedEnforcementFlags {
-                tarpit_active: false,
-                decoy_active: false,
-                anti_oracle_active: true,
-            },
-            Self::Tarpit => GraduatedEnforcementFlags {
-                tarpit_active: true,
-                decoy_active: false,
-                anti_oracle_active: true,
-            },
-            Self::Decoy => GraduatedEnforcementFlags {
-                tarpit_active: true,
-                decoy_active: true,
-                anti_oracle_active: true,
-            },
-            Self::Quarantine => GraduatedEnforcementFlags {
-                tarpit_active: true,
-                decoy_active: true,
-                anti_oracle_active: true,
-            },
+        let flags = kernel_project_enforcement_flags(self.to_kernel_level());
+        GraduatedEnforcementFlags {
+            tarpit_active: flags.tarpit_active,
+            decoy_active: flags.decoy_active,
+            anti_oracle_active: flags.anti_oracle_active,
         }
     }
 
@@ -179,6 +185,32 @@ impl GraduatedKillLevel {
 impl fmt::Display for GraduatedKillLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl From<GraduatedKillLevel> for agent_octopus_containment_kernel::KillLevel {
+    fn from(level: GraduatedKillLevel) -> Self {
+        match level {
+            GraduatedKillLevel::Normal => Self::Normal,
+            GraduatedKillLevel::Protect => Self::Protect,
+            GraduatedKillLevel::Throttle => Self::Throttle,
+            GraduatedKillLevel::Tarpit => Self::Tarpit,
+            GraduatedKillLevel::Decoy => Self::Decoy,
+            GraduatedKillLevel::Quarantine => Self::Quarantine,
+        }
+    }
+}
+
+impl From<agent_octopus_containment_kernel::KillLevel> for GraduatedKillLevel {
+    fn from(level: agent_octopus_containment_kernel::KillLevel) -> Self {
+        match level {
+            agent_octopus_containment_kernel::KillLevel::Normal => Self::Normal,
+            agent_octopus_containment_kernel::KillLevel::Protect => Self::Protect,
+            agent_octopus_containment_kernel::KillLevel::Throttle => Self::Throttle,
+            agent_octopus_containment_kernel::KillLevel::Tarpit => Self::Tarpit,
+            agent_octopus_containment_kernel::KillLevel::Decoy => Self::Decoy,
+            agent_octopus_containment_kernel::KillLevel::Quarantine => Self::Quarantine,
+        }
     }
 }
 
@@ -291,7 +323,8 @@ impl GraduatedKillSwitch {
         &self.history
     }
 
-    /// Monotonically tightens the containment level for this subject.
+    /// Monotonically tightens the containment level for this subject
+    /// (delegated to `agent_octopus_containment_kernel::escalate_lattice_level`).
     ///
     /// Never downgrades. When `Quarantine` is reached, trips the isolated `scoped_killswitch`.
     pub fn escalate(
@@ -301,9 +334,15 @@ impl GraduatedKillSwitch {
         now_secs: u64,
     ) -> GraduatedKillLevel {
         let prev = self.level();
-        let next = prev.tighten(proposed);
+        let (next_k, next_epoch, _changed) = kernel_escalate_lattice_level(
+            prev.to_kernel_level(),
+            proposed.to_kernel_level(),
+            self.epoch,
+        );
+        let next = GraduatedKillLevel::from_kernel_level(next_k);
         let sanitized_reason = LogSanitizer::sanitize_text(reason);
         self.level = next;
+        self.epoch = next_epoch;
         self.last_updated_secs = now_secs;
         if !sanitized_reason.is_empty() {
             self.last_reason = sanitized_reason.clone();
@@ -426,7 +465,10 @@ impl ScopedKillSwitchRegistry {
             .get(subject_id.trim())
             .map(GraduatedKillSwitch::level)
             .unwrap_or(GraduatedKillLevel::Normal);
-        host.tighten(subj)
+        GraduatedKillLevel::from_kernel_level(kernel_effective_subject_level(
+            host.to_kernel_level(),
+            subj.to_kernel_level(),
+        ))
     }
 
     /// Returns immutable access to a subject's isolated `GraduatedKillSwitch`.
@@ -447,25 +489,26 @@ impl ScopedKillSwitchRegistry {
     }
 
     fn evict_lru_normal_session(&mut self) -> bool {
-        let victim = self
-            .sessions
-            .iter()
-            .filter(|(_, sw)| sw.level() == GraduatedKillLevel::Normal && !sw.is_quarantined())
-            .min_by_key(|(id, _)| {
-                (
-                    self.last_access_tick.get(*id).copied().unwrap_or(0),
-                    (*id).clone(),
-                )
-            })
-            .map(|(id, _)| id.clone());
-
-        if let Some(key) = victim {
-            self.sessions.remove(&key);
-            self.last_access_tick.remove(&key);
-            true
-        } else {
-            false
+        let mut keys: Vec<String> = Vec::with_capacity(self.sessions.len());
+        let mut slots: Vec<SessionSlotMeta> = Vec::with_capacity(self.sessions.len());
+        for (id, sw) in &self.sessions {
+            keys.push(id.clone());
+            slots.push(SessionSlotMeta {
+                active: true,
+                level: sw.level().to_kernel_level(),
+                quarantined: sw.is_quarantined(),
+                last_tick: self.last_access_tick.get(id).copied().unwrap_or(0),
+            });
         }
+
+        if let Some(idx) = kernel_select_eviction_slot(&slots) {
+            if let Some(key) = keys.get(idx) {
+                self.sessions.remove(key);
+                self.last_access_tick.remove(key);
+                return true;
+            }
+        }
+        false
     }
 
     /// Escalates `subject_id` monotonically without affecting any other subject.
@@ -501,7 +544,12 @@ impl ScopedKillSwitchRegistry {
             .get_mut(clean_id)
             .ok_or_else(|| "SCOPED_REGISTRY_INTERNAL_ERROR".to_string())?;
         let subj_lvl = sw.escalate(proposed, reason, now_secs);
-        Ok(self.host_integrity_level().tighten(subj_lvl))
+        Ok(GraduatedKillLevel::from_kernel_level(
+            kernel_effective_subject_level(
+                self.host_integrity_level().to_kernel_level(),
+                subj_lvl.to_kernel_level(),
+            ),
+        ))
     }
 
     /// Registers or refreshes a benign subject session in the registry while respecting
@@ -554,7 +602,12 @@ impl ScopedKillSwitchRegistry {
     /// Escalates `host_integrity_level` strictly for verified `IntegrityTamper` or
     /// `SentinelSupervisor` lockdown events. Uses an isolated `KillSwitch` instance.
     pub fn escalate_host_integrity(&mut self, proposed: GraduatedKillLevel, reason: &str) {
-        let next = self.host_integrity_level().tighten(proposed);
+        let (next_k, _, _) = kernel_escalate_lattice_level(
+            self.host_integrity_level().to_kernel_level(),
+            proposed.to_kernel_level(),
+            0,
+        );
+        let next = GraduatedKillLevel::from_kernel_level(next_k);
         self.host_integrity_level = next;
         let sanitized = LogSanitizer::sanitize_text(reason);
         if !sanitized.is_empty() {
@@ -772,6 +825,22 @@ impl DecoyResponse {
             inert_payload,
             executes_untrusted: false,
             leaks_real_state: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod kernel_parity_tests {
+    use super::GraduatedKillLevel;
+    use agent_octopus_containment_kernel::{kill_level_rank, KillLevel};
+
+    #[test]
+    fn graduated_kill_level_and_kernel_rank_parity() {
+        for lvl in GraduatedKillLevel::ALL {
+            let k: KillLevel = lvl.into();
+            assert_eq!(lvl.rank(), kill_level_rank(k));
+            let back: GraduatedKillLevel = k.into();
+            assert_eq!(back, lvl);
         }
     }
 }

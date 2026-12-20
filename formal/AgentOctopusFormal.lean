@@ -16,3 +16,5 @@ import AgentOctopusFormal.CounterSwarmMathDefense
 import AgentOctopusFormal.AdaptiveWatchDefense
 import AgentOctopusFormal.RecursiveSelfDefense
 import AgentOctopusFormal.NoBreachNoBreakout
+import AgentOctopusFormal.AeneasContainment
+import AgentOctopusFormal.NoBreakInNoBreakOutSignals

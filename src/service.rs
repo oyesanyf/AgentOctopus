@@ -1496,6 +1496,88 @@ pub fn default_service_manager() -> Box<dyn NativeServiceManager> {
     }
 }
 
+/// Invokes `ShellExecuteExW("runas")` on `current_exe()` with `params` and waits for completion.
+#[cfg(target_os = "windows")]
+fn run_elevated_service_cli(params: &str) -> Result<(), ServiceError> {
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut core::ffi::c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut core::ffi::c_void,
+        lp_id_list: *mut core::ffi::c_void,
+        lp_class: *const u16,
+        hkey_class: *mut core::ffi::c_void,
+        dw_hot_key: u32,
+        h_monitor_or_icon: *mut core::ffi::c_void,
+        h_process: *mut core::ffi::c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(pExecInfo: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(hHandle: *mut core::ffi::c_void, dwMilliseconds: u32) -> u32;
+        fn GetExitCodeProcess(hProcess: *mut core::ffi::c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+    }
+
+    let exe = std::env::current_exe().map_err(ServiceError::Io)?;
+    let exe_w = to_wide(&exe.to_string_lossy());
+    let verb_w = to_wide("runas");
+    let params_w = to_wide(params);
+    let cwd_w = std::env::current_dir()
+        .ok()
+        .map(|d| to_wide(&d.to_string_lossy()));
+
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: 0x0000_0040, // SEE_MASK_NOCLOSEPROCESS
+        hwnd: std::ptr::null_mut(),
+        lp_verb: verb_w.as_ptr(),
+        lp_file: exe_w.as_ptr(),
+        lp_parameters: params_w.as_ptr(),
+        lp_directory: cwd_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        n_show: 0, // SW_HIDE
+        h_inst_app: std::ptr::null_mut(),
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: std::ptr::null_mut(),
+        dw_hot_key: 0,
+        h_monitor_or_icon: std::ptr::null_mut(),
+        h_process: std::ptr::null_mut(),
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 || sei.h_process.is_null() {
+        return Err(ServiceError::PermissionDenied(
+            "Windows UAC elevation was cancelled or denied".to_string(),
+        ));
+    }
+
+    unsafe {
+        let _ = WaitForSingleObject(sei.h_process, u32::MAX);
+        let mut exit_code: u32 = 1;
+        let _ = GetExitCodeProcess(sei.h_process, &mut exit_code);
+        let _ = CloseHandle(sei.h_process);
+        if exit_code != 0 {
+            return Err(ServiceError::DaemonError(format!(
+                "Elevated service command '{}' exited with code {}",
+                params, exit_code
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Unified CLI handler for `--service <action>` and `service <action>` commands.
 pub fn handle_service_cli(action: &str) -> Result<(), ServiceError> {
     let mgr = default_service_manager();
@@ -1515,7 +1597,201 @@ pub fn handle_service_cli(action: &str) -> Result<(), ServiceError> {
         config
     };
 
-    match action.to_ascii_lowercase().as_str() {
+    let action_trimmed = action.trim();
+    let action_lower = action_trimmed.to_ascii_lowercase();
+    if action_lower == "install-guard" || action_lower.starts_with("install-guard:") {
+        #[cfg(target_os = "windows")]
+        {
+            use crate::security::guard_service::{
+                current_process_user_sid, guard_hmac_key_path, is_valid_win32_sid_str,
+                provision_guard_hmac_key, GUARD_SERVICE_NAME,
+            };
+            use crate::security::host_network_isolation::is_current_process_elevated;
+
+            let passed_sid = action_trimmed
+                .split_once(':')
+                .map(|(_, s)| s.trim().to_string())
+                .filter(|s| is_valid_win32_sid_str(s));
+            let user_sid = passed_sid.or_else(current_process_user_sid);
+
+            if !is_current_process_elevated() {
+                let param = match user_sid {
+                    Some(ref sid) => format!("service install-guard:{sid}"),
+                    None => "service install-guard".to_string(),
+                };
+                println!("Requesting UAC elevation to install '{GUARD_SERVICE_NAME}'...");
+                run_elevated_service_cli(&param)?;
+                println!("Guard service '{GUARD_SERVICE_NAME}' installed and started.");
+                return Ok(());
+            }
+
+            let src_exe = current_exe
+                .parent()
+                .map(|p| p.join("octopus-guard-svc.exe"))
+                .unwrap_or_else(|| PathBuf::from("octopus-guard-svc.exe"));
+            let src_meta = std::fs::symlink_metadata(&src_exe).map_err(|_| {
+                ServiceError::InstallFailed(
+                    GUARD_SERVICE_NAME.to_string(),
+                    format!("Missing guard service binary at '{}'", src_exe.display()),
+                )
+            })?;
+            if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                return Err(ServiceError::InstallFailed(
+                    GUARD_SERVICE_NAME.to_string(),
+                    format!(
+                        "Refusing symlink or non-regular guard service binary at '{}'",
+                        src_exe.display()
+                    ),
+                ));
+            }
+
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+            let agent_pf_dir = PathBuf::from(&program_files).join("AgentOctopus");
+            let hardened_dir = agent_pf_dir.join("GuardSvc");
+            let hardened_exe = hardened_dir.join("octopus-guard-svc.exe");
+
+            // Stop & remove any pre-existing guard registration first so an older
+            // user-writable binPath is replaced and the target exe isn't file-locked.
+            if let Ok(st) = mgr.service_status(GUARD_SERVICE_NAME) {
+                if st.is_installed {
+                    let _ = mgr.stop_service(GUARD_SERVICE_NAME);
+                    let _ = mgr.uninstall_service(GUARD_SERVICE_NAME);
+                }
+            }
+
+            std::fs::create_dir_all(&hardened_dir).map_err(|e| {
+                ServiceError::InstallFailed(
+                    GUARD_SERVICE_NAME.to_string(),
+                    format!(
+                        "Failed creating hardened guard dir '{}': {}",
+                        hardened_dir.display(),
+                        e
+                    ),
+                )
+            })?;
+            crate::security::guard_service::apply_hardened_program_files_guard_acl(
+                &hardened_dir,
+                true,
+            )
+            .map_err(|e| ServiceError::InstallFailed(GUARD_SERVICE_NAME.to_string(), e))?;
+
+            if let Ok(dest_meta) = std::fs::symlink_metadata(&hardened_exe) {
+                if dest_meta.file_type().is_symlink() {
+                    return Err(ServiceError::InstallFailed(
+                        GUARD_SERVICE_NAME.to_string(),
+                        format!(
+                            "Refusing to overwrite symlink at '{}'",
+                            hardened_exe.display()
+                        ),
+                    ));
+                }
+            }
+            std::fs::copy(&src_exe, &hardened_exe).map_err(|e| {
+                ServiceError::InstallFailed(
+                    GUARD_SERVICE_NAME.to_string(),
+                    format!(
+                        "Failed staging guard binary to '{}': {}",
+                        hardened_exe.display(),
+                        e
+                    ),
+                )
+            })?;
+            crate::security::guard_service::apply_hardened_program_files_guard_acl(
+                &hardened_exe,
+                false,
+            )
+            .map_err(|e| ServiceError::InstallFailed(GUARD_SERVICE_NAME.to_string(), e))?;
+
+            provision_guard_hmac_key(&guard_hmac_key_path(), user_sid.as_deref())
+                .map_err(|e| ServiceError::InstallFailed(GUARD_SERVICE_NAME.to_string(), e))?;
+
+            let guard_cfg = ServiceConfig::new(GUARD_SERVICE_NAME, &hardened_exe)
+                .with_display_name("Agent Octopus Elevated Guard Service (ETW/WFP)")
+                .with_description(
+                    "Optional SYSTEM guard service providing Windows ETW, WFP read-back, and AppContainer loopback exemptions",
+                )
+                .with_working_dir(&hardened_dir)
+                .with_auto_start(true);
+            match mgr.install_service(&guard_cfg) {
+                Ok(()) => {}
+                Err(ServiceError::AlreadyInstalled(_)) => {
+                    let _ = mgr.stop_service(GUARD_SERVICE_NAME);
+                    mgr.uninstall_service(GUARD_SERVICE_NAME)?;
+                    mgr.install_service(&guard_cfg)?;
+                }
+                Err(e) => return Err(e),
+            }
+            mgr.start_service(GUARD_SERVICE_NAME)?;
+            println!(
+                "Guard service '{GUARD_SERVICE_NAME}' installed at '{}' and running.",
+                hardened_exe.display()
+            );
+            return Ok(());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err(ServiceError::DaemonError(
+                "install-guard is only supported on Windows".to_string(),
+            ));
+        }
+    }
+
+    if action_lower == "uninstall-guard" {
+        #[cfg(target_os = "windows")]
+        {
+            use crate::security::guard_service::GUARD_SERVICE_NAME;
+            use crate::security::host_network_isolation::is_current_process_elevated;
+
+            if !is_current_process_elevated() {
+                println!("Requesting UAC elevation to uninstall '{GUARD_SERVICE_NAME}'...");
+                run_elevated_service_cli("service uninstall-guard")?;
+                println!("Guard service '{GUARD_SERVICE_NAME}' uninstalled.");
+                return Ok(());
+            }
+            match mgr.uninstall_service(GUARD_SERVICE_NAME) {
+                Ok(()) | Err(ServiceError::NotFound(_)) => {
+                    let program_files = std::env::var("ProgramFiles")
+                        .unwrap_or_else(|_| r"C:\Program Files".to_string());
+                    let agent_pf_dir = PathBuf::from(&program_files).join("AgentOctopus");
+                    let hardened_dir = agent_pf_dir.join("GuardSvc");
+                    let hardened_exe = hardened_dir.join("octopus-guard-svc.exe");
+                    let _ = std::fs::remove_file(&hardened_exe);
+                    let _ = std::fs::remove_dir(&hardened_dir);
+                    let _ = std::fs::remove_dir(&agent_pf_dir);
+                    println!("Guard service '{GUARD_SERVICE_NAME}' uninstalled.");
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err(ServiceError::DaemonError(
+                "uninstall-guard is only supported on Windows".to_string(),
+            ));
+        }
+    }
+
+    if action_lower == "guard-status" {
+        use crate::security::guard_service::{probe_guard_service_readback, GUARD_SERVICE_NAME};
+        let scm_status = mgr
+            .service_status(GUARD_SERVICE_NAME)
+            .unwrap_or_else(|_| ServiceStatus::not_installed(GUARD_SERVICE_NAME));
+        let readback = probe_guard_service_readback();
+        let payload = serde_json::json!({
+            "supported_os": cfg!(target_os = "windows"),
+            "scm": scm_status,
+            "readback": readback,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    match action_lower.as_str() {
         "install" => {
             println!("⚙️  Installing native OS service '{}'...", SERVICE_NAME);
             match mgr.install_service(&config) {
@@ -1610,7 +1886,7 @@ pub fn handle_service_cli(action: &str) -> Result<(), ServiceError> {
         }
         unknown => {
             let msg = format!(
-                "Unknown service action '{}'. Valid actions: install, delete, uninstall, start, stop, restart, status, run",
+                "Unknown service action '{}'. Valid actions: install, delete, uninstall, start, stop, restart, status, run, install-guard, uninstall-guard, guard-status",
                 unknown
             );
             eprintln!("❌ {}", msg);

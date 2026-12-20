@@ -1382,6 +1382,8 @@ async fn test_challenge_inbound_mesh_token_verification_adversarial_matrix() {
         record_hash: "b".repeat(64),
         issued_at: now - 60,
         expires_at: now - 30,
+        alg: "HS256".to_string(),
+        kid: None,
         signature: "c".repeat(64),
     };
     let res_expired_seal = engine

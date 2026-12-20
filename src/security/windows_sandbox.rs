@@ -163,6 +163,63 @@ pub mod win32 {
             pDacl: *mut *mut c_void,
             lpbDaclDefaulted: *mut BOOL,
         ) -> BOOL;
+        pub fn SetEntriesInAclW(
+            cCountOfExplicitEntries: u32,
+            pListOfExplicitEntries: *const EXPLICIT_ACCESS_W,
+            OldAcl: *mut c_void,
+            NewAcl: *mut *mut c_void,
+        ) -> DWORD;
+        pub fn GetAclInformation(
+            pAcl: *const c_void,
+            pAclInformation: *mut c_void,
+            nAclInformationLength: DWORD,
+            dwAclInformationClass: u32,
+        ) -> BOOL;
+        pub fn GetAce(pAcl: *const c_void, dwAceIndex: DWORD, pAce: *mut *mut c_void) -> BOOL;
+        pub fn InitializeAcl(pAcl: *mut c_void, nAclLength: DWORD, dwAclRevision: DWORD) -> BOOL;
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct TRUSTEE_W {
+        pub pMultipleTrustee: *mut c_void,
+        pub MultipleTrusteeOperation: i32,
+        pub TrusteeForm: i32,
+        pub TrusteeType: i32,
+        pub ptstrName: *mut u16,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct EXPLICIT_ACCESS_W {
+        pub grfAccessPermissions: DWORD,
+        pub grfAccessMode: i32,
+        pub grfInheritance: DWORD,
+        pub Trustee: TRUSTEE_W,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct ACL_SIZE_INFORMATION {
+        pub AceCount: DWORD,
+        pub AclBytesInUse: DWORD,
+        pub AclBytesFree: DWORD,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct ACE_HEADER {
+        pub AceType: u8,
+        pub AceFlags: u8,
+        pub AceSize: u16,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct ACCESS_ACE {
+        pub Header: ACE_HEADER,
+        pub Mask: DWORD,
+        pub SidStart: DWORD,
     }
 
     #[link(name = "kernel32")]
@@ -701,51 +758,379 @@ impl Drop for Win32NamedMutexGuard {
 }
 
 #[cfg(windows)]
-fn run_icacls_output_locked(
+fn inspect_dacl_aces_native(
     _acl_lock: &Win32NamedMutexGuard,
     path: &std::path::Path,
-    extra_args: &[&str],
-) -> Result<std::process::Output, OctopusSecurityError> {
-    std::process::Command::new("icacls")
-        .arg(path)
-        .args(extra_args)
-        .output()
-        .map_err(|e| {
-            OctopusSecurityError::IsolationViolation(format!(
-                "FAIL-CLOSED: failed to invoke icacls on '{}': {}",
-                path.display(),
-                e
-            ))
-        })
+) -> Option<(bool, Vec<String>)> {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const INHERITED_ACE_FLAG: u8 = 0x10;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+    use std::os::windows::ffi::OsStrExt;
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut p_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        win32::GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut p_dacl,
+            std::ptr::null_mut(),
+            &mut p_sd,
+        )
+    };
+    if rc != 0 || p_sd.is_null() {
+        return None;
+    }
+    if p_dacl.is_null() {
+        unsafe { win32::LocalFree(p_sd) };
+        return Some((false, Vec::new()));
+    }
+
+    let mut size_info = win32::ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    let ok = unsafe {
+        win32::GetAclInformation(
+            p_dacl,
+            &mut size_info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<win32::ACL_SIZE_INFORMATION>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        )
+    };
+    if ok == 0 {
+        unsafe { win32::LocalFree(p_sd) };
+        return None;
+    }
+
+    let mut only_inherited = size_info.AceCount > 0;
+    let mut sids = Vec::with_capacity(size_info.AceCount as usize);
+    for idx in 0..size_info.AceCount {
+        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { win32::GetAce(p_dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        let hdr = unsafe { &*(ace_ptr as *const win32::ACE_HEADER) };
+        if (hdr.AceFlags & INHERITED_ACE_FLAG) == 0 {
+            only_inherited = false;
+        }
+        if hdr.AceType == ACCESS_ALLOWED_ACE_TYPE || hdr.AceType == ACCESS_DENIED_ACE_TYPE {
+            let ace = unsafe { &*(ace_ptr as *const win32::ACCESS_ACE) };
+            let sid_ptr = (&ace.SidStart as *const u32) as win32::PSID;
+            let mut str_ptr: win32::PWSTR = std::ptr::null_mut();
+            if unsafe { win32::ConvertSidToStringSidW(sid_ptr, &mut str_ptr) } != 0
+                && !str_ptr.is_null()
+            {
+                let s = unsafe { pwstr_to_string(str_ptr) };
+                unsafe { win32::LocalFree(str_ptr as *mut std::ffi::c_void) };
+                sids.push(s.to_ascii_lowercase());
+            }
+        }
+    }
+    unsafe { win32::LocalFree(p_sd) };
+    Some((only_inherited, sids))
 }
 
 #[cfg(windows)]
 fn has_only_inherited_aces_locked(acl_lock: &Win32NamedMutexGuard, path: &std::path::Path) -> bool {
-    let Ok(out) = run_icacls_output_locked(acl_lock, path, &[]) else {
-        return false;
-    };
-    if !out.status.success() {
+    inspect_dacl_aces_native(acl_lock, path)
+        .map(|(only_inh, _)| only_inh)
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn reset_acl_inheritance_native(
+    _acl_lock: &Win32NamedMutexGuard,
+    target: &std::path::Path,
+) -> bool {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    const ACL_REVISION: u32 = 2;
+
+    let mut empty_acl = [0u8; 8];
+    if unsafe {
+        win32::InitializeAcl(
+            empty_acl.as_mut_ptr() as *mut std::ffi::c_void,
+            8,
+            ACL_REVISION,
+        )
+    } == 0
+    {
         return false;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut saw_ace = false;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Successfully processed") {
-            continue;
-        }
-        // Lines with ACEs contain `:(...)` (e.g., `NT AUTHORITY\SYSTEM:(I)(F)`).
-        if let Some(colon_idx) = trimmed.rfind(':') {
-            let perms = &trimmed[colon_idx + 1..];
-            if perms.starts_with('(') {
-                saw_ace = true;
-                if !perms.contains("(I)") {
-                    return false;
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide_path: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        win32::SetNamedSecurityInfoW(
+            wide_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            empty_acl.as_mut_ptr() as *mut std::ffi::c_void,
+            std::ptr::null_mut(),
+        )
+    };
+    rc == 0
+}
+
+#[cfg(windows)]
+fn enable_acl_inheritance_native(
+    _acl_lock: &Win32NamedMutexGuard,
+    target: &std::path::Path,
+) -> bool {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide_path: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut p_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc_get = unsafe {
+        win32::GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut p_dacl,
+            std::ptr::null_mut(),
+            &mut p_sd,
+        )
+    };
+    if rc_get != 0 || p_sd.is_null() {
+        return false;
+    }
+    let rc_set = unsafe {
+        win32::SetNamedSecurityInfoW(
+            wide_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            p_dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { win32::LocalFree(p_sd) };
+    rc_set == 0
+}
+
+#[cfg(windows)]
+fn break_acl_inheritance_native(
+    _acl_lock: &Win32NamedMutexGuard,
+    target: &std::path::Path,
+) -> bool {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const INHERITED_ACE_FLAG: u8 = 0x10;
+
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide_path: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut p_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc_get = unsafe {
+        win32::GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut p_dacl,
+            std::ptr::null_mut(),
+            &mut p_sd,
+        )
+    };
+    if rc_get != 0 || p_sd.is_null() {
+        return false;
+    }
+    let mut dacl_copy: Vec<u8> = Vec::new();
+    let target_dacl_ptr = if !p_dacl.is_null() {
+        let mut size_info = win32::ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        if unsafe {
+            win32::GetAclInformation(
+                p_dacl,
+                &mut size_info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<win32::ACL_SIZE_INFORMATION>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        } != 0
+            && size_info.AclBytesInUse >= 8
+        {
+            dacl_copy.resize(size_info.AclBytesInUse as usize, 0);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    p_dacl as *const u8,
+                    dacl_copy.as_mut_ptr(),
+                    size_info.AclBytesInUse as usize,
+                );
+            }
+            for idx in 0..size_info.AceCount {
+                let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                if unsafe {
+                    win32::GetAce(
+                        dacl_copy.as_mut_ptr() as *mut std::ffi::c_void,
+                        idx,
+                        &mut ace_ptr,
+                    )
+                } != 0
+                    && !ace_ptr.is_null()
+                {
+                    unsafe {
+                        let hdr = &mut *(ace_ptr as *mut win32::ACE_HEADER);
+                        hdr.AceFlags &= !INHERITED_ACE_FLAG;
+                    }
                 }
             }
+            dacl_copy.as_mut_ptr() as *mut std::ffi::c_void
+        } else {
+            p_dacl
         }
+    } else {
+        std::ptr::null_mut()
+    };
+
+    let rc_set = unsafe {
+        win32::SetNamedSecurityInfoW(
+            wide_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            target_dacl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { win32::LocalFree(p_sd) };
+    rc_set == 0
+}
+
+#[cfg(windows)]
+fn modify_sid_acl_native(
+    _acl_lock: &Win32NamedMutexGuard,
+    path: &std::path::Path,
+    sid_str: &str,
+    grant_mask_and_inherit: Option<(u32, u32)>,
+) -> Result<bool, OctopusSecurityError> {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const GRANT_ACCESS: i32 = 1;
+    const REVOKE_ACCESS: i32 = 4;
+    const TRUSTEE_IS_SID: i32 = 0;
+    const TRUSTEE_IS_USER: i32 = 1;
+
+    let clean_sid = sid_str.trim().trim_start_matches('*');
+    let wide_sid: Vec<u16> = clean_sid.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut target_psid: win32::PSID = std::ptr::null_mut();
+    if unsafe { win32::ConvertStringSidToSidW(wide_sid.as_ptr(), &mut target_psid) } == 0
+        || target_psid.is_null()
+    {
+        return Err(OctopusSecurityError::IsolationViolation(format!(
+            "FAIL-CLOSED: ConvertStringSidToSidW failed for SID '{}'",
+            clean_sid
+        )));
     }
-    saw_ace
+
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut p_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc_get = unsafe {
+        win32::GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut p_dacl,
+            std::ptr::null_mut(),
+            &mut p_sd,
+        )
+    };
+    if rc_get != 0 || p_sd.is_null() {
+        unsafe { win32::LocalFree(target_psid) };
+        return Ok(false);
+    }
+
+    let (access_mode, permissions, inheritance) = match grant_mask_and_inherit {
+        Some((mask, inh)) => (GRANT_ACCESS, mask, inh),
+        None => (REVOKE_ACCESS, 0, 0),
+    };
+
+    let ea = win32::EXPLICIT_ACCESS_W {
+        grfAccessPermissions: permissions,
+        grfAccessMode: access_mode,
+        grfInheritance: inheritance,
+        Trustee: win32::TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: target_psid as *mut u16,
+        },
+    };
+
+    let mut new_dacl: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc_entries = unsafe { win32::SetEntriesInAclW(1, &ea, p_dacl, &mut new_dacl) };
+    let ok = if rc_entries == 0 && !new_dacl.is_null() {
+        let rc_set = unsafe {
+            win32::SetNamedSecurityInfoW(
+                wide_path.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { win32::LocalFree(new_dacl) };
+        rc_set == 0
+    } else {
+        false
+    };
+
+    unsafe {
+        win32::LocalFree(p_sd);
+        win32::LocalFree(target_psid);
+    }
+    Ok(ok)
 }
 
 #[cfg(windows)]
@@ -972,7 +1357,7 @@ fn restore_target_pre_acl_locked(
     snap: &PreIsolationAclSnapshot,
 ) {
     if !snap.original_protected && snap.original_explicit_sddl_aces.is_empty() {
-        let _ = run_icacls_output_locked(acl_lock, target, &["/reset", "/Q"]);
+        let _ = reset_acl_inheritance_native(acl_lock, target);
         return;
     }
     if apply_sddl_dacl_locked(
@@ -984,53 +1369,20 @@ fn restore_target_pre_acl_locked(
         return;
     }
     if !snap.original_protected {
-        let _ = run_icacls_output_locked(acl_lock, target, &["/inheritance:e", "/Q"]);
+        let _ = enable_acl_inheritance_native(acl_lock, target);
     }
 }
 
 #[cfg(windows)]
-fn icacls_line_has_other_appcontainer_sid(
-    line: &str,
-    own_sid: &str,
-    own_container_name: Option<&str>,
-) -> bool {
+fn is_other_appcontainer_sid(sid_lower: &str, own_sid_lower: &str) -> bool {
     const PREFIX: &str = "s-1-15-2-";
-    const MONIKER_PREFIX: &str = "application package authority\\";
-    let own_lower = own_sid.to_ascii_lowercase();
-    let lower = line.to_ascii_lowercase();
-    if let Some(mpos) = lower.find(MONIKER_PREFIX) {
-        let after = &lower[mpos + MONIKER_PREFIX.len()..];
-        let moniker = after.split(':').next().unwrap_or(after).trim();
-        let is_own = own_container_name
-            .map(|name| moniker.eq_ignore_ascii_case(name))
-            .unwrap_or(false);
-        if moniker.starts_with("agentoctopus.") && !is_own {
-            return true;
-        }
-    }
-    let mut rest = lower.as_str();
-    while let Some(pos) = rest.find(PREFIX) {
-        let cand = &rest[pos..];
-        let tail = &cand[PREFIX.len()..];
-        let tail_end = tail
-            .find(|c: char| !c.is_ascii_digit() && c != '-')
-            .unwrap_or(tail.len());
-        let sid_end = PREFIX.len() + tail_end;
-        let sid = &cand[..sid_end];
-        let sub_count = if tail_end == 0 {
-            0
-        } else {
-            tail[..tail_end]
-                .split('-')
-                .filter(|seg| !seg.is_empty())
-                .count()
-        };
+    if let Some(tail) = sid_lower.strip_prefix(PREFIX) {
+        let sub_count = tail.split('-').filter(|seg| !seg.is_empty()).count();
         // Ignore well-known S-1-15-2-1 (ALL APPLICATION PACKAGES) and S-1-15-2-2 (ALL RESTRICTED),
         // plus our own package SID.
-        if sub_count >= 2 && sid != own_lower {
+        if sub_count >= 2 && sid_lower != own_sid_lower {
             return true;
         }
-        rest = &cand[sid_end..];
     }
     false
 }
@@ -1163,31 +1515,17 @@ fn validate_ledger_entry_live_locked(
     let mut any_ac_sid_on_ancestors = false;
 
     for dir in &check_paths {
-        let Ok(out) = run_icacls_output_locked(acl_lock, dir, &[]) else {
-            // Fail-safe: keep entry if icacls inspection fails.
+        let Some((_, sids)) = inspect_dacl_aces_native(acl_lock, dir) else {
+            // Fail-safe: keep entry if native DACL inspection fails.
             return true;
         };
-        if !out.status.success() {
-            return true;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("Successfully processed") {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if icacls_line_has_other_appcontainer_sid(trimmed, "", None) {
+        for sid_l in sids {
+            if is_other_appcontainer_sid(&sid_l, "") {
                 any_ac_sid_on_ancestors = true;
             }
             for actor in &entry.active_containers {
-                let sid_l = actor.sid.to_ascii_lowercase();
-                let moniker_l = format!(
-                    "application package authority\\{}",
-                    actor.container_name.to_ascii_lowercase()
-                );
-                if lower.contains(&sid_l) || lower.contains(&moniker_l) {
-                    live_sids.insert(sid_l);
+                if sid_l == actor.sid.to_ascii_lowercase() {
+                    live_sids.insert(sid_l.clone());
                 }
             }
         }
@@ -1218,25 +1556,18 @@ fn ancestors_have_other_appcontainer_sid_locked(
     target: &std::path::Path,
     granted_paths: &[std::path::PathBuf],
     own_sid: &str,
-    own_container_name: Option<&str>,
+    _own_container_name: Option<&str>,
 ) -> bool {
     let dirs_to_check = collect_relevant_ancestors(target, granted_paths);
+    let own_lower = own_sid.to_ascii_lowercase();
 
     for dir in dirs_to_check {
-        let Ok(out) = run_icacls_output_locked(acl_lock, &dir, &[]) else {
+        let Some((_, sids)) = inspect_dacl_aces_native(acl_lock, &dir) else {
             // Fail-safe: if inspection fails while another container may be active, defer /reset
             return true;
         };
-        if !out.status.success() {
-            return true;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("Successfully processed") {
-                continue;
-            }
-            if icacls_line_has_other_appcontainer_sid(trimmed, own_sid, own_container_name) {
+        for sid_l in sids {
+            if is_other_appcontainer_sid(&sid_l, &own_lower) {
                 return true;
             }
         }
@@ -1244,29 +1575,76 @@ fn ancestors_have_other_appcontainer_sid_locked(
     false
 }
 
+/// Grants a Windows AppContainer SID (`S-1-15-2-...`) a loopback exemption via
+/// `firewallapi.dll!NetworkIsolationSetAppContainerConfig`. Requires Administrator/SYSTEM privileges.
 #[cfg(windows)]
-fn run_icacls_locked(
-    _acl_lock: &Win32NamedMutexGuard,
-    path: &std::path::Path,
-    op_flag: &str,
-    arg_val: &str,
-) -> Result<bool, OctopusSecurityError> {
-    let status = std::process::Command::new("icacls")
-        .arg(path)
-        .arg(op_flag)
-        .arg(arg_val)
-        .arg("/Q")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| {
-            OctopusSecurityError::IsolationViolation(format!(
-                "FAIL-CLOSED: failed to invoke icacls on '{}': {}",
-                path.display(),
-                e
+pub fn add_appcontainer_loopback_exemption_by_sid(sid_str: &str) -> Result<bool, String> {
+    let wide_sid: Vec<u16> = sid_str
+        .trim()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut target_psid: win32::PSID = std::ptr::null_mut();
+    if unsafe { win32::ConvertStringSidToSidW(wide_sid.as_ptr(), &mut target_psid) } == 0
+        || target_psid.is_null()
+    {
+        return Err(format!("ConvertStringSidToSidW failed for '{}'", sid_str));
+    }
+
+    let _lb_lock = Win32NamedMutexGuard::acquire(
+        APPCONTAINER_LOOPBACK_MUTEX_NAME,
+        APPCONTAINER_MUTEX_TIMEOUT_MS,
+    )
+    .map_err(|e| format!("{e}"))?;
+
+    unsafe {
+        let Some((hmod, get_fn, set_fn)) = load_network_isolation_fns() else {
+            win32::LocalFree(target_psid);
+            return Err("failed loading firewallapi.dll NetworkIsolation APIs".to_string());
+        };
+        let mut count: win32::DWORD = 0;
+        let mut arr: *mut win32::SID_AND_ATTRIBUTES = std::ptr::null_mut();
+        let rc_get = get_fn(&mut count, &mut arr);
+        if rc_get != 0 {
+            free_network_isolation_config(count, arr);
+            win32::FreeLibrary(hmod);
+            win32::LocalFree(target_psid);
+            return Err(format!(
+                "NetworkIsolationGetAppContainerConfig failed (Win32 error {rc_get})"
+            ));
+        }
+        let mut new_list: Vec<win32::SID_AND_ATTRIBUTES> = Vec::with_capacity((count as usize) + 1);
+        if !arr.is_null() {
+            for i in 0..(count as usize) {
+                let entry = &*arr.add(i);
+                if !entry.Sid.is_null() && win32::EqualSid(entry.Sid, target_psid) != 0 {
+                    free_network_isolation_config(count, arr);
+                    win32::FreeLibrary(hmod);
+                    win32::LocalFree(target_psid);
+                    return Ok(true);
+                }
+                new_list.push(win32::SID_AND_ATTRIBUTES {
+                    Sid: entry.Sid,
+                    Attributes: entry.Attributes,
+                });
+            }
+        }
+        new_list.push(win32::SID_AND_ATTRIBUTES {
+            Sid: target_psid,
+            Attributes: 0,
+        });
+        let rc_set = set_fn(new_list.len() as win32::DWORD, new_list.as_ptr());
+        free_network_isolation_config(count, arr);
+        win32::FreeLibrary(hmod);
+        win32::LocalFree(target_psid);
+        if rc_set == 0 {
+            Ok(true)
+        } else {
+            Err(format!(
+                "NetworkIsolationSetAppContainerConfig failed (Win32 error {rc_set})"
             ))
-        })?;
-    Ok(status.success())
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1410,7 +1788,17 @@ impl PreparedAppContainerProfile {
                 self.loopback_exempt_added = true;
                 true
             } else {
-                false
+                drop(_lb_lock);
+                match crate::security::guard_service::request_appcontainer_loopback_exemption(
+                    &self.container_name,
+                    &self.sid_str,
+                ) {
+                    Ok(true) => {
+                        self.loopback_exempt_added = true;
+                        true
+                    }
+                    _ => false,
+                }
             }
         }
     }
@@ -2783,21 +3171,20 @@ fn revoke_appcontainer_acls(
     paths: &[std::path::PathBuf],
     reset_paths: &[(std::path::PathBuf, PreIsolationAclSnapshot)],
 ) {
-    // Never run icacls /remove or /reset unlocked (nor panic in Drop) if mutex acquisition fails.
+    // Never run native ACL revoke/reset unlocked (nor panic in Drop) if mutex acquisition fails.
     let Ok(acl_lock) =
         Win32NamedMutexGuard::acquire(APPCONTAINER_ACL_MUTEX_NAME, APPCONTAINER_MUTEX_TIMEOUT_MS)
     else {
         return;
     };
-    let sid_arg = format!("*{}", package_sid);
     for (p, _) in reset_paths.iter().rev() {
         if p.exists() || std::fs::symlink_metadata(p).is_ok() {
-            let _ = run_icacls_locked(&acl_lock, p, "/remove", &sid_arg);
+            let _ = modify_sid_acl_native(&acl_lock, p, package_sid, None);
         }
     }
     for p in paths.iter().rev() {
         if p.exists() || std::fs::symlink_metadata(p).is_ok() {
-            let _ = run_icacls_locked(&acl_lock, p, "/remove", &sid_arg);
+            let _ = modify_sid_acl_native(&acl_lock, p, package_sid, None);
         }
     }
 
@@ -3246,13 +3633,16 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
         }
         save_acl_ledger_locked(&acl_lock, &ledger);
 
-        // Best-effort grant AppContainer SID ACLs on declared user directories so scripts/cwd are readable/writable.
-        let sid_grant_rx = format!("*{}:(OI)(CI)RX", sid_str);
-        let sid_grant_m = format!("*{}:(OI)(CI)M", sid_str);
+        // Best-effort grant AppContainer SID ACLs on declared user directories via native Win32 SetNamedSecurityInfoW.
+        const WIN32_ACL_RX: u32 = 0x0012_00A9; // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        const WIN32_ACL_MODIFY: u32 = 0x0013_01BF; // FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE
+        const WIN32_INHERIT_OI_CI: u32 = 0x0000_0003; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        const WIN32_NO_INHERITANCE: u32 = 0;
+
         let mut try_grant =
-            |path: &std::path::Path, perm: &str| -> Result<(), OctopusSecurityError> {
+            |path: &std::path::Path, mask: u32, inherit: u32| -> Result<(), OctopusSecurityError> {
                 if path.exists()
-                    && run_icacls_locked(&acl_lock, path, "/grant", perm)?
+                    && modify_sid_acl_native(&acl_lock, path, &sid_str, Some((mask, inherit)))?
                     && !granted_acl_paths.contains(&path.to_path_buf())
                 {
                     granted_acl_paths.push(path.to_path_buf());
@@ -3260,18 +3650,23 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
                 Ok(())
             };
         for p in allow_read_dirs {
-            try_grant(p, &sid_grant_rx)?;
+            try_grant(p, WIN32_ACL_RX, WIN32_INHERIT_OI_CI)?;
         }
-        try_grant(cwd, &sid_grant_rx)?;
+        try_grant(cwd, WIN32_ACL_RX, WIN32_INHERIT_OI_CI)?;
         for p in allow_write_dirs {
-            try_grant(p, &sid_grant_m)?;
+            try_grant(p, WIN32_ACL_MODIFY, WIN32_INHERIT_OI_CI)?;
         }
         if let Some(exe_parent) = std::path::Path::new(application_name).parent() {
-            try_grant(exe_parent, &sid_grant_rx)?;
+            try_grant(exe_parent, WIN32_ACL_RX, WIN32_INHERIT_OI_CI)?;
         }
         for p in mandatory_ro_dirs {
             let granted = if p.exists() {
-                run_icacls_locked(&acl_lock, p, "/grant", &sid_grant_rx)?
+                modify_sid_acl_native(
+                    &acl_lock,
+                    p,
+                    &sid_str,
+                    Some((WIN32_ACL_RX, WIN32_INHERIT_OI_CI)),
+                )?
             } else {
                 false
             };
@@ -3302,23 +3697,21 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
                 .iter()
                 .any(|dn| !dn.is_empty() && (tn == *dn || tn.starts_with(&format!("{}/", dn))))
         };
-        let sid_remove_arg = format!("*{}", sid_str);
         let isolate_target_acl = |target: &std::path::Path,
-                                  ro_grant_perm: Option<&str>,
+                                  ro_grant_perm: Option<(u32, u32)>,
                                   fail_closed: bool|
          -> Result<(), OctopusSecurityError> {
             if !target.exists() && std::fs::symlink_metadata(target).is_err() {
                 return Ok(());
             }
-            let inh_out = run_icacls_output_locked(&acl_lock, target, &["/inheritance:d", "/Q"]);
-            let inh_ok = matches!(&inh_out, Ok(o) if o.status.success());
+            let inh_ok = break_acl_inheritance_native(&acl_lock, target);
             let rem_ok = matches!(
-                run_icacls_locked(&acl_lock, target, "/remove", &sid_remove_arg),
+                modify_sid_acl_native(&acl_lock, target, &sid_str, None),
                 Ok(true)
             );
             let grant_ok = match ro_grant_perm {
-                Some(perm) => matches!(
-                    run_icacls_locked(&acl_lock, target, "/grant", perm),
+                Some((mask, inh)) => matches!(
+                    modify_sid_acl_native(&acl_lock, target, &sid_str, Some((mask, inh))),
                     Ok(true)
                 ),
                 None => true,
@@ -3331,9 +3724,6 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
             }
             Ok(())
         };
-
-        let sid_ro_dir = format!("*{}:(OI)(CI)RX", sid_str);
-        let sid_ro_file = format!("*{}:RX", sid_str);
 
         for wdir in allow_write_dirs {
             if !wdir.is_dir() {
@@ -3351,7 +3741,7 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
             ] {
                 let target = wdir.join(sub_dir);
                 if target.is_dir() && !is_denied_target(&target) {
-                    isolate_target_acl(&target, Some(&sid_ro_dir), true)?;
+                    isolate_target_acl(&target, Some((WIN32_ACL_RX, WIN32_INHERIT_OI_CI)), true)?;
                 }
             }
             for sub_file in [
@@ -3369,7 +3759,7 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
             ] {
                 let target = wdir.join(sub_file);
                 if target.is_file() && !is_denied_target(&target) {
-                    isolate_target_acl(&target, Some(&sid_ro_file), true)?;
+                    isolate_target_acl(&target, Some((WIN32_ACL_RX, WIN32_NO_INHERITANCE)), true)?;
                 }
             }
             if let Ok(entries) = std::fs::read_dir(wdir) {
@@ -3380,7 +3770,11 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
                         && entry_path.is_file()
                         && !is_denied_target(&entry_path)
                     {
-                        isolate_target_acl(&entry_path, Some(&sid_ro_file), true)?;
+                        isolate_target_acl(
+                            &entry_path,
+                            Some((WIN32_ACL_RX, WIN32_NO_INHERITANCE)),
+                            true,
+                        )?;
                     }
                 }
             }

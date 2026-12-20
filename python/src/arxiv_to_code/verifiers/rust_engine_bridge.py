@@ -6,12 +6,13 @@ Verification Engine (`rust/arxiv-verifier-engine`).
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
 
@@ -32,11 +33,24 @@ def detect_rust_verifier_engine() -> Dict[str, Any]:
     """Detects a compiled `arxiv-verifier-engine` binary without mutating host state."""
     ext = ".exe" if platform.system() == "Windows" else ""
     crate_toml = locate_rust_verifier_engine_crate()
-    candidates = []
+    candidates: List[Tuple[str, Path]] = []
+
+    env_override = os.environ.get("ARXIV_TO_CODE_RUST_VERIFIER_BIN", "").strip()
+    if env_override:
+        candidates.append(("env", Path(env_override)))
+
     if crate_toml is not None:
         crate_dir = crate_toml.parent
         candidates.append(("release", crate_dir / "target" / "release" / f"arxiv-verifier-engine{ext}"))
         candidates.append(("debug", crate_dir / "target" / "debug" / f"arxiv-verifier-engine{ext}"))
+
+    # Also check co-located sibling `arxiv-to-code` workspace (e.g., when invoked from `AgentOctopus/python`)
+    repo_root = Path(__file__).resolve().parents[3]
+    for base in (repo_root.parent, repo_root.parent.parent):
+        sib_crate = base / "arxiv-to-code" / "rust" / "arxiv-verifier-engine"
+        candidates.append(("sibling_release", sib_crate / "target" / "release" / f"arxiv-verifier-engine{ext}"))
+        candidates.append(("sibling_debug", sib_crate / "target" / "debug" / f"arxiv-verifier-engine{ext}"))
+
     on_path = shutil.which("arxiv-verifier-engine")
     if on_path:
         candidates.append(("path", Path(on_path)))
@@ -85,6 +99,8 @@ def run_rust_verifier_engine_verify(
     backends: Optional[Sequence[str]] = None,
     output_dir: Optional[Path] = None,
     require_all: bool = False,
+    jobs: int = 4,
+    rust_source_path: Optional[Path | str] = None,
     timeout_sec: float = 600.0,
 ) -> Dict[str, Any]:
     """Invokes the native Rust verification engine on a Python or Rust source string."""
@@ -107,6 +123,8 @@ def run_rust_verifier_engine_verify(
             str(src_path),
             "--arxiv-id",
             arxiv_id,
+            "--jobs",
+            str(max(1, int(jobs))),
         ]
         if backends:
             cmd.extend(["--backends", ",".join(backends)])
@@ -114,6 +132,8 @@ def run_rust_verifier_engine_verify(
             cmd.extend(["--profile", profile])
         if output_dir is not None:
             cmd.extend(["--output-dir", str(output_dir)])
+        if rust_source_path is not None and Path(rust_source_path).is_file():
+            cmd.extend(["--rust-source", str(rust_source_path)])
         if require_all:
             cmd.append("--require-all")
 

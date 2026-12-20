@@ -721,11 +721,28 @@ const KERNEL_PATCH_HELPER_RECEIPT_PATH: &str = "logs/kernel_patch_helper_result.
 #[cfg(windows)]
 fn load_kernel_patch_helper_result() -> Option<PatchExecutionResult> {
     let path = std::path::Path::new(KERNEL_PATCH_HELPER_RECEIPT_PATH);
-    if path.is_symlink() {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 * 1024 {
         return None;
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<PatchExecutionResult>(&raw).ok()
+    let mut parsed = serde_json::from_str::<PatchExecutionResult>(&raw).ok()?;
+    if parsed.dry_run {
+        return None;
+    }
+    // Never propagate an unverified helper receipt as OS-readback-verified without live verification.
+    if parsed.audit_receipt.is_none() {
+        parsed.success = false;
+    }
+    Some(parsed)
 }
 
 /// Writes the elevated `--kernel-patch-apply` helper execution receipt safely (rejecting symlinks).

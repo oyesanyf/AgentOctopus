@@ -34,15 +34,15 @@ pub const SSE_PATHS: &[&str] = &["/api/test-stream", "/api/runtime-activity/stre
 pub const CAGE_KEY_HEADER: &str = "x-cage-key";
 
 /// Canonical CAGE Substrate Contract v1.0 endpoint paths exempt from the per-launch dashboard token.
+/// Note: Mutating control-plane routes (`/api/cage/ingest-policy`, `/governance/ingest-policy`,
+/// and `/api/cage/approvals/*`) are intentionally NOT exempt and require operator authentication.
 pub const CAGE_SUBSTRATE_PATHS: &[&str] = &[
-    "/governance/ingest-policy",
     "/governance/policy-version",
     "/governance/validate-action",
     "/v1/governance/validate-action",
     "/governance/consume-seal",
     "/governance/proof-status",
     "/governance/trace-conformance",
-    "/api/cage/ingest-policy",
     "/api/cage/policy-version",
     "/api/cage/validate-action",
     "/api/cage/consume-seal",
@@ -60,14 +60,12 @@ pub const TOKEN_EXEMPT_PATHS: &[&str] = &[
     "/jwks.json",
     "/oauth/token",
     "/oauth/revoke",
-    "/governance/ingest-policy",
     "/governance/policy-version",
     "/governance/validate-action",
     "/v1/governance/validate-action",
     "/governance/consume-seal",
     "/governance/proof-status",
     "/governance/trace-conformance",
-    "/api/cage/ingest-policy",
     "/api/cage/policy-version",
     "/api/cage/validate-action",
     "/api/cage/consume-seal",
@@ -90,9 +88,18 @@ pub fn is_mesh_path(path: &str) -> bool {
         || trimmed == "/jwks.json"
 }
 
-/// Returns true if the path belongs to the CAGE Substrate Contract v1.0 interface.
+/// Returns true if the path belongs to the CAGE Substrate Contract v1.0 interface
+/// (excluding mutating operator-authenticated endpoints `/api/cage/ingest-policy`,
+/// `/governance/ingest-policy`, and `/api/cage/approvals/*`).
 pub fn is_cage_substrate_path(path: &str) -> bool {
     let trimmed = path.trim_end_matches('/');
+    if trimmed == "/api/cage/ingest-policy"
+        || trimmed == "/governance/ingest-policy"
+        || trimmed == "/api/cage/approvals"
+        || trimmed.starts_with("/api/cage/approvals/")
+    {
+        return false;
+    }
     trimmed.starts_with("/governance/")
         || trimmed == "/governance"
         || trimmed.starts_with("/v1/governance/")

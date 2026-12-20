@@ -679,21 +679,22 @@ fn test_extract_header_value_case_insensitivity() {
 #[test]
 fn test_cage_path_matcher_coverage() {
     let valid_paths = [
-        "/governance/ingest-policy",
-        "/governance/ingest-policy/",
         "/governance/policy-version",
         "/governance/validate-action",
         "/v1/governance/validate-action",
         "/governance/consume-seal",
         "/governance/proof-status",
         "/governance/trace-conformance",
-        "/api/cage/ingest-policy",
         "/api/cage/policy-version",
         "/api/cage/validate-action",
         "/api/cage/consume-seal",
         "/api/cage/proof-status",
         "/api/cage/trace-conformance",
     ];
+    // Mutating policy-ingestion and HITL approval endpoints require operator auth (NOT token-exempt)
+    assert!(!is_token_exempt_path("/governance/ingest-policy"));
+    assert!(!is_token_exempt_path("/api/cage/ingest-policy"));
+    assert!(!is_token_exempt_path("/api/cage/approvals/pending"));
 
     for path in valid_paths {
         assert!(

@@ -123,7 +123,34 @@ jobs:
               sys.exit(audit_res.returncode)
 
           allowed_axioms = {"propext", "Classical.choice", "Quot.sound"}
-          for master in ("AgentOctopusFormal.no_breakout", "AgentOctopusFormal.no_breach"):
+          for master in (
+              "AgentOctopusFormal.no_breakout",
+              "AgentOctopusFormal.no_breach",
+              "AgentOctopusFormal.AeneasContainment.no_break_in",
+              "AgentOctopusFormal.AeneasContainment.no_break_out",
+              "AgentOctopusFormal.AeneasContainment.monotonic_tightening",
+              "AgentOctopusFormal.AeneasContainment.fail_closed_absorbing",
+              "AgentOctopusFormal.AeneasContainment.gated_step_invalid_attestation_quarantines",
+              "AgentOctopusFormal.AeneasContainment.gated_step_breakout_requires_valid_token",
+              "AgentOctopusFormal.AeneasContainment.hitl_work_reset_fail_closed",
+              "AgentOctopusFormal.AeneasContainment.project_containment_action_monotonic",
+              "AgentOctopusFormal.AeneasContainment.escalate_lattice_level_monotonic",
+              "AgentOctopusFormal.AeneasContainment.select_eviction_slot_safe",
+              "AgentOctopusFormal.AeneasContainment.classify_ipv4_imds_and_rfc1918",
+              "AgentOctopusFormal.AeneasContainment.classify_ipv6_ipv4_compat_imds",
+              "AgentOctopusFormal.AeneasContainment.classify_egress_target_fail_closed",
+              "AgentOctopusFormal.AeneasContainment.validate_sandbox_path_blocks_escapes",
+              "AgentOctopusFormal.AeneasContainment.wasm_resource_caps_and_absorbing_trap",
+              "AgentOctopusFormal.AeneasContainment.audit_chain_monotonic_and_tamper_latching",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.verified_clean_requires_all_provers_and_hashes",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.missing_or_tampered_forces_fail_closed",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.tamper_emits_critical_quarantine",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.multi_prover_disjunction_impossible_for_clean",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.clean_containment_step_requires_verified_signals",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.unverified_signals_force_aeneas_quarantine",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.all_required_provers_proved_implies_containment_invariants_hold",
+              "AgentOctopusFormal.NoBreakInNoBreakOutSignals.quorum_missing_primitive_forces_fail_closed",
+          ):
               pat = re.compile(rf"'{re.escape(master)}'\s+depends on axioms:\s*\[([^\]]*)\]")
               if not pat.search(audit_out):
                   print(f"ERROR: Missing AxiomAudit output for {master}", file=sys.stderr)
@@ -609,7 +636,7 @@ jobs:
 
           lean_files = sorted(
               p for p in Path(".").rglob("*.lean")
-              if ".lake" not in p.parts
+              if ".lake" not in p.parts and "mathlib_ext" not in p.parts
           )
           if not lean_files:
               print("ERROR: No .lean files found under formal/", file=sys.stderr)
@@ -780,3 +807,119 @@ jobs:
           PY
           echo "[4/4] Running formal-papers Python unit tests..."
           python3 -u -m unittest discover -s scripts -t scripts -p "test_*.py" -v
+
+  mathlib-ext-verify:
+    name: Isolated mathlib_ext Verification (Mathlib/CSLib)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Zero-Dependency Core Isolation & mathlib_ext Hygiene
+        run: |
+          set -euo pipefail
+          test ! -f formal/lakefile.toml || ! grep -q '\[\[require\]\]' formal/lakefile.toml
+          test "$(tr -d '\r\n' < formal/lean-toolchain)" = "$(tr -d '\r\n' < formal/mathlib_ext/lean-toolchain)"
+          grep -q 'name = "mathlib"' formal/mathlib_ext/lakefile.toml
+          grep -q 'name = "cslib"' formal/mathlib_ext/lakefile.toml
+          if grep -Eq '\b(sorry|sorryAx|admit|axiom|opaque|partial|unsafe|native_decide)\b' formal/mathlib_ext/AgentOctopusMathlibExt.lean; then
+            echo "ERROR: Forbidden escape token in formal/mathlib_ext/AgentOctopusMathlibExt.lean" >&2
+            exit 1
+          fi
+
+      - name: Install Lean 4 Toolchain via elan
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "${RUNNER_TEMP}/elan-init.sh"
+          TOOLCHAIN="$(tr -d '\r\n' < formal/mathlib_ext/lean-toolchain)"
+          sh "${RUNNER_TEMP}/elan-init.sh" -y --no-modify-path --default-toolchain "${TOOLCHAIN}"
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+
+      - name: Cache mathlib_ext .lake Packages
+        uses: actions/cache@v4
+        with:
+          path: formal/mathlib_ext/.lake
+          key: mathlib-ext-${{ runner.os }}-${{ hashFiles('formal/mathlib_ext/lean-toolchain', 'formal/mathlib_ext/lakefile.toml') }}
+          restore-keys: |
+            mathlib-ext-${{ runner.os }}-
+
+      - name: Build Isolated mathlib_ext Package & Audit Quantitative Mathlib Axioms
+        working-directory: formal/mathlib_ext
+        run: |
+          set -euo pipefail
+          if [ ! -d ".lake/packages/mathlib" ] || [ ! -d ".lake/packages/cslib" ]; then
+            lake update
+            lake exe cache get || true
+          fi
+          if [ ! -d ".lake/packages/mathlib" ] || [ ! -d ".lake/packages/cslib" ]; then
+            echo "ERROR: formal/mathlib_ext/.lake/packages (mathlib/cslib) missing after lake update" >&2
+            exit 1
+          fi
+          lake exe cache get || true
+          lake build
+          python3 - <<'PY'
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          lake_exe = shutil.which("lake")
+          if not lake_exe:
+              print("ERROR: lake executable not found on PATH", file=sys.stderr)
+              sys.exit(1)
+
+          audit_src = "\n".join([
+              "import AgentOctopusMathlibExt",
+              "#print axioms AgentOctopusMathlibExt.st_flow_cut_weak_duality",
+              "#print axioms AgentOctopusMathlibExt.residual_unreachable_cut_saturated_optimal",
+              "#print axioms AgentOctopusMathlibExt.severance_completeness",
+              "#print axioms AgentOctopusMathlibExt.vassilev_survival_mono_decay",
+              "#print axioms AgentOctopusMathlibExt.vassilev_adaptive_product_bracket",
+              "#print axioms AgentOctopusMathlibExt.vassilev_positive_finite_floor",
+              "#print axioms AgentOctopusMathlibExt.vassilev_limit_zero",
+              "#print axioms AgentOctopusMathlibExt.finite_inflationary_fixed_point",
+          ])
+          res = subprocess.run(
+              [lake_exe, "env", "lean", "--stdin"],
+              input=audit_src,
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+              check=False,
+          )
+          out = f"{res.stdout}\n{res.stderr}".strip()
+          print(out)
+          if res.returncode != 0:
+              sys.exit(res.returncode)
+          if "uses 'sorry'" in out or "sorryAx" in out:
+              print("ERROR: sorry / sorryAx detected in mathlib_ext axiom audit", file=sys.stderr)
+              sys.exit(1)
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          expected = (
+              "AgentOctopusMathlibExt.st_flow_cut_weak_duality",
+              "AgentOctopusMathlibExt.residual_unreachable_cut_saturated_optimal",
+              "AgentOctopusMathlibExt.severance_completeness",
+              "AgentOctopusMathlibExt.vassilev_survival_mono_decay",
+              "AgentOctopusMathlibExt.vassilev_adaptive_product_bracket",
+              "AgentOctopusMathlibExt.vassilev_positive_finite_floor",
+              "AgentOctopusMathlibExt.vassilev_limit_zero",
+              "AgentOctopusMathlibExt.finite_inflationary_fixed_point",
+          )
+          for thm in expected:
+              if not re.search(rf"'{re.escape(thm)}'\s+depends on axioms:\s*\[([^\]]*)\]", out):
+                  print(f"ERROR: Missing axiom audit output for {thm}", file=sys.stderr)
+                  sys.exit(1)
+          for m in re.finditer(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", out):
+              axioms = {a.strip() for a in m.group(2).split(",") if a.strip()}
+              bad = axioms - allowed
+              if bad:
+                  print(f"ERROR: {m.group(1)} depends on disallowed axioms: {sorted(bad)}", file=sys.stderr)
+                  sys.exit(1)
+          print("mathlib_ext axiom audit PASSED for all 3 quantitative theorem suites.")
+          PY

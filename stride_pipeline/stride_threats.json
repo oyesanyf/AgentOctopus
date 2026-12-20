@@ -1,0 +1,184 @@
+{
+  "schema_version": "1.0",
+  "generated_by": "deterministic_offline_baseline",
+  "architecture_graph": "stride_pipeline/architecture_graph.json",
+  "threats": [
+    {
+      "threat_id": "STRIDE-S-001",
+      "category": "Spoofing",
+      "title": "Forged Principal Identity or Revoked Delegation Epoch at Cedar Temporal Gate",
+      "component": "cedar_temporal_gate",
+      "boundary_edge": "edge_cedar_to_gatekeeper",
+      "severity": "Critical",
+      "precondition": "An unauthenticated or mismatched principal identity or revoked delegation epoch attempts to obtain a signed capability decision.",
+      "security_invariant": "Access is denied whenever principal_verified is false, delegation_epoch is revoked, or an explicit forbid policy matches (forbid dominates permit).",
+      "mitigation_controls": [
+        "principal_identity_binding",
+        "epoch_freshness_check",
+        "forbid_dominates_permit"
+      ],
+      "target_provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "spec_profile": {
+        "kind": "spoofing_forbid_dominates",
+        "requires_principal_verified": true,
+        "requires_active_epoch": true
+      }
+    },
+    {
+      "threat_id": "STRIDE-T-001",
+      "category": "Tampering",
+      "title": "Tampered Formal Proof Manifest or Policy Artifact at Formal Verifier Gate",
+      "component": "formal_verifier_gate",
+      "boundary_edge": "edge_formal_gate_to_gatekeeper",
+      "severity": "Critical",
+      "precondition": "A modified proof artifact, symlinked policy file, or SHA-256 manifest mismatch is presented to the formal verifier gate.",
+      "security_invariant": "Any integrity tamper or manifest verification failure latches manifest_verified = false, escalates kill_level to Quarantine, and absorbs all subsequent non-reset steps into Deny/Quarantine.",
+      "mitigation_controls": [
+        "sha256_manifest_match",
+        "static_escape_hatch_scan_clean",
+        "fail_closed_quarantine_on_tamper"
+      ],
+      "target_provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "spec_profile": {
+        "kind": "tampering_absorbing_quarantine",
+        "requires_manifest_verified": true
+      }
+    },
+    {
+      "threat_id": "STRIDE-R-001",
+      "category": "Repudiation",
+      "title": "Silent Audit Truncation or Leaf/Node Domain Collision in Merkle Audit Log",
+      "component": "merkle_audit_log",
+      "boundary_edge": "edge_gatekeeper_to_merkle",
+      "severity": "High",
+      "precondition": "An execution event attempts to bypass audit recording or collide internal Merkle node tags (0x01) with leaf tags (0x00).",
+      "security_invariant": "Every committed transition strictly increases Merkle tree_size by 1 (next_size == prev_size + 1) and enforces RFC 6962 domain separation (leaf_tag = 0 != node_tag = 1).",
+      "mitigation_controls": [
+        "rfc6962_leaf_domain_prefix_0x00",
+        "rfc6962_node_domain_prefix_0x01",
+        "monotonic_tree_size_and_root_checkpoint"
+      ],
+      "target_provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "spec_profile": {
+        "kind": "repudiation_merkle_monotonic",
+        "leaf_tag": 0,
+        "node_tag": 1
+      }
+    },
+    {
+      "threat_id": "STRIDE-I-001",
+      "category": "InformationDisclosure",
+      "title": "Credential Leakage, SSRF Pivot, or Weight Exfiltration at Loopback Egress Proxy",
+      "component": "loopback_egress_proxy",
+      "boundary_edge": "edge_proxy_to_external",
+      "severity": "Critical",
+      "precondition": "A sandboxed worker attempts network egress over plain HTTP, targets a restricted/IMDS/LAN address, or carries untrusted taint or registered secret material.",
+      "security_invariant": "Egress and credential unmasking are denied unless is_https, host_allowlisted, !is_restricted_ip, !tainted, and !contains_secret_or_weights all hold simultaneously.",
+      "mitigation_controls": [
+        "https_and_allowlisted_host_required",
+        "ssrf_and_lan_cidr_block",
+        "no_plaintext_secret_leakage"
+      ],
+      "target_provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "spec_profile": {
+        "kind": "info_disclosure_egress_guard",
+        "requires_https_and_allowlist": true
+      }
+    },
+    {
+      "threat_id": "STRIDE-D-001",
+      "category": "DenialOfService",
+      "title": "Linear Memory Exhaustion or Spend-Cap Overflow in Wasmtime Tier 1 Sandbox",
+      "component": "wasmtime_tier1_sandbox",
+      "boundary_edge": "edge_gatekeeper_to_wasmtime",
+      "severity": "High",
+      "precondition": "An adversarial Wasm payload requests memory exceeding max_memory_bytes or executes steps with spend_used + cost > spend_cap or active killswitch.",
+      "security_invariant": "Clamped memory never exceeds max_memory_bytes, and any step where spend_used + cost > spend_cap or killswitch_tripped is deterministically denied without integer wraparound.",
+      "mitigation_controls": [
+        "memory_and_fuel_clamping",
+        "epoch_killswitch_interrupt",
+        "zero_ambient_authority"
+      ],
+      "target_provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "spec_profile": {
+        "kind": "dos_bounded_memory_and_spend",
+        "max_memory_bytes": 67108864
+      }
+    },
+    {
+      "threat_id": "STRIDE-E-001",
+      "category": "ElevationOfPrivilege",
+      "title": "Privileged Break-Out or Expired Capability Token at Tool Execution Gatekeeper",
+      "component": "tool_execution_gatekeeper",
+      "boundary_edge": "edge_cedar_to_gatekeeper",
+      "severity": "Critical",
+      "precondition": "An execution context with an expired/invalid capability token, missing HITL verification, unverified manifest, or active taint attempts privileged execution or persistence/lateral pivot.",
+      "security_invariant": "Privileged actions require a valid unexpired capability token (token_valid && now_epoch <= token_exp_epoch), hitl_verified, manifest_verified, confined, !tainted, and kill_level == Normal; violations return Deny/Quarantine and latch break_out_attempted.",
+      "mitigation_controls": [
+        "unexpired_capability_token",
+        "hitl_and_manifest_attestation",
+        "no_break_out_taint_latch"
+      ],
+      "target_provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "spec_profile": {
+        "kind": "elevation_capability_token",
+        "requires_unexpired_token": true,
+        "requires_hitl": true
+      }
+    }
+  ]
+}

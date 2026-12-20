@@ -1456,7 +1456,9 @@ fn find_bend_on_path() -> Option<PathBuf> {
 /// so tampered or incomplete workspaces always fail closed.
 #[must_use]
 pub fn resolve_bend_gate_root_with_exe(workspace_root: &Path, exe_path: Option<&Path>) -> PathBuf {
-    if workspace_root.join("bend").exists() || workspace_root.join("Cargo.toml").exists() {
+    if workspace_root.join("bend").join("LAWS.bend").exists()
+        || workspace_root.join("bend").exists()
+    {
         return workspace_root.to_path_buf();
     }
 

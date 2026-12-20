@@ -32,6 +32,9 @@
 //! and two-phase pre-reservation (`preview`, `pre_reserve`, `rollback`, `rollback_lifo`, `confirm`).
 
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -253,11 +256,28 @@ struct LedgerState {
     reservations: Vec<ReservationEntry>,
 }
 
-/// Tier 4 Two-Phase Debit Ledger governing resource pre-reservation and LIFO rollback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum LedgerWalOp {
+    PreReserve {
+        debit_id: String,
+        amount: f64,
+        timestamp: u64,
+    },
+    Confirm {
+        debit_id: String,
+    },
+    Rollback {
+        debit_id: String,
+    },
+}
+
+/// Tier 4 Two-Phase Debit Ledger governing resource pre-reservation, LIFO rollback, and optional WAL persistence.
 #[derive(Debug)]
 pub struct DebitLedger {
     cbf: CbfSafetyEngine,
     state: RwLock<LedgerState>,
+    wal_path: Option<PathBuf>,
 }
 
 impl DebitLedger {
@@ -284,7 +304,91 @@ impl DebitLedger {
                 initial_budget,
                 reservations: Vec::new(),
             }),
+            wal_path: None,
         })
+    }
+
+    /// Creates a crash-safe WAL-backed `DebitLedger`, replaying any existing JSONL WAL entries
+    /// so committed/reserved fiscal state survives process restarts.
+    pub fn with_wal(
+        initial_budget: f64,
+        gamma: f64,
+        b_min: f64,
+        wal_path: impl Into<PathBuf>,
+    ) -> Result<Self, CbfViolation> {
+        let path = wal_path.into();
+        let mut ledger = Self::new(initial_budget, gamma, b_min)?;
+        if let Ok(file) = std::fs::File::open(&path) {
+            let reader = BufReader::new(file);
+            let mut st = ledger.state.write().unwrap();
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(op) = serde_json::from_str::<LedgerWalOp>(trimmed) {
+                    match op {
+                        LedgerWalOp::PreReserve {
+                            debit_id,
+                            amount,
+                            timestamp,
+                        } => {
+                            if amount.is_finite() && amount >= 0.0 {
+                                st.available_budget = (st.available_budget - amount).max(0.0);
+                                st.reservations.push(ReservationEntry {
+                                    debit_id,
+                                    amount,
+                                    timestamp,
+                                    committed: false,
+                                    rolled_back: false,
+                                });
+                            }
+                        }
+                        LedgerWalOp::Confirm { debit_id } => {
+                            if let Some(entry) = st
+                                .reservations
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.debit_id == debit_id)
+                            {
+                                entry.committed = true;
+                            }
+                        }
+                        LedgerWalOp::Rollback { debit_id } => {
+                            if let Some(entry) = st
+                                .reservations
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.debit_id == debit_id)
+                            {
+                                if !entry.committed && !entry.rolled_back {
+                                    entry.rolled_back = true;
+                                    let amt = entry.amount;
+                                    st.available_budget =
+                                        (st.available_budget + amt).min(st.initial_budget);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ledger.wal_path = Some(path);
+        Ok(ledger)
+    }
+
+    fn append_wal(&self, op: &LedgerWalOp) {
+        if let Some(ref path) = self.wal_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                if let Ok(json) = serde_json::to_string(op) {
+                    let _ = writeln!(file, "{json}");
+                    let _ = file.flush();
+                }
+            }
+        }
     }
 
     /// Returns the current available budget balance.
@@ -354,6 +458,13 @@ impl DebitLedger {
             committed: false,
             rolled_back: false,
         });
+        drop(state);
+
+        self.append_wal(&LedgerWalOp::PreReserve {
+            debit_id: debit_id.to_string(),
+            amount: cost,
+            timestamp: now,
+        });
 
         Ok(CommitReceipt {
             debit_id: debit_id.to_string(),
@@ -377,6 +488,10 @@ impl DebitLedger {
                     )));
                 }
                 entry.committed = true;
+                drop(state);
+                self.append_wal(&LedgerWalOp::Confirm {
+                    debit_id: debit_id.to_string(),
+                });
                 return Ok(());
             }
         }
@@ -407,7 +522,12 @@ impl DebitLedger {
 
         if let Some(amount) = found_amount {
             state.available_budget += amount;
-            Ok(state.available_budget)
+            let remaining = state.available_budget;
+            drop(state);
+            self.append_wal(&LedgerWalOp::Rollback {
+                debit_id: debit_id.to_string(),
+            });
+            Ok(remaining)
         } else {
             Err(CbfViolation::ReservationNotFound(debit_id.to_string()))
         }
@@ -427,7 +547,12 @@ impl DebitLedger {
 
         if let Some((debit_id, amount)) = found {
             state.available_budget += amount;
-            Ok((debit_id, state.available_budget))
+            let remaining = state.available_budget;
+            drop(state);
+            self.append_wal(&LedgerWalOp::Rollback {
+                debit_id: debit_id.clone(),
+            });
+            Ok((debit_id, remaining))
         } else {
             Err(CbfViolation::ReservationNotFound(
                 "No uncommitted reservations available to rollback".to_string(),

@@ -281,6 +281,82 @@ pub(crate) fn is_windows_authenticode_signed_handle(file: &std::fs::File) -> boo
     win_exec_id::is_authenticode_signed_handle(file)
 }
 
+/// Normalizes Windows NT / kernel / relative driver & binary paths (`\SystemRoot\...`,
+/// `\??\...`, `\\?\...`, `System32\drivers\...`, `%SystemRoot%\...`) into canonical Win32 paths.
+pub(crate) fn normalize_windows_nt_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches(['"', '\'', '`']).replace('/', "\\");
+    if s.is_empty() {
+        return String::new();
+    }
+
+    let sys_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WinDir"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with(r"\??\") {
+        s = s[4..].to_string();
+    } else if lower.starts_with(r"\\?\") && !lower.starts_with(r"\\?\unc\") {
+        s = s[4..].to_string();
+    } else if lower.starts_with(r"\systemroot\") {
+        s = format!("{}\\{}", sys_root, &s[r"\systemroot\".len()..]);
+    } else if lower.eq(r"\systemroot") {
+        s = sys_root.clone();
+    } else if lower.starts_with(r"system32\") || lower.starts_with(r"syswow64\") {
+        s = format!("{}\\{}", sys_root, s);
+    }
+
+    for var_name in [
+        "SystemRoot",
+        "WinDir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+    ] {
+        let token = format!("%{}%", var_name);
+        if s.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+            if let Ok(val) = std::env::var(var_name) {
+                let mut out = String::with_capacity(s.len() + val.len());
+                let s_low = s.to_ascii_lowercase();
+                let tok_low = token.to_ascii_lowercase();
+                let mut idx = 0usize;
+                while let Some(pos) = s_low[idx..].find(&tok_low) {
+                    out.push_str(&s[idx..idx + pos]);
+                    out.push_str(&val);
+                    idx += pos + tok_low.len();
+                }
+                out.push_str(&s[idx..]);
+                s = out;
+            }
+        }
+    }
+
+    s
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub(crate) struct WindowsSignatureVerification {
+    pub signed: bool,
+    pub result: String,
+    pub serial_number: String,
+    pub issuer_name: String,
+    pub subject_name: String,
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_windows_file_or_catalog_signature(
+    path: &Path,
+) -> WindowsSignatureVerification {
+    win_exec_id::verify_file_or_catalog_signature(path)
+}
+
 #[cfg(not(windows))]
 fn open_and_lock_cli_unix(
     resolved_path: &Path,
@@ -1274,5 +1350,478 @@ mod win_exec_id {
 
         let _ = unsafe { CryptCATAdminReleaseContext(h_cat_admin, 0) };
         verified
+    }
+
+    fn verify_authenticode_status(file: &std::fs::File) -> i32 {
+        use std::io::Seek;
+        const WTD_UI_NONE: DWORD = 2;
+        const WTD_REVOKE_NONE: DWORD = 0;
+        const WTD_CHOICE_FILE: DWORD = 1;
+        const WTD_STATEACTION_VERIFY: DWORD = 1;
+        const WTD_STATEACTION_CLOSE: DWORD = 2;
+        const WTD_CACHE_ONLY_URL_RETRIEVAL: DWORD = 0x0000_1000;
+
+        let _ = (&*file).seek(std::io::SeekFrom::Start(0));
+        let h_file = file.as_raw_handle() as HANDLE;
+        let final_path = match query_final_path(h_file) {
+            Ok(p) => p,
+            Err(_) => return -1,
+        };
+        let wide_path: Vec<u16> = final_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as DWORD,
+            pcwszFilePath: wide_path.as_ptr(),
+            hFile: h_file,
+            pgKnownSubject: std::ptr::null_mut(),
+        };
+        let mut action_guid = GUID {
+            Data1: 0x00AA_C56B,
+            Data2: 0xCD44,
+            Data3: 0x11D0,
+            Data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+        };
+        let mut wtd = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as DWORD,
+            pPolicyCallbackData: std::ptr::null_mut(),
+            pSIPClientData: std::ptr::null_mut(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            pUnion: (&mut file_info as *mut WINTRUST_FILE_INFO).cast(),
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            hWVTStateData: std::ptr::null_mut(),
+            pwszURLReference: std::ptr::null(),
+            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+            dwUIContext: 0,
+            pSignatureSettings: std::ptr::null_mut(),
+        };
+        let status = unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE,
+                &mut action_guid,
+                (&mut wtd as *mut WINTRUST_DATA).cast(),
+            )
+        };
+        wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE,
+                &mut action_guid,
+                (&mut wtd as *mut WINTRUST_DATA).cast(),
+            )
+        };
+        status
+    }
+
+    fn verify_catalog_and_find_cat_path(file: &std::fs::File) -> Option<String> {
+        const WTD_UI_NONE: DWORD = 2;
+        const WTD_REVOKE_NONE: DWORD = 0;
+        const WTD_CHOICE_CATALOG: DWORD = 2;
+        const WTD_STATEACTION_VERIFY: DWORD = 1;
+        const WTD_STATEACTION_CLOSE: DWORD = 2;
+        const WTD_CACHE_ONLY_URL_RETRIEVAL: DWORD = 0x0000_1000;
+
+        let h_file = file.as_raw_handle() as HANDLE;
+        let final_path = query_final_path(h_file).ok()?;
+        let wide_member_path: Vec<u16> = final_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut h_cat_admin: HANDLE = std::ptr::null_mut();
+        if unsafe { CryptCATAdminAcquireContext(&mut h_cat_admin, std::ptr::null(), 0) } == 0
+            || h_cat_admin.is_null()
+        {
+            return None;
+        }
+
+        let mut matched_cat_path: Option<String> = None;
+        let mut hash_len: DWORD = 0;
+        unsafe {
+            CryptCATAdminCalcHashFromFileHandle(h_file, &mut hash_len, std::ptr::null_mut(), 0);
+        }
+        if hash_len > 0 && hash_len <= 128 {
+            let mut hash = vec![0u8; hash_len as usize];
+            if unsafe {
+                CryptCATAdminCalcHashFromFileHandle(h_file, &mut hash_len, hash.as_mut_ptr(), 0)
+            } != 0
+            {
+                let mut tag_hex = String::with_capacity((hash_len as usize) * 2);
+                for &b in &hash[..hash_len as usize] {
+                    tag_hex.push_str(&format!("{:02X}", b));
+                }
+                let wide_tag: Vec<u16> = tag_hex.encode_utf16().chain(std::iter::once(0)).collect();
+
+                let mut prev_cat: HANDLE = std::ptr::null_mut();
+                loop {
+                    let h_cat_info = unsafe {
+                        CryptCATAdminEnumCatalogFromHash(
+                            h_cat_admin,
+                            hash.as_ptr(),
+                            hash_len,
+                            0,
+                            &mut prev_cat,
+                        )
+                    };
+                    if h_cat_info.is_null() {
+                        break;
+                    }
+                    let mut cat_info = CATALOG_INFO {
+                        cbStruct: std::mem::size_of::<CATALOG_INFO>() as DWORD,
+                        wszCatalogFile: [0u16; 260],
+                    };
+                    if unsafe { CryptCATCatalogInfoFromContext(h_cat_info, &mut cat_info, 0) } != 0
+                    {
+                        let mut cat_wtd_info = WINTRUST_CATALOG_INFO {
+                            cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as DWORD,
+                            dwCatalogVersion: 0,
+                            pcwszCatalogFilePath: cat_info.wszCatalogFile.as_ptr(),
+                            pcwszMemberTag: wide_tag.as_ptr(),
+                            pcwszMemberFilePath: wide_member_path.as_ptr(),
+                            hMemberFile: h_file,
+                            pbCalculatedFileHash: hash.as_ptr(),
+                            cbCalculatedFileHash: hash_len,
+                            pcCatalogContext: std::ptr::null(),
+                            hCatAdmin: h_cat_admin,
+                        };
+                        let mut action_guid = GUID {
+                            Data1: 0x00AA_C56B,
+                            Data2: 0xCD44,
+                            Data3: 0x11D0,
+                            Data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+                        };
+                        let mut wtd = WINTRUST_DATA {
+                            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as DWORD,
+                            pPolicyCallbackData: std::ptr::null_mut(),
+                            pSIPClientData: std::ptr::null_mut(),
+                            dwUIChoice: WTD_UI_NONE,
+                            fdwRevocationChecks: WTD_REVOKE_NONE,
+                            dwUnionChoice: WTD_CHOICE_CATALOG,
+                            pUnion: (&mut cat_wtd_info as *mut WINTRUST_CATALOG_INFO).cast(),
+                            dwStateAction: WTD_STATEACTION_VERIFY,
+                            hWVTStateData: std::ptr::null_mut(),
+                            pwszURLReference: std::ptr::null(),
+                            dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+                            dwUIContext: 0,
+                            pSignatureSettings: std::ptr::null_mut(),
+                        };
+                        let status = unsafe {
+                            WinVerifyTrust(
+                                INVALID_HANDLE_VALUE,
+                                &mut action_guid,
+                                (&mut wtd as *mut WINTRUST_DATA).cast(),
+                            )
+                        };
+                        wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+                        let _ = unsafe {
+                            WinVerifyTrust(
+                                INVALID_HANDLE_VALUE,
+                                &mut action_guid,
+                                (&mut wtd as *mut WINTRUST_DATA).cast(),
+                            )
+                        };
+                        if status == 0 {
+                            let end = cat_info
+                                .wszCatalogFile
+                                .iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(cat_info.wszCatalogFile.len());
+                            matched_cat_path =
+                                Some(String::from_utf16_lossy(&cat_info.wszCatalogFile[..end]));
+                            let _ = unsafe {
+                                CryptCATAdminReleaseCatalogContext(h_cat_admin, h_cat_info, 0)
+                            };
+                            break;
+                        }
+                    }
+                    prev_cat = h_cat_info;
+                }
+            }
+        }
+
+        let _ = unsafe { CryptCATAdminReleaseContext(h_cat_admin, 0) };
+        matched_cat_path
+    }
+
+    fn extract_signer_cert_details(signed_file_path: &str) -> (String, String, String) {
+        use windows_sys::Win32::Security::Cryptography::{
+            CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
+            CertGetNameStringW, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+            CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+            CMSG_SIGNER_INFO_PARAM,
+        };
+
+        let wide_path: Vec<u16> = signed_file_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dw_encoding: u32 = 0;
+        let mut dw_content_type: u32 = 0;
+        let mut dw_format_type: u32 = 0;
+        let mut h_store: *mut c_void = std::ptr::null_mut();
+        let mut h_msg: *mut c_void = std::ptr::null_mut();
+
+        let ok = unsafe {
+            CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                wide_path.as_ptr().cast(),
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                &mut dw_encoding,
+                &mut dw_content_type,
+                &mut dw_format_type,
+                &mut h_store,
+                &mut h_msg,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || h_store.is_null() {
+            if !h_msg.is_null() {
+                unsafe {
+                    CryptMsgClose(h_msg);
+                }
+            }
+            if !h_store.is_null() {
+                unsafe {
+                    CertCloseStore(h_store, 0);
+                }
+            }
+            return (String::new(), String::new(), String::new());
+        }
+
+        let mut target_serial: Vec<u8> = Vec::new();
+        if !h_msg.is_null() {
+            let mut signer_len: u32 = 0;
+            if unsafe {
+                CryptMsgGetParam(
+                    h_msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut signer_len,
+                )
+            } != 0
+                && signer_len > 0
+                && signer_len <= 65536
+            {
+                let mut buf = vec![0u8; signer_len as usize];
+                if unsafe {
+                    CryptMsgGetParam(
+                        h_msg,
+                        CMSG_SIGNER_INFO_PARAM,
+                        0,
+                        buf.as_mut_ptr().cast(),
+                        &mut signer_len,
+                    )
+                } != 0
+                    && (signer_len as usize) >= std::mem::size_of::<CMSG_SIGNER_INFO>()
+                    && buf.len() >= std::mem::size_of::<CMSG_SIGNER_INFO>()
+                {
+                    let signer = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr() as *const CMSG_SIGNER_INFO)
+                    };
+                    if signer.SerialNumber.cbData > 0
+                        && signer.SerialNumber.cbData <= 64
+                        && !signer.SerialNumber.pbData.is_null()
+                    {
+                        let sl = unsafe {
+                            std::slice::from_raw_parts(
+                                signer.SerialNumber.pbData,
+                                signer.SerialNumber.cbData as usize,
+                            )
+                        };
+                        target_serial.extend_from_slice(sl);
+                    }
+                }
+            }
+        }
+
+        let read_ctx_fields = |ctx: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT| -> (String, String, String) {
+            let mut s_hex = String::new();
+            let mut iss = String::new();
+            let mut subj = String::new();
+            let cert_info = unsafe { (*ctx).pCertInfo };
+            if !cert_info.is_null() {
+                let s_blob = unsafe { &(*cert_info).SerialNumber };
+                if !s_blob.pbData.is_null() && s_blob.cbData > 0 && s_blob.cbData <= 64 {
+                    let sl = unsafe {
+                        std::slice::from_raw_parts(s_blob.pbData, s_blob.cbData as usize)
+                    };
+                    for b in sl.iter().rev() {
+                        s_hex.push_str(&format!("{:02x}", b));
+                    }
+                }
+            }
+            let mut subj_buf = [0u16; 256];
+            let subj_len = unsafe {
+                CertGetNameStringW(
+                    ctx,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    0,
+                    std::ptr::null_mut(),
+                    subj_buf.as_mut_ptr(),
+                    subj_buf.len() as u32,
+                )
+            };
+            if subj_len > 1 {
+                subj = String::from_utf16_lossy(&subj_buf[..(subj_len as usize - 1)]);
+            }
+
+            let mut iss_buf = [0u16; 256];
+            let iss_len = unsafe {
+                CertGetNameStringW(
+                    ctx,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    CERT_NAME_ISSUER_FLAG,
+                    std::ptr::null_mut(),
+                    iss_buf.as_mut_ptr(),
+                    iss_buf.len() as u32,
+                )
+            };
+            if iss_len > 1 {
+                iss = String::from_utf16_lossy(&iss_buf[..(iss_len as usize - 1)]);
+            }
+            (s_hex, iss, subj)
+        };
+
+        let mut serial_hex = String::new();
+        let mut issuer_name = String::new();
+        let mut subject_name = String::new();
+        let mut have_fallback = false;
+
+        let mut prev_ctx = std::ptr::null();
+        loop {
+            let ctx = unsafe { CertEnumCertificatesInStore(h_store, prev_ctx) };
+            if ctx.is_null() {
+                break;
+            }
+            if !have_fallback {
+                let (s, i, sub) = read_ctx_fields(ctx);
+                serial_hex = s;
+                issuer_name = i;
+                subject_name = sub;
+                have_fallback = true;
+            }
+            if !target_serial.is_empty() {
+                let cert_info = unsafe { (*ctx).pCertInfo };
+                if !cert_info.is_null() {
+                    let s_blob = unsafe { &(*cert_info).SerialNumber };
+                    if !s_blob.pbData.is_null() && s_blob.cbData as usize == target_serial.len() {
+                        let sl = unsafe {
+                            std::slice::from_raw_parts(s_blob.pbData, s_blob.cbData as usize)
+                        };
+                        if sl == target_serial.as_slice() {
+                            let (s, i, sub) = read_ctx_fields(ctx);
+                            serial_hex = s;
+                            issuer_name = i;
+                            subject_name = sub;
+                            unsafe {
+                                CertFreeCertificateContext(ctx);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            prev_ctx = ctx;
+        }
+
+        if !have_fallback && !target_serial.is_empty() {
+            for b in target_serial.iter().rev() {
+                serial_hex.push_str(&format!("{:02x}", b));
+            }
+        }
+
+        if !h_msg.is_null() {
+            unsafe {
+                CryptMsgClose(h_msg);
+            }
+        }
+        unsafe {
+            CertCloseStore(h_store, 0);
+        }
+        (serial_hex, issuer_name, subject_name)
+    }
+
+    pub(crate) fn verify_file_or_catalog_signature(
+        path: &Path,
+    ) -> super::WindowsSignatureVerification {
+        static VERIFY_CACHE: OnceLock<
+            RwLock<HashMap<KernelFileIdentityKey, super::WindowsSignatureVerification>>,
+        > = OnceLock::new();
+        let cache = VERIFY_CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(128)));
+
+        let Ok(file) = std::fs::File::open(path) else {
+            return super::WindowsSignatureVerification {
+                signed: false,
+                result: "unreadable".to_string(),
+                serial_number: String::new(),
+                issuer_name: String::new(),
+                subject_name: String::new(),
+            };
+        };
+
+        let key_opt = query_identity_key_from_file(&file);
+        if let Some(ref key) = key_opt {
+            if let Ok(guard) = cache.read() {
+                if let Some(hit) = guard.get(key) {
+                    return hit.clone();
+                }
+            }
+        }
+
+        let embedded_status = verify_authenticode_status(&file);
+        let verification = if embedded_status == 0 {
+            let path_str = path.to_string_lossy().to_string();
+            let (serial_number, issuer_name, subject_name) = extract_signer_cert_details(&path_str);
+            super::WindowsSignatureVerification {
+                signed: true,
+                result: "trusted".to_string(),
+                serial_number,
+                issuer_name,
+                subject_name,
+            }
+        } else if let Some(cat_path) = verify_catalog_and_find_cat_path(&file) {
+            let (serial_number, issuer_name, subject_name) = extract_signer_cert_details(&cat_path);
+            super::WindowsSignatureVerification {
+                signed: true,
+                result: "trusted".to_string(),
+                serial_number,
+                issuer_name,
+                subject_name,
+            }
+        } else {
+            const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
+            const CERT_E_REVOKED: i32 = 0x800B_010Cu32 as i32;
+            let result = match embedded_status {
+                TRUST_E_NOSIGNATURE => "unsigned",
+                CERT_E_REVOKED => "revoked",
+                _ => "untrusted",
+            };
+            super::WindowsSignatureVerification {
+                signed: false,
+                result: result.to_string(),
+                serial_number: String::new(),
+                issuer_name: String::new(),
+                subject_name: String::new(),
+            }
+        };
+
+        if let Some(key) = key_opt {
+            if let Ok(mut guard) = cache.write() {
+                if guard.len() >= 512 {
+                    guard.clear();
+                }
+                guard.insert(key, verification.clone());
+            }
+        }
+        verification
     }
 }

@@ -1,0 +1,169 @@
+# Multi-stage, reproducible formal verification containers for AgentOctopus.
+#
+# Defines independent pinned build targets for Tier 2 provers:
+#   - kani     -> agentoctopus/verifier-kani:latest     (Rust + Kani + CBMC)
+#   - aeneas   -> agentoctopus/verifier-aeneas:latest   (Charon + Aeneas + Lean 4.36.0)
+#   - rocq     -> agentoctopus/verifier-rocq:latest     (Rocq/Coq + MathComp + Opam + Dune)
+#   - isabelle -> agentoctopus/verifier-isabelle:latest (Isabelle2026/HOL + AFP)
+#
+# Build individual targets from repo root:
+#   docker build --target kani     -f docker/Dockerfile.formal-verifiers -t agentoctopus/verifier-kani:latest docker
+#   docker build --target aeneas   -f docker/Dockerfile.formal-verifiers -t agentoctopus/verifier-aeneas:latest docker
+#   docker build --target rocq     -f docker/Dockerfile.formal-verifiers -t agentoctopus/verifier-rocq:latest docker
+#   docker build --target isabelle -f docker/Dockerfile.formal-verifiers -t agentoctopus/verifier-isabelle:latest docker
+
+# =============================================================================
+# Target 1: Kani (Rust + cargo-kani + CBMC)
+# =============================================================================
+FROM ubuntu:24.04 AS kani
+
+ARG RUST_TOOLCHAIN=1.85.0
+ARG KANI_VERSION=0.68.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        git \
+        libssl-dev \
+        pkg-config \
+        python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 verifier \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash verifier \
+    && mkdir -p /work \
+    && chmod 0777 /work
+
+USER verifier
+ENV HOME=/home/verifier \
+    CARGO_HOME=/home/verifier/.cargo \
+    RUSTUP_HOME=/home/verifier/.rustup \
+    PATH="/home/verifier/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+    && cargo install --locked kani-verifier --version "${KANI_VERSION}" \
+    && cargo kani setup
+
+WORKDIR /work
+CMD ["kani", "--version"]
+
+
+# =============================================================================
+# Target 2: Charon + Aeneas (Rust MIR -> LLBC -> Lean 4.36.0)
+# =============================================================================
+FROM ubuntu:24.04 AS aeneas
+
+ARG CHARON_TAG=nightly-2026.12.19
+ARG CHARON_RUST_TOOLCHAIN=nightly-2026-11-25
+ARG AENEAS_TAG=nightly-2026.12.19-ab0f217
+ARG LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        curl \
+        git \
+        libgmp-dev \
+        libssl-dev \
+        pkg-config \
+        python3 \
+        tar \
+        unzip \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 verifier \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash verifier \
+    && mkdir -p /work \
+    && chmod 0777 /work
+
+USER verifier
+ENV HOME=/home/verifier \
+    CARGO_HOME=/home/verifier/.cargo \
+    RUSTUP_HOME=/home/verifier/.rustup \
+    ELAN_HOME=/home/verifier/.elan \
+    PATH="/home/verifier/.local/bin:/home/verifier/.cargo/bin:/home/verifier/.elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RUN mkdir -p "${HOME}/.local/bin" "${HOME}/.local/charon" "${HOME}/.local/aeneas" "${HOME}/.cache/aeneas" \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${CHARON_RUST_TOOLCHAIN}" \
+    && rustup component add --toolchain "${CHARON_RUST_TOOLCHAIN}" rustc-dev llvm-tools rust-src \
+    && curl -fsSL "https://github.com/AeneasVerif/charon/releases/download/${CHARON_TAG}/charon-linux-x86_64.tar.gz" -o /tmp/charon.tar.gz \
+    && tar -xzf /tmp/charon.tar.gz -C "${HOME}/.local/charon" \
+    && rm -f /tmp/charon.tar.gz \
+    && find "${HOME}/.local/charon" -type f -executable -exec sh -c 'ln -sf "$1" "$HOME/.local/bin/$(basename "$1")"' _ {} \; \
+    && curl -fsSL "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_TAG}/aeneas-linux-x86_64.tar.gz" -o /tmp/aeneas.tar.gz \
+    && tar -xzf /tmp/aeneas.tar.gz -C "${HOME}/.local/aeneas" \
+    && rm -f /tmp/aeneas.tar.gz \
+    && aeneas_bin="$(find "${HOME}/.local/aeneas" -type f -name aeneas | head -n 1)" \
+    && test -n "${aeneas_bin}" \
+    && chmod +x "${aeneas_bin}" \
+    && ln -sf "${aeneas_bin}" "${HOME}/.local/bin/aeneas" \
+    && curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+        | sh -s -- -y --no-modify-path --default-toolchain "${LEAN_TOOLCHAIN}" \
+    && elan toolchain install "${LEAN_TOOLCHAIN}" \
+    && elan default "${LEAN_TOOLCHAIN}"
+
+WORKDIR /work
+CMD ["bash", "-lc", "charon version && aeneas -version"]
+
+
+# =============================================================================
+# Target 3: Rocq + MathComp + Opam + Dune
+# =============================================================================
+FROM mathcomp/mathcomp:2.6.0-rocq-prover-9.0 AS rocq
+
+USER root
+RUN mkdir -p /work && chmod 0777 /work
+USER rocq
+
+RUN opam exec -- sh -ec 'command -v dune >/dev/null 2>&1 || opam install -y dune'
+
+WORKDIR /work
+ENTRYPOINT ["opam", "exec", "--"]
+CMD ["rocq", "-v"]
+
+
+# =============================================================================
+# Target 4: Isabelle2026/HOL + Archive of Formal Proofs (AFP)
+# =============================================================================
+FROM makarius/isabelle:Isabelle2026 AS isabelle
+
+ARG INSTALL_AFP=1
+ARG AFP_URL=https://isa-afp.org/release/afp-current.tar.gz
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        tar \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /work /opt/afp \
+    && chmod 0777 /work \
+    && chown -R isabelle:isabelle /opt/afp
+
+USER isabelle
+ENV PATH="/home/isabelle/Isabelle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RUN set -eu; \
+    if [ "${INSTALL_AFP}" = "1" ]; then \
+        curl -fsSL "${AFP_URL}" -o /tmp/afp.tar.gz; \
+        tar -xzf /tmp/afp.tar.gz -C /opt/afp --strip-components=1; \
+        rm -f /tmp/afp.tar.gz; \
+        if [ -d /opt/afp/thys ]; then \
+            isabelle components -u /opt/afp/thys; \
+        fi; \
+    fi
+
+WORKDIR /work
+ENTRYPOINT []
+CMD ["isabelle", "version"]

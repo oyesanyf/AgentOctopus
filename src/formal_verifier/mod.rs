@@ -19,6 +19,7 @@ pub mod obligations;
 pub mod orchestrator;
 pub mod soundness;
 pub mod synthesizer;
+pub mod verified_core;
 
 #[cfg(test)]
 mod tests {
@@ -268,5 +269,200 @@ def verify_seal(a, b):
         assert!(bad_errs
             .iter()
             .any(|e| e.contains("alpha out of valid range")));
+    }
+
+    #[test]
+    fn test_utf8_raw_strings_cartouches_and_non_limiting_external_rust_kani() {
+        let rust_utf8 =
+            "pub const DOC: &str = r#\"arXiv §5 — ≤ 1.0 → safe\"#;\npub fn ok() -> bool { true }\n";
+        assert!(scan_source_str("kani", "utf8.rs", rust_utf8).is_empty());
+        assert!(scan_source_str("verus", "utf8.rs", rust_utf8).is_empty());
+        let isa_utf8 = "text \\<open>arXiv §5 — ≤ 1.0 sorry\\<close>\nlemma ok: True by simp\n";
+        assert!(scan_source_str("isabelle", "utf8.thy", isa_utf8).is_empty());
+
+        let custom_rs = "#![forbid(unsafe_code)]\npub fn add_sat(a: u32, b: u32) -> u32 { a.saturating_add(b) }\n";
+        let ob = extract_proof_obligations(custom_rs, "custom");
+        assert!(!ob.require_security_shell);
+        assert!(ob.validate_coupling().0);
+        let kani_src = super::synthesizer::synthesize_kani_harness_for_source(&ob, Some(custom_rs));
+        assert!(kani_src.contains("#[kani::proof]"));
+        assert!(kani_src.contains("proof_generic_module_smoke"));
+    }
+
+    #[test]
+    fn test_container_naming_args_and_bounded_timeout_cleanup() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::discovery::{
+            build_container_run_args, generate_container_name,
+            run_command_capture_with_timeout_and_cleanup, DOCKER_IMAGE_RUST_LEAN,
+        };
+
+        let n1 = generate_container_name();
+        let n2 = generate_container_name();
+        assert!(n1.starts_with(&format!("a2c-rs-verify-{}-", std::process::id())));
+        assert!(n2.starts_with(&format!("a2c-rs-verify-{}-", std::process::id())));
+        assert_ne!(n1, n2);
+        assert!(n1
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'));
+
+        let args = build_container_run_args(
+            &n1,
+            DOCKER_IMAGE_RUST_LEAN,
+            Path::new("."),
+            &["kani", "/work/kani_harness.rs"],
+        );
+        let name_pos = args
+            .iter()
+            .position(|a| a == "--name")
+            .expect("--name missing");
+        assert_eq!(args[name_pos + 1], n1);
+        assert!(args.iter().any(|a| a == "--rm"));
+        assert!(args.iter().any(|a| a == "--network=none"));
+        assert!(args.iter().any(|a| a == "--cap-drop=ALL"));
+        assert!(args.iter().any(|a| a == "--security-opt=no-new-privileges"));
+
+        let (ok_rc, ok_out, _, ok_to) = if cfg!(windows) {
+            run_command_capture_with_timeout_and_cleanup(
+                Path::new("cmd"),
+                &["/C", "echo", "a2c_ok"],
+                None,
+                &[],
+                Duration::from_secs(5),
+                None::<fn()>,
+            )
+        } else {
+            run_command_capture_with_timeout_and_cleanup(
+                Path::new("sh"),
+                &["-c", "echo a2c_ok"],
+                None,
+                &[],
+                Duration::from_secs(5),
+                None::<fn()>,
+            )
+        };
+        assert_eq!(ok_rc, 0);
+        assert!(!ok_to);
+        assert!(ok_out.contains("a2c_ok"));
+
+        let cleanup_ran = Arc::new(AtomicBool::new(false));
+        let cleanup_flag = Arc::clone(&cleanup_ran);
+        let (to_rc, _, _, timed_out) = if cfg!(windows) {
+            run_command_capture_with_timeout_and_cleanup(
+                Path::new("powershell"),
+                &["-NoProfile", "-Command", "Start-Sleep -Seconds 10"],
+                None,
+                &[],
+                Duration::from_millis(250),
+                Some(move || {
+                    cleanup_flag.store(true, Ordering::SeqCst);
+                }),
+            )
+        } else {
+            run_command_capture_with_timeout_and_cleanup(
+                Path::new("sleep"),
+                &["10"],
+                None,
+                &[],
+                Duration::from_millis(250),
+                Some(move || {
+                    cleanup_flag.store(true, Ordering::SeqCst);
+                }),
+            )
+        };
+        assert!(timed_out);
+        assert_eq!(to_rc, -2);
+        assert!(cleanup_ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_kani_division_free_conformal_and_dafny_rs_differential_and_mathlib_specs() {
+        use super::orchestrator::{
+            canonical_verified_core_differential_outputs,
+            compare_dafny_rs_outputs_against_verified_core,
+        };
+        use super::synthesizer::{
+            synthesize_dafny_rust_oracle_spec, synthesize_mathlib_cslib_lean,
+            synthesize_scilean_numerical_check,
+        };
+
+        let ob = extract_proof_obligations(SAMPLE_PY, "2608.15888");
+        let kani = synthesize_kani_harness(&ob);
+        assert!(kani.contains("fn proof_conformal_p_value_bounds()"));
+        assert!(kani.contains("kani::assume(n_cal <= 255);"));
+        assert!(kani.contains("kani::assume(count_ge <= 512);"));
+        assert!(kani.contains("let prod: u64 = (p as u64) * denom;"));
+        assert!(kani.contains("assert!(prod <= numer);"));
+        assert!(kani.contains("assert!(prod + denom > numer);"));
+        assert!(kani.contains("assert!(prod + (denom - 1u64) >= 1_000_000u64);"));
+        assert!(kani.contains("assert!(conformal_p_value_micro(0, 0) == 1_000_000);"));
+        assert!(kani.contains("assert!(conformal_p_value_micro(0, 99) == 10_000);"));
+        assert!(kani.contains("assert!(conformal_p_value_micro(u32::MAX, u32::MAX) == 1_000_000);"));
+        assert!(!kani.contains("1_000_000u64 / ((n_cal as u64) + 1u64)"));
+
+        assert!(scan_source_str(
+            "lean4",
+            "MathlibCSLibSpec.lean",
+            &synthesize_mathlib_cslib_lean(&ob)
+        )
+        .is_empty());
+        assert!(scan_source_str(
+            "lean4",
+            "SciLeanRiskCheck.lean",
+            &synthesize_scilean_numerical_check(&ob)
+        )
+        .is_empty());
+        assert!(scan_source_str(
+            "dafny",
+            "ArxivOracleRs.dfy",
+            synthesize_dafny_rust_oracle_spec()
+        )
+        .is_empty());
+
+        let mut expected = canonical_verified_core_differential_outputs();
+        assert_eq!(expected.len(), 51);
+        assert_eq!(
+            compare_dafny_rs_outputs_against_verified_core(&expected),
+            Ok(51)
+        );
+
+        expected[7] = !expected[7];
+        let err = compare_dafny_rs_outputs_against_verified_core(&expected).unwrap_err();
+        assert!(err.contains("vec 7"));
+        assert!(err.contains("meet_dim"));
+    }
+
+    #[test]
+    fn test_non_limiting_host_env_classifiers_vs_fail_closed_errors() {
+        use super::orchestrator::{
+            is_docker_daemon_unavailable_error, is_rustc_toolchain_or_linker_unavailable,
+        };
+
+        assert!(is_rustc_toolchain_or_linker_unavailable(
+            "error: linking with `link.exe` failed: exit code: 1181\nLINK : fatal error LNK1181: cannot open input file 'msvcrt.lib'"
+        ));
+        assert!(is_rustc_toolchain_or_linker_unavailable(
+            "error: linker `cc` not found"
+        ));
+        assert!(is_rustc_toolchain_or_linker_unavailable(
+            "error: rustup could not choose a version of rustc to run, because one wasn't specified explicitly"
+        ));
+        assert!(!is_rustc_toolchain_or_linker_unavailable(
+            "error[E0308]: mismatched types\n  --> consensus_driver.rs:12:5"
+        ));
+
+        assert!(is_docker_daemon_unavailable_error(
+            "docker: error during connect: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."
+        ));
+        assert!(is_docker_daemon_unavailable_error(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
+        assert!(!is_docker_daemon_unavailable_error(
+            "/work/MathlibCSLibSpec.lean:42:4: error: type mismatch"
+        ));
     }
 }

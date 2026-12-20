@@ -106,6 +106,8 @@ def verify_paper_multi_prover(
     require_all_selected: bool = False,
     use_rust_engine: bool = False,
     output_dir: Any = None,
+    rust_source_path: Any = None,
+    max_workers: int = 4,
 ) -> Dict[str, Any]:
     """
     Runs the 8-ecosystem formal verification suite (Lean 4/CSLib/SciLean/PaperLib,
@@ -134,6 +136,8 @@ def verify_paper_multi_prover(
         profile=profile,
         output_dir=Path(output_dir) if output_dir else None,
         formal_papers_dir=fp_root if fp_root.is_dir() else None,
+        rust_source_path=Path(rust_source_path) if rust_source_path else None,
+        max_workers=max_workers,
         require_all_selected=require_all_selected,
         use_rust_engine=use_rust_engine,
     )

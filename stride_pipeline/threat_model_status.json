@@ -1,0 +1,162 @@
+{
+  "schema_version": "1.0",
+  "generated_at_utc": "2026-12-20T06:16:56Z",
+  "pipeline_status": "VERIFIED_LIVE",
+  "fail_closed_triggered": false,
+  "verify_live": true,
+  "include_docker": true,
+  "require_all_provers": true,
+  "max_retries": 3,
+  "architecture_nodes_count": 11,
+  "architecture_edges_count": 10,
+  "stride_categories_covered": [
+    "DenialOfService",
+    "ElevationOfPrivilege",
+    "InformationDisclosure",
+    "Repudiation",
+    "Spoofing",
+    "Tampering"
+  ],
+  "threat_count": 6,
+  "unverified_gaps": [],
+  "prover_inventory": {
+    "lean4": {
+      "tier": "tier1_native",
+      "provisioned": true,
+      "detail": "Provisioned native Tier 1 binary at C:\\Users\\oyesa\\.elan\\bin\\lean.exe"
+    },
+    "dafny": {
+      "tier": "tier1_native",
+      "provisioned": true,
+      "detail": "Provisioned native Tier 1 binary at C:\\Users\\oyesa\\.dotnet\\tools\\dafny.exe"
+    },
+    "verus": {
+      "tier": "tier1_native",
+      "provisioned": true,
+      "detail": "Provisioned native Tier 1 binary at C:\\Users\\oyesa\\AppData\\Local\\AgentOctopus\\verifiers\\verus\\verus-x86-win\\verus.exe"
+    },
+    "fstar": {
+      "tier": "tier1_native",
+      "provisioned": true,
+      "detail": "Provisioned native Tier 1 binary at C:\\Users\\oyesa\\AppData\\Local\\AgentOctopus\\verifiers\\fstar\\fstar\\bin\\fstar.exe"
+    },
+    "kani": {
+      "tier": "tier2_docker",
+      "provisioned": true,
+      "detail": "Provisioned Tier 2 Docker image agentoctopus/verifier-kani:latest"
+    },
+    "aeneas": {
+      "tier": "tier2_docker",
+      "provisioned": true,
+      "detail": "Provisioned Tier 2 Docker image agentoctopus/verifier-aeneas:latest"
+    },
+    "rocq": {
+      "tier": "tier2_docker",
+      "provisioned": true,
+      "detail": "Provisioned Tier 2 Docker image agentoctopus/verifier-rocq:latest"
+    },
+    "isabelle": {
+      "tier": "tier2_docker",
+      "provisioned": true,
+      "detail": "Provisioned Tier 2 Docker image agentoctopus/verifier-isabelle:latest"
+    }
+  },
+  "threats": {
+    "STRIDE-S-001": {
+      "category": "Spoofing",
+      "component": "cedar_temporal_gate",
+      "overall_status": "VERIFIED_LIVE",
+      "receipt_path": "stride_pipeline/archive/STRIDE-S-001/receipt.json",
+      "prover_statuses": {
+        "lean4": "PROVED_LIVE",
+        "dafny": "PROVED_LIVE",
+        "verus": "PROVED_LIVE",
+        "fstar": "PROVED_LIVE",
+        "kani": "PROVED_LIVE",
+        "aeneas": "PROVED_LIVE",
+        "rocq": "PROVED_LIVE",
+        "isabelle": "PROVED_LIVE"
+      }
+    },
+    "STRIDE-T-001": {
+      "category": "Tampering",
+      "component": "formal_verifier_gate",
+      "overall_status": "VERIFIED_LIVE",
+      "receipt_path": "stride_pipeline/archive/STRIDE-T-001/receipt.json",
+      "prover_statuses": {
+        "lean4": "PROVED_LIVE",
+        "dafny": "PROVED_LIVE",
+        "verus": "PROVED_LIVE",
+        "fstar": "PROVED_LIVE",
+        "kani": "PROVED_LIVE",
+        "aeneas": "PROVED_LIVE",
+        "rocq": "PROVED_LIVE",
+        "isabelle": "PROVED_LIVE"
+      }
+    },
+    "STRIDE-R-001": {
+      "category": "Repudiation",
+      "component": "merkle_audit_log",
+      "overall_status": "VERIFIED_LIVE",
+      "receipt_path": "stride_pipeline/archive/STRIDE-R-001/receipt.json",
+      "prover_statuses": {
+        "lean4": "PROVED_LIVE",
+        "dafny": "PROVED_LIVE",
+        "verus": "PROVED_LIVE",
+        "fstar": "PROVED_LIVE",
+        "kani": "PROVED_LIVE",
+        "aeneas": "PROVED_LIVE",
+        "rocq": "PROVED_LIVE",
+        "isabelle": "PROVED_LIVE"
+      }
+    },
+    "STRIDE-I-001": {
+      "category": "InformationDisclosure",
+      "component": "loopback_egress_proxy",
+      "overall_status": "VERIFIED_LIVE",
+      "receipt_path": "stride_pipeline/archive/STRIDE-I-001/receipt.json",
+      "prover_statuses": {
+        "lean4": "PROVED_LIVE",
+        "dafny": "PROVED_LIVE",
+        "verus": "PROVED_LIVE",
+        "fstar": "PROVED_LIVE",
+        "kani": "PROVED_LIVE",
+        "aeneas": "PROVED_LIVE",
+        "rocq": "PROVED_LIVE",
+        "isabelle": "PROVED_LIVE"
+      }
+    },
+    "STRIDE-D-001": {
+      "category": "DenialOfService",
+      "component": "wasmtime_tier1_sandbox",
+      "overall_status": "VERIFIED_LIVE",
+      "receipt_path": "stride_pipeline/archive/STRIDE-D-001/receipt.json",
+      "prover_statuses": {
+        "lean4": "PROVED_LIVE",
+        "dafny": "PROVED_LIVE",
+        "verus": "PROVED_LIVE",
+        "fstar": "PROVED_LIVE",
+        "kani": "PROVED_LIVE",
+        "aeneas": "PROVED_LIVE",
+        "rocq": "PROVED_LIVE",
+        "isabelle": "PROVED_LIVE"
+      }
+    },
+    "STRIDE-E-001": {
+      "category": "ElevationOfPrivilege",
+      "component": "tool_execution_gatekeeper",
+      "overall_status": "VERIFIED_LIVE",
+      "receipt_path": "stride_pipeline/archive/STRIDE-E-001/receipt.json",
+      "prover_statuses": {
+        "lean4": "PROVED_LIVE",
+        "dafny": "PROVED_LIVE",
+        "verus": "PROVED_LIVE",
+        "fstar": "PROVED_LIVE",
+        "kani": "PROVED_LIVE",
+        "aeneas": "PROVED_LIVE",
+        "rocq": "PROVED_LIVE",
+        "isabelle": "PROVED_LIVE"
+      }
+    }
+  }
+}

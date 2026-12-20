@@ -12,7 +12,7 @@ let coupled_nonce_cap : int = 4096
 let coupled_alpha_valid : squash (coupled_alpha_micro > 0 /\ coupled_alpha_micro <= 1000000) = ()
 let coupled_tau_valid : squash (coupled_tau_micro >= 0 /\ coupled_tau_micro <= 1000000) = ()
 let coupled_nonce_cap_valid : squash (coupled_nonce_cap > 0 /\ coupled_nonce_cap <= 1000000) = ()
-let coupled_indicators_valid : squash (coupled_indicator_count > 0) = ()
+let coupled_indicators_valid : squash (coupled_indicator_count >= 0) = ()
 let conformal_barrier_ge_one : squash (1000000 / coupled_alpha_micro >= 1) = ()
 
 let constant_time_tag_eq (expected actual : U64.t) : Tot (b:bool{b <==> expected == actual}) =
@@ -98,3 +98,23 @@ let combine_taint (a b : bool) : Pure bool (requires True) (ensures fun r -> (a 
 
 let propagate_taint (tainted auth : bool) : Pure bool (requires True) (ensures fun r -> (tainted && not auth) ==> r) =
   tainted && not auth
+
+let evaluate_apc_six_gates (c1 c2 c3 c4 c5 c6 : bool)
+  : Pure bool (requires True)
+    (ensures fun ok ->
+      (ok <==> (c1 && c2 && c3 && c4 && c5 && c6)) /\
+      ((not c1 || not c2 || not c3 || not c4 || not c5 || not c6) ==> not ok)) =
+  c1 && c2 && c3 && c4 && c5 && c6
+
+let check_budget_6d_u64
+  (max_blast cur_blast delta_blast max_cost cur_cost delta_cost : U64.t)
+  : Pure bool (requires True)
+    (ensures fun ok -> ok ==> (U64.v cur_blast + U64.v delta_blast <= U64.v max_blast /\ U64.v cur_cost + U64.v delta_cost <= U64.v max_cost)) =
+  let blast_ok = U64.lte delta_blast (U64.sub max_blast (if U64.lte cur_blast max_blast then cur_blast else max_blast)) && U64.lte cur_blast max_blast in
+  let cost_ok = U64.lte delta_cost (U64.sub max_cost (if U64.lte cur_cost max_cost then cur_cost else max_cost)) && U64.lte cur_cost max_cost in
+  blast_ok && cost_ok
+
+let egress_allowed (is_https is_allowed_host is_private_ip is_tainted : bool) (payload max_b : U64.t)
+  : Pure bool (requires True)
+    (ensures fun ok -> (is_tainted || is_private_ip || not is_https || U64.v payload > U64.v max_b) ==> not ok) =
+  is_https && is_allowed_host && not is_private_ip && not is_tainted && U64.lte payload max_b

@@ -45,6 +45,179 @@ struct JsonRunSummary {
     sbom_guard: Option<SbomGuardSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runtime_guard: Option<RuntimeGuardVerdictSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolation_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    microvm_fallback_reason: Option<String>,
+}
+
+fn ensure_cli_lineage_hooks_wired() {
+    static WIRED: std::sync::Once = std::sync::Once::new();
+    WIRED.call_once(|| {
+        let file_lineage = Arc::new(crate::security::file_lineage::FileLineageTracker::default());
+        let dlp_lineage = Arc::new(crate::security::dlp_lineage::DlpLineageEngine::default());
+        let persistence_watchdog =
+            Arc::new(crate::security::persistence_watchdog::PersistenceWatchdog::new());
+        crate::security::siquery::wire_default_lineage_hooks(
+            file_lineage,
+            dlp_lineage,
+            persistence_watchdog,
+        );
+    });
+}
+
+/// Lexically resolves non-escaping internal `..` segments (e.g. `src/../Cargo.toml` -> `Cargo.toml`)
+/// while leaving any escaping traversal (`../etc/passwd`, `src/../../etc/passwd`) or percent-encoded
+/// traversal intact so `validate_sandbox_path` denies it fail-closed.
+fn lexically_normalize_confined_relative_path(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.contains('%')
+        || raw.contains('\0')
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || !raw.contains("..")
+    {
+        return None;
+    }
+    // Never normalize drive-letter or device paths here
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+fn kernel_validate_cli_path(raw: &str, is_write: bool) -> Result<(), String> {
+    use agent_octopus_containment_kernel::{validate_sandbox_path, PathVerdict};
+    let normalized_opt = lexically_normalize_confined_relative_path(raw);
+    let effective = normalized_opt.as_deref().unwrap_or(raw);
+    match validate_sandbox_path(effective.as_bytes(), false, is_write) {
+        PathVerdict::AllowRelativeConfined => Ok(()),
+        other => Err(format!(
+            "containment kernel validate_sandbox_path denied '{}' ({:?})",
+            raw, other
+        )),
+    }
+}
+
+fn is_benign_http_header_token(tok: &str, prev_tok: Option<&str>) -> bool {
+    let header_flag = matches!(prev_tok, Some("-H" | "--header"));
+    if !header_flag && !tok.contains(": ") {
+        return false;
+    }
+    if tok.contains('\\') || tok.contains("..") || tok.contains('\0') {
+        return false;
+    }
+    if let Some((name, val)) = tok.split_once(':') {
+        let name = name.trim();
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !val.trim().is_empty()
+    } else {
+        false
+    }
+}
+
+fn extract_dev_cli_path_subtarget<'a>(
+    tok: &'a str,
+    prev_tok: Option<&str>,
+) -> Option<Option<&'a str>> {
+    // 1. Inline code snippet after `-c`, `-e`, `--eval` (e.g. `python -c "d = {'a/b': 1}"`)
+    if matches!(prev_tok, Some("-c" | "-e" | "--eval")) {
+        return Some(None);
+    }
+    // 2. HTTP header argument (e.g. `curl -H "Content-Type: application/json"`)
+    if is_benign_http_header_token(tok, prev_tok) {
+        return Some(None);
+    }
+    // 3. Pytest nodeid (`tests/test_foo.py::test_bar`) -> validate file path before `::`
+    if let Some((file_part, test_part)) = tok.split_once("::") {
+        if !file_part.is_empty()
+            && !test_part.is_empty()
+            && !file_part.contains('\\')
+            && !file_part.contains(":$")
+        {
+            return Some(Some(file_part));
+        }
+    }
+    // 4. Git rev-spec (`HEAD:src/lib.rs`, `main:Cargo.toml`, `origin/main:src/lib.rs`)
+    //    Exclude Windows drive letters (`C:\...`) and NTFS ADS (`file.txt:Zone.Identifier`, `:$DATA`).
+    if let Some((rev, path_part)) = tok.split_once(':') {
+        let is_drive = rev.len() == 1 && rev.as_bytes()[0].is_ascii_alphabetic();
+        let is_ads = path_part.starts_with('$')
+            || path_part.eq_ignore_ascii_case("Zone.Identifier")
+            || rev.contains('.');
+        if !is_drive
+            && !is_ads
+            && !rev.is_empty()
+            && !rev.contains('\\')
+            && !path_part.is_empty()
+            && !path_part.starts_with('/')
+            && !path_part.starts_with('\\')
+            && !path_part.contains(':')
+            && rev
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~' | b'^' | b'/'))
+            && path_part.contains('/')
+        {
+            return Some(Some(path_part));
+        }
+    }
+    // 5. OCI / Docker image reference (`registry.io/org/app:v1`)
+    //    Strictly excludes NTFS ADS (`sub/file.txt:hidden_ads`, `sub/.env:stream`) by rejecting
+    //    any hidden segment (`.` prefix) and requiring either an explicit image flag or a
+    //    registry-hostname first segment (`registry.io/...`) with a dotless repository leaf.
+    if let Some((repo, tag)) = tok.rsplit_once(':') {
+        let is_image_flag = matches!(
+            prev_tok,
+            Some("-t" | "--tag" | "--from" | "--image" | "pull" | "push" | "run" | "inspect")
+        );
+        let mut segments = repo.split('/');
+        let first_seg = segments.next().unwrap_or("");
+        let rest: Vec<&str> = segments.collect();
+        let last_seg = rest.last().copied().unwrap_or("");
+        let has_hidden_seg = first_seg.starts_with('.') || rest.iter().any(|s| s.starts_with('.'));
+        let has_valid_registry_host = !first_seg.is_empty()
+            && first_seg.contains('.')
+            && !first_seg.ends_with('.')
+            && first_seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+        let looks_like_oci_repo = !rest.is_empty()
+            && !repo.contains('\\')
+            && !repo.starts_with('/')
+            && !has_hidden_seg
+            && !repo.contains("..")
+            && !last_seg.is_empty()
+            && !last_seg.contains('.');
+        let looks_like_tag = !tag.is_empty()
+            && !tag.starts_with('$')
+            && !tag.eq_ignore_ascii_case("Zone.Identifier")
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if looks_like_oci_repo && looks_like_tag && (is_image_flag || has_valid_registry_host) {
+            return Some(None);
+        }
+    }
+    None
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1489,6 +1662,15 @@ fn evaluate_cedar_fs_request_deterministic(
             reason: "windows_admin_share_denied".to_string(),
         };
     }
+    for cand in &candidates {
+        if let Err(reason) = kernel_validate_cli_path(cand, action == "fs_write") {
+            return CedarFsIpcResponse {
+                allowed: false,
+                explicit_forbid: true,
+                reason,
+            };
+        }
+    }
 
     let has_permit_action_rule = if action == "fs_read" {
         state.has_fs_read_permit_rule
@@ -2263,7 +2445,10 @@ fn run_preflight_gate(
         return Err(format!("RT-ASP command smuggling guard: {}", reason));
     }
 
-    let check_rtasp_token = |val: &str, orig_tok: &str| -> Result<(), String> {
+    let check_rtasp_token = |val: &str,
+                             orig_tok: &str,
+                             prev_tok: Option<&str>|
+     -> Result<(), String> {
         if let Some((driver_path, driver_hash)) =
             crate::arm::kernel_sentinel_arm::match_byovd_vulnerable_driver(Some(val), None)
         {
@@ -2290,6 +2475,48 @@ fn run_preflight_gate(
                 "Windows administrative UNC share argument '{}' is denied",
                 orig_tok
             ));
+        }
+        {
+            let val_lc = val.trim().to_ascii_lowercase();
+            let is_net_url = val_lc.starts_with("http://")
+                || val_lc.starts_with("https://")
+                || val_lc.starts_with("ws://")
+                || val_lc.starts_with("wss://")
+                || val_lc.starts_with("ftp://");
+            if !is_net_url {
+                let norm_val = normalize_windows_device_namespace_str(val);
+                let check_target = if val_lc.starts_with("file:") {
+                    norm_val.as_str()
+                } else {
+                    val
+                };
+                if check_target.contains('/')
+                    || check_target.contains('\\')
+                    || check_target.starts_with("//")
+                {
+                    // Skip npm-style scoped package tokens (`@scope/pkg`) and URL-free flags
+                    let is_scoped_pkg = orig_tok.starts_with('@')
+                        && !orig_tok.contains('\\')
+                        && !orig_tok.starts_with("@/")
+                        && !orig_tok.starts_with("@.");
+                    if !is_scoped_pkg {
+                        let effective_target =
+                            match extract_dev_cli_path_subtarget(check_target, prev_tok) {
+                                Some(Some(sub)) => Some(sub),
+                                Some(None) => None,
+                                None => Some(check_target),
+                            };
+                        if let Some(target_path) = effective_target {
+                            if let Err(reason) = kernel_validate_cli_path(target_path, false) {
+                                return Err(format!(
+                                    "Kernel path confinement denied argument '{}': {}",
+                                    orig_tok, reason
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(kind) = classify_sensitive_system_path(val) {
             return Err(format!(
@@ -2319,12 +2546,16 @@ fn run_preflight_gate(
         }
         Ok(())
     };
-    for tok in &args.command {
-        check_rtasp_token(tok, tok)?;
+    for (idx, tok) in args.command.iter().enumerate() {
+        let prev_tok = idx
+            .checked_sub(1)
+            .and_then(|i| args.command.get(i))
+            .map(String::as_str);
+        check_rtasp_token(tok, tok, prev_tok)?;
         let unquoted = strip_matching_outer_quotes(tok.trim());
         if let Some(cand) = extract_preflight_arg_candidate(unquoted) {
             if cand != tok {
-                check_rtasp_token(cand, tok)?;
+                check_rtasp_token(cand, tok, prev_tok)?;
             }
         }
     }
@@ -2511,7 +2742,7 @@ fn run_preflight_gate(
                 if sub_cand.is_empty() {
                     continue;
                 }
-                check_rtasp_token(sub_cand, payload)?;
+                check_rtasp_token(sub_cand, payload, None)?;
 
                 let sub_lower = sub_cand.to_ascii_lowercase();
                 if sub_lower.starts_with("http://")
@@ -2685,7 +2916,7 @@ fn run_preflight_gate(
             }
             for candidate_tok in candidate_list {
                 if candidate_tok != first_candidate_tok {
-                    check_rtasp_token(candidate_tok, tok)?;
+                    check_rtasp_token(candidate_tok, tok, None)?;
                 }
 
                 let lower_tok = candidate_tok.to_ascii_lowercase();
@@ -10144,6 +10375,8 @@ fn emit_preflight_denial_with_sbom(
             virtual_patch_shield: None,
             sbom_guard,
             runtime_guard: None,
+            isolation_tier: None,
+            microvm_fallback_reason: None,
         });
     } else {
         eprintln!("[octopus] DENY {}: {}", label, msg);
@@ -10152,6 +10385,7 @@ fn emit_preflight_denial_with_sbom(
 }
 
 pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
+    ensure_cli_lineage_hooks_wired();
     let start = Instant::now();
     let policy = match load_octopus_policy(&args.policy_path) {
         Ok(p) => p,
@@ -10239,6 +10473,9 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                 cwd_str, needle, kind
             ),
         );
+    }
+    if let Err(reason) = kernel_validate_cli_path(&cwd_str, false) {
+        return emit_preflight_denial(&args, start, "cwd-kernel", reason);
     }
 
     if args.baseline_sbom.is_some() ^ args.sbom.is_some() {
@@ -10420,6 +10657,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                             .receipt
                             .as_ref()
                             .and_then(|r| r.runtime_guard_verdict.clone()),
+                        isolation_tier: Some("ENFORCED_OS_WASMTIME".to_string()),
+                        microvm_fallback_reason: None,
                     });
                 }
                 outcome.exit_code
@@ -10441,6 +10680,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                         virtual_patch_shield: Some(shield_active),
                         sbom_guard: sbom_summary,
                         runtime_guard: None,
+                        isolation_tier: Some("ENFORCED_OS_WASMTIME".to_string()),
+                        microvm_fallback_reason: None,
                     });
                 } else {
                     eprintln!("[octopus] DENY wasm: {}", msg);
@@ -10454,124 +10695,191 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
         .as_ref()
         .map(|g| Arc::new(LiveRuntimeMonitor::new(Arc::clone(g))));
 
-    // Optional Micro-VM Isolation Tier (`--sandbox microvm`): closes host-kernel 0-day risk
-    // with read-only rootfs, zero direct NIC, ephemeral scratch wiped on exit, and mandatory
-    // AgentOctopus L7 loopback proxy bridge.
-    if args.sandbox == SandboxMode::MicroVm {
-        let proxy = match start_loopback_proxy_with_monitor(
-            &policy,
-            args.json_output,
-            None,
-            runtime_monitor.clone(),
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                return emit_preflight_denial(&args, start, "microvm-proxy", e);
-            }
-        };
-        let mut spec = crate::security::microvm_runner::MicroVmSpec::default();
-        if let Ok(raw_backend) = std::env::var("OCTOPUS_MICROVM_BACKEND") {
-            if let Some(parsed) =
-                crate::security::microvm_runner::MicroVmBackend::from_str_loose(&raw_backend)
-            {
-                spec.backend = parsed;
-            }
-        }
-        if let Ok(raw_rootfs) = std::env::var("OCTOPUS_MICROVM_ROOTFS") {
-            if !raw_rootfs.trim().is_empty() {
-                spec.rootfs_path = std::path::PathBuf::from(raw_rootfs.trim());
-            }
-        }
-        spec.l7_proxy_endpoint = format!("http://127.0.0.1:{}", proxy.port);
-        spec.command = args.command.clone();
-        spec.timeout_secs = args.timeout_secs.unwrap_or(120).clamp(1, 3600);
+    // Default-on AutoMicroVm & explicit Micro-VM Isolation Tier (`--sandbox microvm` / `auto-microvm`):
+    // closes host-kernel 0-day risk with read-only rootfs, zero direct NIC, ephemeral scratch wiped
+    // on exit, and mandatory AgentOctopus L7 loopback proxy bridge.
+    let mut microvm_fallback_reason: Option<String> = None;
+    if args.sandbox == SandboxMode::MicroVm || args.sandbox == SandboxMode::AutoMicroVm {
+        let caps = crate::security::microvm_runner::probe_microvm_capabilities();
         let dry_run = std::env::var("OCTOPUS_MICROVM_DRY_RUN")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let spec_for_run = spec.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            crate::security::microvm_runner::MicroVmRunner::run(&spec_for_run, dry_run)
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("MICROVM_TASK_JOIN_ERROR: {e}")));
-        let events = proxy.events_snapshot();
-        proxy.shutdown().await;
-        return match res {
-            Ok(report) => {
-                let effective_exit = if report.timed_out {
-                    124
-                } else {
-                    report.exit_code.unwrap_or(0)
-                };
-                let status_str = if report.timed_out {
-                    "timed_out"
-                } else if effective_exit == 0 {
-                    "ok"
-                } else {
-                    "nonzero_exit"
-                };
-                let out_stdout = if report.dry_run {
-                    report.generated_config_preview
-                } else {
-                    report.stdout
-                };
-                if args.json_output {
-                    emit_json_summary(&JsonRunSummary {
-                        status: status_str.to_string(),
-                        exit_code: effective_exit,
-                        timed_out: report.timed_out,
-                        sandbox: args.sandbox.as_str().to_string(),
-                        backend: format!("microvm-{}", report.backend.as_str()),
-                        pid: None,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                        stdout: out_stdout,
-                        stderr: report.stderr,
-                        egress_events: events,
-                        diagnostic: Some(report.reason),
-                        virtual_patch_shield: Some(shield_active),
-                        sbom_guard: sbom_summary,
-                        runtime_guard: None,
-                    });
-                } else {
-                    println!(
-                        "[octopus] MICROVM {}: {}",
-                        status_str.to_uppercase(),
-                        report.reason
-                    );
+        let should_try_microvm =
+            args.sandbox == SandboxMode::MicroVm || caps.any_live_backend_available || dry_run;
+
+        if should_try_microvm {
+            let proxy = match start_loopback_proxy_with_monitor(
+                &policy,
+                args.json_output,
+                None,
+                runtime_monitor.clone(),
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return emit_preflight_denial(&args, start, "microvm-proxy", e);
                 }
-                effective_exit
-            }
-            Err(msg) => {
-                if args.json_output {
-                    emit_json_summary(&JsonRunSummary {
-                        status: "microvm_error".to_string(),
-                        exit_code: EXIT_SANDBOX_FAILURE,
-                        timed_out: false,
-                        sandbox: args.sandbox.as_str().to_string(),
-                        backend: format!("microvm-{}", spec.backend.as_str()),
-                        pid: None,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                        stdout: String::new(),
-                        stderr: msg.clone(),
-                        egress_events: events,
-                        diagnostic: Some(msg),
-                        virtual_patch_shield: Some(shield_active),
-                        sbom_guard: sbom_summary,
-                        runtime_guard: None,
-                    });
-                } else {
-                    eprintln!("[octopus] DENY microvm: {}", msg);
+            };
+            let mut spec = crate::security::microvm_runner::MicroVmSpec::default();
+            spec.backend = caps.recommended_backend;
+            spec.workspace_dir = Some(cwd.clone());
+            if let Ok(raw_backend) = std::env::var("OCTOPUS_MICROVM_BACKEND") {
+                if let Some(parsed) =
+                    crate::security::microvm_runner::MicroVmBackend::from_str_loose(&raw_backend)
+                {
+                    spec.backend = parsed;
                 }
-                EXIT_SANDBOX_FAILURE
             }
-        };
+            if spec.backend == crate::security::microvm_runner::MicroVmBackend::HyperV {
+                let prog_data =
+                    std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+                spec.rootfs_path = Path::new(&prog_data)
+                    .join("AgentOctopus")
+                    .join("microvm")
+                    .join("rootfs.vhdx");
+            }
+            if let Ok(raw_rootfs) = std::env::var("OCTOPUS_MICROVM_ROOTFS") {
+                if !raw_rootfs.trim().is_empty() {
+                    spec.rootfs_path = std::path::PathBuf::from(raw_rootfs.trim());
+                }
+            }
+            spec.l7_proxy_endpoint = format!("http://127.0.0.1:{}", proxy.port);
+            spec.command = args.command.clone();
+            spec.timeout_secs = args.timeout_secs.unwrap_or(120).clamp(1, 3600);
+            let spec_for_run = spec.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::security::microvm_runner::MicroVmRunner::run(&spec_for_run, dry_run)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("MICROVM_TASK_JOIN_ERROR: {e}")));
+            let events = proxy.events_snapshot();
+            proxy.shutdown().await;
+            match res {
+                Ok(report) => {
+                    let effective_exit = if report.timed_out {
+                        124
+                    } else {
+                        report.exit_code.unwrap_or(0)
+                    };
+                    let status_str = if report.timed_out {
+                        "timed_out"
+                    } else if effective_exit == 0 {
+                        "ok"
+                    } else {
+                        "nonzero_exit"
+                    };
+                    let out_stdout = if report.dry_run {
+                        report.generated_config_preview
+                    } else {
+                        report.stdout
+                    };
+                    if args.json_output {
+                        emit_json_summary(&JsonRunSummary {
+                            status: status_str.to_string(),
+                            exit_code: effective_exit,
+                            timed_out: report.timed_out,
+                            sandbox: "microvm".to_string(),
+                            backend: format!("microvm-{}", report.backend.as_str()),
+                            pid: None,
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            stdout: out_stdout,
+                            stderr: report.stderr,
+                            egress_events: events,
+                            diagnostic: Some(report.reason),
+                            virtual_patch_shield: Some(shield_active),
+                            sbom_guard: sbom_summary,
+                            runtime_guard: None,
+                            isolation_tier: Some(if report.launched_live {
+                                "ENFORCED_HYPERVISOR".to_string()
+                            } else {
+                                "MICROVM_DRY_RUN_UNENFORCED".to_string()
+                            }),
+                            microvm_fallback_reason: None,
+                        });
+                    } else {
+                        println!(
+                            "[octopus] MICROVM {}: {}",
+                            status_str.to_uppercase(),
+                            report.reason
+                        );
+                    }
+                    return effective_exit;
+                }
+                Err(msg) => {
+                    if args.sandbox == SandboxMode::MicroVm {
+                        if args.json_output {
+                            emit_json_summary(&JsonRunSummary {
+                                status: "microvm_error".to_string(),
+                                exit_code: EXIT_SANDBOX_FAILURE,
+                                timed_out: false,
+                                sandbox: args.sandbox.as_str().to_string(),
+                                backend: format!("microvm-{}", spec.backend.as_str()),
+                                pid: None,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                stdout: String::new(),
+                                stderr: msg.clone(),
+                                egress_events: events,
+                                diagnostic: Some(msg),
+                                virtual_patch_shield: Some(shield_active),
+                                sbom_guard: sbom_summary,
+                                runtime_guard: None,
+                                isolation_tier: Some("STANDBY_NEEDS_ELEVATION".to_string()),
+                                microvm_fallback_reason: None,
+                            });
+                        } else {
+                            eprintln!("[octopus] DENY microvm: {}", msg);
+                        }
+                        return EXIT_SANDBOX_FAILURE;
+                    }
+                    microvm_fallback_reason = Some(msg);
+                }
+            }
+        } else {
+            microvm_fallback_reason = Some(if caps.notes.is_empty() {
+                "No live Micro-VM hypervisor/rootfs provisioned on host".to_string()
+            } else {
+                caps.notes.join("; ")
+            });
+        }
     }
+
+    let (effective_sandbox, isolation_tier) = if args.sandbox == SandboxMode::AutoMicroVm {
+        #[cfg(windows)]
+        {
+            let can_strict_loopback =
+                crate::security::host_network_isolation::is_current_process_elevated()
+                    || crate::security::guard_service::is_guard_service_connected();
+            if can_strict_loopback {
+                (
+                    SandboxMode::Strict,
+                    "ENFORCED_OS_APPCONTAINER_JOB".to_string(),
+                )
+            } else {
+                let prev = microvm_fallback_reason.take().unwrap_or_default();
+                microvm_fallback_reason = Some(format!(
+                    "{}; unprivileged Windows host without octopus-guard-svc -> Standard JobObject+RestrictedToken+LoopbackProxy (STANDBY_NEEDS_ELEVATION)",
+                    prev
+                ));
+                (SandboxMode::Standard, "ENFORCED_IN_PROCESS".to_string())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                SandboxMode::Strict,
+                "ENFORCED_OS_APPCONTAINER_JOB".to_string(),
+            )
+        }
+    } else if args.sandbox.is_strict() {
+        (args.sandbox, "ENFORCED_OS_APPCONTAINER_JOB".to_string())
+    } else {
+        (args.sandbox, "ENFORCED_IN_PROCESS".to_string())
+    };
 
     #[cfg(windows)]
     let mut ac_profile: Option<crate::security::windows_sandbox::PreparedAppContainerProfile> =
-        if args.sandbox.is_strict() {
+        if effective_sandbox.is_strict() {
             match crate::security::windows_sandbox::PreparedAppContainerProfile::prepare_appcontainer_profile() {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -10581,7 +10889,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                             status: "sandbox_error".to_string(),
                             exit_code: EXIT_SANDBOX_FAILURE,
                             timed_out: false,
-                            sandbox: args.sandbox.as_str().to_string(),
+                            sandbox: effective_sandbox.as_str().to_string(),
                             backend: "windows-appcontainer".to_string(),
                             pid: None,
                             duration_ms: start.elapsed().as_millis() as u64,
@@ -10592,6 +10900,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                             virtual_patch_shield: Some(shield_active),
                             sbom_guard: sbom_summary.clone(),
                             runtime_guard: None,
+                            isolation_tier: Some(isolation_tier.clone()),
+                            microvm_fallback_reason: microvm_fallback_reason.clone(),
                         });
                     } else {
                         eprintln!("[octopus] {}", msg);
@@ -10624,7 +10934,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
     let cedar_fs_handle = match start_cedar_fs_control_server(
         &policy,
         &cwd,
-        args.sandbox,
+        effective_sandbox,
         ac_sid_opt,
         runtime_monitor.clone(),
     )
@@ -10638,7 +10948,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     status: "sandbox_error".to_string(),
                     exit_code: EXIT_SANDBOX_FAILURE,
                     timed_out: false,
-                    sandbox: args.sandbox.as_str().to_string(),
+                    sandbox: effective_sandbox.as_str().to_string(),
                     backend: "cedar-fs-ipc".to_string(),
                     pid: None,
                     duration_ms: start.elapsed().as_millis() as u64,
@@ -10649,6 +10959,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     virtual_patch_shield: Some(shield_active),
                     sbom_guard: sbom_summary,
                     runtime_guard: None,
+                    isolation_tier: Some(isolation_tier.clone()),
+                    microvm_fallback_reason: microvm_fallback_reason.clone(),
                 });
             } else {
                 eprintln!("[octopus] {}", msg);
@@ -10700,7 +11012,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     status: "sandbox_error".to_string(),
                     exit_code: EXIT_SANDBOX_FAILURE,
                     timed_out: false,
-                    sandbox: args.sandbox.as_str().to_string(),
+                    sandbox: effective_sandbox.as_str().to_string(),
                     backend: "loopback-proxy".to_string(),
                     pid: None,
                     duration_ms: start.elapsed().as_millis() as u64,
@@ -10711,6 +11023,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     virtual_patch_shield: Some(shield_active),
                     sbom_guard: sbom_summary,
                     runtime_guard: None,
+                    isolation_tier: Some(isolation_tier.clone()),
+                    microvm_fallback_reason: microvm_fallback_reason.clone(),
                 });
             } else {
                 eprintln!("[octopus] {}", msg);
@@ -10720,7 +11034,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
     };
 
     #[cfg(windows)]
-    let win_ac_blocked_proxy_port = if args.sandbox.is_strict() && !ac_loopback_ok {
+    let win_ac_blocked_proxy_port = if effective_sandbox.is_strict() && !ac_loopback_ok {
         Some(proxy.port)
     } else {
         None
@@ -10779,7 +11093,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                         status: "sandbox_error".to_string(),
                         exit_code: EXIT_SANDBOX_FAILURE,
                         timed_out: false,
-                        sandbox: args.sandbox.as_str().to_string(),
+                        sandbox: effective_sandbox.as_str().to_string(),
                         backend: "python-audit-guard".to_string(),
                         pid: None,
                         duration_ms: start.elapsed().as_millis() as u64,
@@ -10790,6 +11104,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                         virtual_patch_shield: Some(shield_active),
                         sbom_guard: sbom_summary,
                         runtime_guard: None,
+                        isolation_tier: Some(isolation_tier.clone()),
+                        microvm_fallback_reason: microvm_fallback_reason.clone(),
                     });
                 } else {
                     eprintln!("[octopus] {}", msg);
@@ -10826,7 +11142,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
         &cwd,
         &child_env,
         &policy,
-        args.sandbox,
+        effective_sandbox,
         proxy.port,
         py_guard_path,
         cedar_ipc_port,
@@ -10867,7 +11183,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     status: status.to_string(),
                     exit_code: res.exit_code,
                     timed_out: res.timed_out,
-                    sandbox: args.sandbox.as_str().to_string(),
+                    sandbox: effective_sandbox.as_str().to_string(),
                     backend: res.backend,
                     pid: res.pid,
                     duration_ms: start.elapsed().as_millis() as u64,
@@ -10878,6 +11194,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     virtual_patch_shield: Some(shield_active),
                     sbom_guard: sbom_summary,
                     runtime_guard: runtime_guard_summary,
+                    isolation_tier: Some(isolation_tier.clone()),
+                    microvm_fallback_reason: microvm_fallback_reason.clone(),
                 });
             }
             res.exit_code
@@ -10888,7 +11206,7 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     status: "sandbox_error".to_string(),
                     exit_code: EXIT_SANDBOX_FAILURE,
                     timed_out: false,
-                    sandbox: args.sandbox.as_str().to_string(),
+                    sandbox: effective_sandbox.as_str().to_string(),
                     backend: "os-sandbox".to_string(),
                     pid: None,
                     duration_ms: start.elapsed().as_millis() as u64,
@@ -10899,6 +11217,8 @@ pub async fn execute_octopus_run(args: OctopusRunArgs) -> i32 {
                     virtual_patch_shield: Some(shield_active),
                     sbom_guard: sbom_summary,
                     runtime_guard: runtime_guard_summary,
+                    isolation_tier: Some(isolation_tier),
+                    microvm_fallback_reason,
                 });
             } else {
                 eprintln!("[octopus] DENY sandbox: {}", e);
@@ -13219,5 +13539,68 @@ permit (
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_dev_cli_path_subtarget_benign_and_adversarial_ads_matrix() {
+        // Benign dev CLI tokens must be accepted
+        assert_eq!(
+            extract_dev_cli_path_subtarget("Content-Type: application/json", Some("-H")),
+            Some(None)
+        );
+        assert_eq!(
+            extract_dev_cli_path_subtarget("tests/test_foo.py::test_bar", None),
+            Some(Some("tests/test_foo.py"))
+        );
+        assert!(kernel_validate_cli_path("tests/test_foo.py", false).is_ok());
+        assert_eq!(
+            extract_dev_cli_path_subtarget("HEAD:src/lib.rs", None),
+            Some(Some("src/lib.rs"))
+        );
+        assert!(kernel_validate_cli_path("src/lib.rs", false).is_ok());
+        assert_eq!(
+            extract_dev_cli_path_subtarget("registry.io/org/app:v1", Some("-t")),
+            Some(None)
+        );
+        assert_eq!(
+            extract_dev_cli_path_subtarget("registry.io/org/app:v1", None),
+            Some(None)
+        );
+        assert_eq!(
+            extract_dev_cli_path_subtarget("d = {'a/b': 1}", Some("-c")),
+            Some(None)
+        );
+        assert!(kernel_validate_cli_path("src/../Cargo.toml", false).is_ok());
+        assert!(kernel_validate_cli_path(".env.example", false).is_ok());
+        assert!(kernel_validate_cli_path(".git/config", false).is_ok());
+
+        // Adversarial NTFS ADS / secret / traversal smuggling MUST be denied
+        assert_eq!(
+            extract_dev_cli_path_subtarget("sub/file.txt:hidden_ads", None),
+            None,
+            "NTFS ADS on relative file with dot must NOT be mistaken for an OCI image"
+        );
+        assert!(kernel_validate_cli_path("sub/file.txt:hidden_ads", false).is_err());
+
+        assert_eq!(
+            extract_dev_cli_path_subtarget("sub/.env:stream", None),
+            None,
+            "NTFS ADS on .env must NOT be mistaken for an OCI image"
+        );
+        assert!(kernel_validate_cli_path("sub/.env:stream", false).is_err());
+        assert!(kernel_validate_cli_path(".env", false).is_err());
+        assert!(kernel_validate_cli_path(".git/config", true).is_err());
+        assert!(kernel_validate_cli_path("src/../../etc/passwd", false).is_err());
+
+        // Adversarial git/pytest traversal subtargets must still be denied by kernel
+        let git_sub = extract_dev_cli_path_subtarget("HEAD:../../.env", None)
+            .flatten()
+            .unwrap_or("HEAD:../../.env");
+        assert!(kernel_validate_cli_path(git_sub, false).is_err());
+
+        let pytest_sub = extract_dev_cli_path_subtarget("../../.ssh/id_rsa::test_x", None)
+            .flatten()
+            .unwrap_or("../../.ssh/id_rsa::test_x");
+        assert!(kernel_validate_cli_path(pytest_sub, false).is_err());
     }
 }

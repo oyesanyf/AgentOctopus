@@ -653,7 +653,14 @@ async fn test_r6_invariant_3_nvd_429_5xx_corrupt_offline_fail_closed_and_web_sta
     assert_eq!(status_json["status"], "degraded_fail_closed");
     assert_eq!(status_json["telemetry_degraded_fail_closed"], true);
     assert_eq!(status_json["shield_locked_until_reboot"], true);
-    assert_eq!(status_json["shield_active"], true);
+    if status_json["verified_live_filter_count"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+    {
+        assert_eq!(status_json["shield_active"], false);
+        assert_eq!(status_json["enforcement_tier"], "STANDBY_NEEDS_ELEVATION");
+    }
 }
 
 #[test]

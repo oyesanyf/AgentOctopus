@@ -70,19 +70,6 @@ pub fn query_live_os_process_sockets() -> Vec<OsQueryProcessSocketRow> {
                     state: state_str.clone(),
                 });
             }
-        } else {
-            rows.push(OsQueryProcessSocketRow {
-                pid,
-                parent_pid,
-                process_name: process_name.clone(),
-                image_path: image_path.clone(),
-                command_line: cmdline.clone(),
-                local_port: 0,
-                remote_address: String::new(),
-                remote_port: 0,
-                direction: "NONE".to_string(),
-                state: "RUNNING".to_string(),
-            });
         }
     }
     rows
@@ -94,10 +81,12 @@ type KernelTcpTableByPid = HashMap<u32, Vec<KernelTcpSocketEntry>>;
 #[cfg(target_os = "windows")]
 fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
     use std::collections::HashSet;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_ALL: i32 = 5;
+    const UDP_TABLE_OWNER_PID: i32 = 1;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     #[repr(C)]
@@ -111,6 +100,36 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
         dw_owning_pid: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        uc_remote_addr: [u8; 16],
+        dw_remote_scope_id: u32,
+        dw_remote_port: u32,
+        dw_state: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibUdpRowOwnerPid {
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibUdp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        dw_owning_pid: u32,
+    }
+
     #[link(name = "iphlpapi")]
     extern "system" {
         fn GetExtendedTcpTable(
@@ -121,10 +140,19 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
             table_class: i32,
             reserved: u32,
         ) -> u32;
+        fn GetExtendedUdpTable(
+            p_udp_table: *mut u8,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: i32,
+            reserved: u32,
+        ) -> u32;
     }
 
     let mut map: KernelTcpTableByPid = HashMap::new();
     unsafe {
+        // 1. IPv4 TCP (`AF_INET`)
         let mut size: u32 = 0;
         let res = GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -134,103 +162,165 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
             TCP_TABLE_OWNER_PID_ALL,
             0,
         );
-        if res != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-            return map;
+        if res == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+            let mut buf = vec![0u8; size as usize];
+            if GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            ) == 0
+                && buf.len() >= 4
+            {
+                let num_entries = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
+                let rows_ptr = buf.as_ptr().add(4) as *const MibTcpRowOwnerPid;
+                let max_rows =
+                    (buf.len().saturating_sub(4)) / std::mem::size_of::<MibTcpRowOwnerPid>();
+                let count = num_entries.min(max_rows);
+
+                let mut listening_ports = HashSet::new();
+                for i in 0..count {
+                    let row = std::ptr::read_unaligned(rows_ptr.add(i));
+                    if row.dw_state == 2 {
+                        let lport = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                        listening_ports.insert(lport);
+                    }
+                }
+
+                for i in 0..count {
+                    let row = std::ptr::read_unaligned(rows_ptr.add(i));
+                    let local_ip = Ipv4Addr::from(u32::from_be(row.dw_local_addr));
+                    let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+
+                    if row.dw_state == 2 {
+                        map.entry(row.dw_owning_pid).or_default().push((
+                            local_port,
+                            local_ip.to_string(),
+                            0,
+                            "INCOMING".to_string(),
+                            "LISTEN".to_string(),
+                        ));
+                    } else if row.dw_state == 3 {
+                        let remote_ip = Ipv4Addr::from(u32::from_be(row.dw_remote_addr));
+                        if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                            continue;
+                        }
+                        let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
+                        map.entry(row.dw_owning_pid).or_default().push((
+                            local_port,
+                            remote_ip.to_string(),
+                            remote_port,
+                            "OUTGOING".to_string(),
+                            "SYN_SENT".to_string(),
+                        ));
+                    } else if row.dw_state == 5 {
+                        let remote_ip = Ipv4Addr::from(u32::from_be(row.dw_remote_addr));
+                        if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                            continue;
+                        }
+                        let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
+                        let is_incoming = listening_ports.contains(&local_port)
+                            || (local_port < 49152 && remote_port >= 49152);
+                        let direction = if is_incoming { "INCOMING" } else { "OUTGOING" };
+                        map.entry(row.dw_owning_pid).or_default().push((
+                            local_port,
+                            remote_ip.to_string(),
+                            remote_port,
+                            direction.to_string(),
+                            "ESTABLISHED".to_string(),
+                        ));
+                    }
+                }
+            }
         }
-        let mut buf = vec![0u8; size as usize];
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr(),
-            &mut size,
+
+        // 2. IPv6 TCP (`AF_INET6`)
+        let mut size6: u32 = 0;
+        let res6 = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size6,
             0,
-            AF_INET,
+            AF_INET6,
             TCP_TABLE_OWNER_PID_ALL,
             0,
-        ) != 0
-        {
-            return map;
-        }
-        let num_entries = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        let rows_ptr = buf.as_ptr().add(4) as *const MibTcpRowOwnerPid;
-        let max_rows = (buf.len().saturating_sub(4)) / std::mem::size_of::<MibTcpRowOwnerPid>();
-        let count = num_entries.min(max_rows);
+        );
+        if res6 == ERROR_INSUFFICIENT_BUFFER && size6 > 0 {
+            let mut buf6 = vec![0u8; size6 as usize];
+            if GetExtendedTcpTable(
+                buf6.as_mut_ptr(),
+                &mut size6,
+                0,
+                AF_INET6,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            ) == 0
+                && buf6.len() >= 4
+            {
+                let num_entries6 = std::ptr::read_unaligned(buf6.as_ptr() as *const u32) as usize;
+                let rows_ptr6 = buf6.as_ptr().add(4) as *const MibTcp6RowOwnerPid;
+                let max_rows6 =
+                    (buf6.len().saturating_sub(4)) / std::mem::size_of::<MibTcp6RowOwnerPid>();
+                let count6 = num_entries6.min(max_rows6);
 
-        let mut listening_ports = HashSet::new();
-        for i in 0..count {
-            let row = std::ptr::read_unaligned(rows_ptr.add(i));
-            if row.dw_state == 2 {
-                let lport = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
-                listening_ports.insert(lport);
+                let mut listening_ports6 = HashSet::new();
+                for i in 0..count6 {
+                    let row = std::ptr::read_unaligned(rows_ptr6.add(i));
+                    if row.dw_state == 2 {
+                        let lport = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+                        listening_ports6.insert(lport);
+                    }
+                }
+
+                for i in 0..count6 {
+                    let row = std::ptr::read_unaligned(rows_ptr6.add(i));
+                    let local_ip = Ipv6Addr::from(row.uc_local_addr);
+                    let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
+
+                    if row.dw_state == 2 {
+                        map.entry(row.dw_owning_pid).or_default().push((
+                            local_port,
+                            local_ip.to_string(),
+                            0,
+                            "INCOMING".to_string(),
+                            "LISTEN".to_string(),
+                        ));
+                    } else if row.dw_state == 3 {
+                        let remote_ip = Ipv6Addr::from(row.uc_remote_addr);
+                        if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                            continue;
+                        }
+                        let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
+                        map.entry(row.dw_owning_pid).or_default().push((
+                            local_port,
+                            remote_ip.to_string(),
+                            remote_port,
+                            "OUTGOING".to_string(),
+                            "SYN_SENT".to_string(),
+                        ));
+                    } else if row.dw_state == 5 {
+                        let remote_ip = Ipv6Addr::from(row.uc_remote_addr);
+                        if remote_ip.is_loopback() || remote_ip.is_unspecified() {
+                            continue;
+                        }
+                        let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
+                        let is_incoming = listening_ports6.contains(&local_port)
+                            || (local_port < 49152 && remote_port >= 49152);
+                        let direction = if is_incoming { "INCOMING" } else { "OUTGOING" };
+                        map.entry(row.dw_owning_pid).or_default().push((
+                            local_port,
+                            remote_ip.to_string(),
+                            remote_port,
+                            direction.to_string(),
+                            "ESTABLISHED".to_string(),
+                        ));
+                    }
+                }
             }
         }
 
-        for i in 0..count {
-            let row = std::ptr::read_unaligned(rows_ptr.add(i));
-            let local_ip = Ipv4Addr::from(u32::from_be(row.dw_local_addr));
-            let local_port = u16::from_be((row.dw_local_port & 0xFFFF) as u16);
-
-            if row.dw_state == 2 {
-                map.entry(row.dw_owning_pid).or_default().push((
-                    local_port,
-                    local_ip.to_string(),
-                    0,
-                    "INCOMING".to_string(),
-                    "LISTEN".to_string(),
-                ));
-            } else if row.dw_state == 3 {
-                // MIB_TCP_STATE_SYN_SENT: active outbound connection probe (crucial for catching
-                // LAN/IoT port scanning against closed/firewalled hosts before ESTABLISHED).
-                let remote_ip = Ipv4Addr::from(u32::from_be(row.dw_remote_addr));
-                if remote_ip.is_loopback() || remote_ip.is_unspecified() {
-                    continue;
-                }
-                let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
-                map.entry(row.dw_owning_pid).or_default().push((
-                    local_port,
-                    remote_ip.to_string(),
-                    remote_port,
-                    "OUTGOING".to_string(),
-                    "SYN_SENT".to_string(),
-                ));
-            } else if row.dw_state == 5 {
-                let remote_ip = Ipv4Addr::from(u32::from_be(row.dw_remote_addr));
-                if remote_ip.is_loopback() || remote_ip.is_unspecified() {
-                    continue;
-                }
-                let remote_port = u16::from_be((row.dw_remote_port & 0xFFFF) as u16);
-                let is_incoming = listening_ports.contains(&local_port)
-                    || (local_port < 49152 && remote_port >= 49152);
-                let direction = if is_incoming { "INCOMING" } else { "OUTGOING" };
-                map.entry(row.dw_owning_pid).or_default().push((
-                    local_port,
-                    remote_ip.to_string(),
-                    remote_port,
-                    direction.to_string(),
-                    "ESTABLISHED".to_string(),
-                ));
-            }
-        }
-
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct MibUdpRowOwnerPid {
-            dw_local_addr: u32,
-            dw_local_port: u32,
-            dw_owning_pid: u32,
-        }
-
-        #[link(name = "iphlpapi")]
-        extern "system" {
-            fn GetExtendedUdpTable(
-                p_udp_table: *mut u8,
-                pdw_size: *mut u32,
-                b_order: i32,
-                ul_af: u32,
-                table_class: i32,
-                reserved: u32,
-            ) -> u32;
-        }
-
-        const UDP_TABLE_OWNER_PID: i32 = 1;
+        // 3. IPv4 UDP (`AF_INET`)
         let mut udp_size: u32 = 0;
         let udp_res = GetExtendedUdpTable(
             std::ptr::null_mut(),
@@ -250,6 +340,7 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
                 UDP_TABLE_OWNER_PID,
                 0,
             ) == 0
+                && udp_buf.len() >= 4
             {
                 let udp_entries = std::ptr::read_unaligned(udp_buf.as_ptr() as *const u32) as usize;
                 let udp_rows_ptr = udp_buf.as_ptr().add(4) as *const MibUdpRowOwnerPid;
@@ -270,7 +361,57 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
                     map.entry(urow.dw_owning_pid).or_default().push((
                         local_port,
                         local_ip.to_string(),
-                        53,
+                        0,
+                        dir.to_string(),
+                        "UDP_ACTIVE".to_string(),
+                    ));
+                }
+            }
+        }
+
+        // 4. IPv6 UDP (`AF_INET6`)
+        let mut udp6_size: u32 = 0;
+        let udp6_res = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut udp6_size,
+            0,
+            AF_INET6,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if udp6_res == ERROR_INSUFFICIENT_BUFFER && udp6_size > 0 {
+            let mut udp6_buf = vec![0u8; udp6_size as usize];
+            if GetExtendedUdpTable(
+                udp6_buf.as_mut_ptr(),
+                &mut udp6_size,
+                0,
+                AF_INET6,
+                UDP_TABLE_OWNER_PID,
+                0,
+            ) == 0
+                && udp6_buf.len() >= 4
+            {
+                let udp6_entries =
+                    std::ptr::read_unaligned(udp6_buf.as_ptr() as *const u32) as usize;
+                let udp6_rows_ptr = udp6_buf.as_ptr().add(4) as *const MibUdp6RowOwnerPid;
+                let max_udp6 =
+                    (udp6_buf.len().saturating_sub(4)) / std::mem::size_of::<MibUdp6RowOwnerPid>();
+                for i in 0..udp6_entries.min(max_udp6) {
+                    let urow = std::ptr::read_unaligned(udp6_rows_ptr.add(i));
+                    let local_ip = Ipv6Addr::from(urow.uc_local_addr);
+                    if local_ip.is_loopback() {
+                        continue;
+                    }
+                    let local_port = u16::from_be((urow.dw_local_port & 0xFFFF) as u16);
+                    let dir = if local_port == 53 || local_port == 5353 || local_port < 49152 {
+                        "INCOMING/UDP"
+                    } else {
+                        "OUTGOING/UDP"
+                    };
+                    map.entry(urow.dw_owning_pid).or_default().push((
+                        local_port,
+                        local_ip.to_string(),
+                        0,
                         dir.to_string(),
                         "UDP_ACTIVE".to_string(),
                     ));
@@ -282,19 +423,18 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
 }
 
 #[cfg(target_os = "linux")]
-fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
-    let mut map: KernelTcpTableByPid = HashMap::new();
-    let Ok(raw) = std::fs::read_to_string("/proc/net/tcp") else {
-        return map;
-    };
-
-    let mut inode_map: HashMap<u64, (u16, String, u16, String, String)> = HashMap::new();
+fn parse_linux_proc_net_into_inode_map(
+    raw: &str,
+    is_ipv6: bool,
+    is_udp: bool,
+    inode_map: &mut HashMap<u64, Vec<KernelTcpSocketEntry>>,
+) {
     for line in raw.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 10 {
             continue;
         }
-        let Some((_l_ip_hex, l_port_hex)) = cols[1].split_once(':') else {
+        let Some((l_ip_hex, l_port_hex)) = cols[1].split_once(':') else {
             continue;
         };
         let Some((r_ip_hex, r_port_hex)) = cols[2].split_once(':') else {
@@ -309,39 +449,86 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
         let Ok(inode) = cols[9].parse::<u64>() else {
             continue;
         };
+        if inode == 0 {
+            continue;
+        }
 
-        let l_ip_str = decode_proc_net_ipv4_hex(_l_ip_hex);
-        let r_ip_str = decode_proc_net_ipv4_hex(r_ip_hex);
-        let is_listen = cols[3] == "0A";
-        let is_syn_sent = cols[3] == "02";
-        let is_established = cols[3] == "01";
-        let direction = if is_listen {
-            "INCOMING"
-        } else if (is_established || is_syn_sent) && r_port > 0 {
-            "OUTGOING"
+        let l_ip_str = if is_ipv6 {
+            decode_proc_net_ipv6_hex(l_ip_hex)
         } else {
-            "OTHER"
+            decode_proc_net_ipv4_hex(l_ip_hex)
         };
-        let state = if is_listen {
-            "LISTEN"
-        } else if is_established {
-            "ESTABLISHED"
-        } else if is_syn_sent {
-            "SYN_SENT"
+        let r_ip_str = if is_ipv6 {
+            decode_proc_net_ipv6_hex(r_ip_hex)
         } else {
-            "OTHER"
+            decode_proc_net_ipv4_hex(r_ip_hex)
         };
 
-        inode_map.insert(
-            inode,
-            (
+        if is_udp {
+            let dir = if r_port > 0 {
+                "OUTGOING/UDP"
+            } else if l_port == 53 || l_port == 5353 || l_port < 49152 {
+                "INCOMING/UDP"
+            } else {
+                "OUTGOING/UDP"
+            };
+            let addr = if r_port > 0 { r_ip_str } else { l_ip_str };
+            inode_map.entry(inode).or_default().push((
+                l_port,
+                addr,
+                r_port,
+                dir.to_string(),
+                "UDP_ACTIVE".to_string(),
+            ));
+        } else {
+            let is_listen = cols[3] == "0A";
+            let is_syn_sent = cols[3] == "02";
+            let is_established = cols[3] == "01";
+            let direction = if is_listen {
+                "INCOMING"
+            } else if (is_established || is_syn_sent) && r_port > 0 {
+                "OUTGOING"
+            } else {
+                "OTHER"
+            };
+            let state = if is_listen {
+                "LISTEN"
+            } else if is_established {
+                "ESTABLISHED"
+            } else if is_syn_sent {
+                "SYN_SENT"
+            } else {
+                "OTHER"
+            };
+            inode_map.entry(inode).or_default().push((
                 l_port,
                 if is_listen { l_ip_str } else { r_ip_str },
                 r_port,
                 direction.to_string(),
                 state.to_string(),
-            ),
-        );
+            ));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
+    let mut map: KernelTcpTableByPid = HashMap::new();
+    let mut inode_map: HashMap<u64, Vec<KernelTcpSocketEntry>> = HashMap::new();
+
+    for (path, is_ipv6, is_udp) in [
+        ("/proc/net/tcp", false, false),
+        ("/proc/net/tcp6", true, false),
+        ("/proc/net/udp", false, true),
+        ("/proc/net/udp6", true, true),
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            parse_linux_proc_net_into_inode_map(&raw, is_ipv6, is_udp, &mut inode_map);
+        }
+    }
+
+    if inode_map.is_empty() {
+        return map;
     }
 
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -357,8 +544,10 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
                             if target_str.starts_with("socket:[") && target_str.ends_with(']') {
                                 let inode_str = &target_str[8..target_str.len() - 1];
                                 if let Ok(inode) = inode_str.parse::<u64>() {
-                                    if let Some(sock_info) = inode_map.get(&inode) {
-                                        map.entry(pid).or_default().push(sock_info.clone());
+                                    if let Some(sock_list) = inode_map.get(&inode) {
+                                        for sock_info in sock_list {
+                                            map.entry(pid).or_default().push(sock_info.clone());
+                                        }
                                     }
                                 }
                             }
@@ -383,6 +572,26 @@ fn decode_proc_net_ipv4_hex(hex_str: &str) -> String {
         if let Ok(raw) = u32::from_str_radix(hex_str, 16) {
             let [a, b, c, d] = raw.to_le_bytes();
             return format!("{a}.{b}.{c}.{d}");
+        }
+    }
+    hex_str.to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn decode_proc_net_ipv6_hex(hex_str: &str) -> String {
+    if hex_str.len() == 32 {
+        let mut bytes = [0u8; 16];
+        let mut ok = true;
+        for w in 0..4 {
+            if let Ok(word) = u32::from_str_radix(&hex_str[w * 8..(w + 1) * 8], 16) {
+                bytes[w * 4..w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return std::net::Ipv6Addr::from(bytes).to_string();
         }
     }
     hex_str.to_string()
@@ -729,5 +938,17 @@ mod tests {
     fn test_query_live_os_process_sockets() {
         let rows = query_live_os_process_sockets();
         assert!(!rows.is_empty(), "Should discover live OS process sockets");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.direction == "NONE" || r.state == "RUNNING"),
+            "Must never emit placeholder non-socket rows"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.state == "UDP_ACTIVE" && r.remote_port == 53),
+            "Windows UDP rows must never hardcode remote_port = 53"
+        );
     }
 }

@@ -1,4 +1,6 @@
 use crate::core::types::{ArmRole, OctopusSecurityError};
+use crate::security::formal_attestation::FormalGateAttestation;
+use crate::security::proof_gated_promotion::ProofGatedPromotion;
 use crate::security::CedarAuthorizationGateway;
 use rand::RngCore;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,7 +209,8 @@ impl CedarGate {
         Ok(())
     }
 
-    /// Hot-loads a monotonic tighten-only `forbid` policy into the live `CedarGate` engine.
+    /// Hot-loads a monotonic tighten-only `forbid` policy into the live `CedarGate` engine,
+    /// routed unconditionally through [`ProofGatedPromotion`].
     pub fn add_tighten_only_forbid_policy(
         &self,
         policy_id: Option<&str>,
@@ -221,6 +224,21 @@ impl CedarGate {
         guard
             .engine()
             .add_tighten_only_forbid_policy(policy_id, policy_text)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_formal_attestation(self, attestation: Arc<FormalGateAttestation>) -> Self {
+        if let Ok(guard) = self.gateway.try_read() {
+            guard.engine().set_formal_attestation(attestation);
+        }
+        self
+    }
+
+    #[doc(hidden)]
+    pub async fn set_promotion_gate(&self, gate: Arc<ProofGatedPromotion>) {
+        let guard = self.gateway.read().await;
+        guard.engine().set_promotion_gate(gate);
     }
 
     pub fn gateway(&self) -> Arc<RwLock<CedarAuthorizationGateway>> {

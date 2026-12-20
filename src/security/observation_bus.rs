@@ -6,9 +6,11 @@
 //! catching quiet single-layer evasion scoped strictly per `subject_id`.
 
 use super::graduated_killswitch::GraduatedKillLevel;
+use crate::security::formal_attestation::FormalGateAttestation;
 use crate::security::log_sanitizer::LogSanitizer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 /// Maximum number of signals retained in the shared observation bus ring.
 pub const MAX_BUS_EVENTS: usize = 2048;
@@ -46,6 +48,8 @@ pub enum SignalSource {
     DwmAnalyzer,
     ReverseLlmAdvisor,
     TarpitDecoy,
+    OsEventOrchestrator,
+    FormalVerifier,
 }
 
 impl SignalSource {
@@ -55,7 +59,7 @@ impl SignalSource {
     pub const fn is_critical_control_plane(self) -> bool {
         matches!(
             self,
-            Self::SentinelRing | Self::BendGate | Self::CedarPolicy
+            Self::SentinelRing | Self::BendGate | Self::CedarPolicy | Self::FormalVerifier
         )
     }
 
@@ -81,6 +85,8 @@ impl SignalSource {
             Self::DwmAnalyzer => "dwm_analyzer",
             Self::ReverseLlmAdvisor => "reverse_llm_advisor",
             Self::TarpitDecoy => "tarpit_decoy",
+            Self::OsEventOrchestrator => "os_event_orchestrator",
+            Self::FormalVerifier => "formal_verifier",
         }
     }
 }
@@ -298,6 +304,7 @@ pub struct ObservationBus {
     tampered_sources: BTreeSet<SignalSource>,
     missing_sources: BTreeSet<SignalSource>,
     clock_regressed_sources: BTreeSet<SignalSource>,
+    formal_attestation: Option<Arc<FormalGateAttestation>>,
     next_seq: u64,
     total_pushed: u64,
     total_critical_events: u64,
@@ -321,11 +328,209 @@ impl ObservationBus {
             tampered_sources: BTreeSet::new(),
             missing_sources: BTreeSet::new(),
             clock_regressed_sources: BTreeSet::new(),
+            formal_attestation: None,
             next_seq: 1,
             total_pushed: 0,
             total_critical_events: 0,
             total_evicted_high_sev: 0,
         }
+    }
+
+    /// Attaches a [`FormalGateAttestation`] fail-closed latch to this observation bus.
+    pub fn attach_formal_attestation(&mut self, attestation: Arc<FormalGateAttestation>) {
+        self.formal_attestation = Some(attestation);
+    }
+
+    /// Builder helper attaching a [`FormalGateAttestation`] fail-closed latch.
+    #[must_use]
+    pub fn with_formal_attestation(mut self, attestation: Arc<FormalGateAttestation>) -> Self {
+        self.formal_attestation = Some(attestation);
+        self
+    }
+
+    /// Returns the attached [`FormalGateAttestation`] handle, if configured.
+    #[must_use]
+    pub fn formal_attestation(&self) -> Option<&Arc<FormalGateAttestation>> {
+        self.formal_attestation.as_ref()
+    }
+
+    /// Synchronizes an attached [`FormalGateAttestation`] latch onto the bus.
+    ///
+    /// When the latch is unhealthy (`!attestation.is_healthy()`), marks `SignalSource::FormalVerifier`
+    /// as tampered and emits a `Critical` `SignalKind::IntegrityTamper` signal onto the bus.
+    pub fn sync_formal_attestation(&mut self, now_secs: u64) -> Option<ObservationSignal> {
+        let att = self.formal_attestation.as_ref()?;
+        if att.is_healthy() {
+            if self
+                .tampered_sources
+                .contains(&SignalSource::FormalVerifier)
+            {
+                self.clear_watcher_faults(SignalSource::FormalVerifier, now_secs);
+            }
+            return None;
+        }
+        let snap = att.snapshot();
+        self.mark_watcher_tampered(SignalSource::FormalVerifier);
+        let reason = snap
+            .last_failure_reason
+            .unwrap_or_else(|| "FormalGateAttestation unhealthy or tamper-latched".to_string());
+        let sig = ObservationSignal::new(
+            snap.generation.max(1),
+            SignalSource::FormalVerifier,
+            SignalKind::IntegrityTamper,
+            SignalSeverity::Critical,
+            "formal_gate_attestation",
+            reason,
+            now_secs,
+        );
+        Some(self.push(sig))
+    }
+
+    /// Records the outcome of a [`crate::formal_verifier::orchestrator::MultiProverReport`]
+    /// onto the observation bus under [`SignalSource::FormalVerifier`].
+    ///
+    /// - Soundness tamper (escape hatch or unauthorized axiom) -> marks `FormalVerifier` tampered
+    ///   and emits `Critical` `SignalKind::IntegrityTamper`.
+    /// - Prover refutation / AST coupling / kernel conformance failure -> emits `High`
+    ///   `SignalKind::PolicyDeny` and `Medium` `SignalKind::BenchmarkRegression`.
+    /// - Clean verification pass -> emits `Info` `SignalKind::WatcherHeartbeat`.
+    pub fn record_formal_verification_report(
+        &mut self,
+        report: &crate::formal_verifier::orchestrator::MultiProverReport,
+        now_secs: u64,
+    ) -> Vec<ObservationSignal> {
+        let mut emitted = Vec::new();
+        let subject = format!("formal_verifier:{}", report.arxiv_id);
+
+        let soundness_breaches: Vec<String> = report
+            .results
+            .iter()
+            .filter(|r| {
+                !r.soundness_audit_passed
+                    || !r.escape_hatches_found.is_empty()
+                    || !r.axioms_or_assumptions.is_empty()
+            })
+            .map(|r| {
+                format!(
+                    "{}(escapes={},axioms={})",
+                    r.backend.as_str(),
+                    r.escape_hatches_found.join(","),
+                    r.axioms_or_assumptions.join(",")
+                )
+            })
+            .collect();
+
+        if !soundness_breaches.is_empty() || !report.ast_coupling_passed {
+            self.mark_watcher_tampered(SignalSource::FormalVerifier);
+            let mut reasons = soundness_breaches;
+            if !report.ast_coupling_passed {
+                reasons.push(format!(
+                    "ast_coupling_tamper({})",
+                    report.ast_coupling_errors.join("; ")
+                ));
+            }
+            let sig = ObservationSignal::new(
+                self.total_pushed.saturating_add(1),
+                SignalSource::FormalVerifier,
+                SignalKind::IntegrityTamper,
+                SignalSeverity::Critical,
+                subject,
+                format!(
+                    "Formal verification soundness/coupling tamper detected: {}",
+                    reasons.join("; ")
+                ),
+                now_secs,
+            );
+            emitted.push(self.push(sig));
+            return emitted;
+        }
+
+        // Non-limiting offline handling: when external provers were simply unavailable/skipped
+        // with zero failures and passing kernel conformance, emit Info heartbeat instead of PolicyDeny.
+        if !report.passed
+            && report.status.starts_with("skipped_")
+            && report.failed_backends.is_empty()
+            && report.kernel_conformance.passed
+        {
+            let hb_skip = ObservationSignal::new(
+                self.total_pushed.saturating_add(1),
+                SignalSource::FormalVerifier,
+                SignalKind::WatcherHeartbeat,
+                SignalSeverity::Info,
+                subject,
+                format!(
+                    "Formal verification offline/skipped external provers ({}); pure-Rust verified_core kernel conformance passed ({} cases)",
+                    report.status, report.kernel_conformance.cases_checked
+                ),
+                now_secs,
+            );
+            emitted.push(self.push(hb_skip));
+            return emitted;
+        }
+
+        if !report.passed {
+            let detail = if report.cegar_counterexamples.is_empty() {
+                format!(
+                    "Formal verification status={} (failed={:?}, verified={:?})",
+                    report.status, report.failed_backends, report.verified_backends
+                )
+            } else {
+                format!(
+                    "Formal verification failed ({}): {}",
+                    report.status,
+                    report
+                        .cegar_counterexamples
+                        .iter()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                )
+            };
+            let deny_sig = ObservationSignal::new(
+                self.total_pushed.saturating_add(1),
+                SignalSource::FormalVerifier,
+                SignalKind::PolicyDeny,
+                SignalSeverity::High,
+                subject.clone(),
+                detail.clone(),
+                now_secs,
+            );
+            emitted.push(self.push(deny_sig));
+
+            let reg_sig = ObservationSignal::new(
+                self.total_pushed.saturating_add(1),
+                SignalSource::FormalVerifier,
+                SignalKind::BenchmarkRegression,
+                SignalSeverity::Medium,
+                subject,
+                format!(
+                    "Formal proof coverage={:.4} (failed={:?}): {}",
+                    report.coverage_ratio, report.failed_backends, detail
+                ),
+                now_secs,
+            );
+            emitted.push(self.push(reg_sig));
+            return emitted;
+        }
+
+        let hb_sig = ObservationSignal::new(
+            self.total_pushed.saturating_add(1),
+            SignalSource::FormalVerifier,
+            SignalKind::WatcherHeartbeat,
+            SignalSeverity::Info,
+            subject,
+            format!(
+                "Formal verification passed: status={} coverage={:.4} verified=[{}] kernel_cases={}",
+                report.status,
+                report.coverage_ratio,
+                report.verified_backends.join(","),
+                report.kernel_conformance.cases_checked
+            ),
+            now_secs,
+        );
+        emitted.push(self.push(hb_sig));
+        emitted
     }
 
     #[must_use]
@@ -414,7 +619,7 @@ impl ObservationBus {
                 ttl_secs: CORRELATION_WINDOW_SECS,
                 last_heartbeat_secs: now_secs,
                 last_seq: seq,
-                required_for_healthy: true,
+                required_for_healthy: !matches!(source, SignalSource::FormalVerifier),
             });
             true
         }
@@ -576,11 +781,42 @@ impl ObservationBus {
         let mut stale_or_missing_watchers = Vec::new();
         let mut clock_regressed_watchers: Vec<SignalSource> =
             self.clock_regressed_sources.iter().copied().collect();
-        let tampered_watchers: Vec<SignalSource> = self.tampered_sources.iter().copied().collect();
+        let mut tampered_watchers: Vec<SignalSource> =
+            self.tampered_sources.iter().copied().collect();
 
         let mut healthy_watchers = 0usize;
         let mut minimum_posture = GraduatedKillLevel::Normal;
         let mut quarantine_required = false;
+
+        // 0. Check attached FormalGateAttestation latch (fail-closed if unhealthy)
+        let attestation_unhealthy = self
+            .formal_attestation
+            .as_ref()
+            .is_some_and(|att| !att.is_healthy());
+        if attestation_unhealthy {
+            quarantine_required = true;
+            minimum_posture = minimum_posture.tighten(GraduatedKillLevel::Quarantine);
+            if !tampered_watchers.contains(&SignalSource::FormalVerifier) {
+                tampered_watchers.push(SignalSource::FormalVerifier);
+            }
+            if !self
+                .tampered_sources
+                .contains(&SignalSource::FormalVerifier)
+            {
+                let detail = self
+                    .formal_attestation
+                    .as_ref()
+                    .and_then(|att| att.snapshot().last_failure_reason)
+                    .unwrap_or_else(|| {
+                        "FormalGateAttestation unhealthy or tamper-latched".to_string()
+                    });
+                stale_or_missing_watchers.push(WatcherIssue {
+                    source: SignalSource::FormalVerifier,
+                    reason: detail,
+                    critical_control_plane: true,
+                });
+            }
+        }
 
         // 1. Check explicitly tampered watchers
         for &src in &self.tampered_sources {
@@ -618,7 +854,10 @@ impl ObservationBus {
 
         // 3. Check registered watchers for TTL expiry or clock regression
         for (&src, reg) in &self.watchers {
-            if self.tampered_sources.contains(&src) || self.missing_sources.contains(&src) {
+            if self.tampered_sources.contains(&src)
+                || self.missing_sources.contains(&src)
+                || (attestation_unhealthy && src == SignalSource::FormalVerifier)
+            {
                 continue;
             }
             let critical = src.is_critical_control_plane();
@@ -763,5 +1002,129 @@ impl ObservationBus {
             fail_closed_triggered,
             quarantine_required,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unhealthy_formal_attestation_fails_closed_mutual_watch_and_emits_tamper() {
+        let att = Arc::new(FormalGateAttestation::new_for_test(false));
+        let mut bus = ObservationBus::new().with_formal_attestation(Arc::clone(&att));
+
+        let watch = bus.evaluate_mutual_watch(1_760_000_000);
+        assert!(watch.fail_closed_triggered);
+        assert!(watch.quarantine_required);
+        assert_eq!(watch.minimum_posture, GraduatedKillLevel::Quarantine);
+        assert!(watch
+            .tampered_watchers
+            .contains(&SignalSource::FormalVerifier));
+
+        let sig = bus
+            .sync_formal_attestation(1_760_000_001)
+            .expect("unhealthy attestation emits IntegrityTamper");
+        assert_eq!(sig.kind, SignalKind::IntegrityTamper);
+        assert_eq!(sig.severity, SignalSeverity::Critical);
+        assert_eq!(sig.source, SignalSource::FormalVerifier);
+
+        // Healthy attestation passes cleanly
+        let healthy_att = Arc::new(FormalGateAttestation::new_for_test(true));
+        let mut healthy_bus = ObservationBus::new().with_formal_attestation(healthy_att);
+        assert!(healthy_bus.sync_formal_attestation(1_760_000_002).is_none());
+        let ok_watch = healthy_bus.evaluate_mutual_watch(1_760_000_002);
+        assert!(!ok_watch.fail_closed_triggered);
+        assert!(!ok_watch.quarantine_required);
+        assert_eq!(ok_watch.minimum_posture, GraduatedKillLevel::Normal);
+    }
+
+    #[test]
+    fn formal_verification_report_emits_heartbeat_policy_deny_and_integrity_tamper() {
+        use crate::formal_verifier::kernel::run_kernel_conformance_suite;
+        use crate::formal_verifier::obligations::{
+            Backend, ProverStatus, ProverVerificationResult,
+        };
+        use crate::formal_verifier::orchestrator::MultiProverReport;
+
+        let mut bus = ObservationBus::new();
+
+        // 1. Clean verified report -> WatcherHeartbeat (Info)
+        let ok_report = MultiProverReport {
+            arxiv_id: "2608.15888".to_string(),
+            selected_backends: vec![Backend::Lean4, Backend::Dafny],
+            verified_backends: vec!["lean4".to_string(), "dafny".to_string()],
+            failed_backends: vec![],
+            skipped_backends: vec![],
+            require_all_selected: true,
+            coverage_ratio: 1.0,
+            status: "verified".to_string(),
+            passed: true,
+            ast_coupling_passed: true,
+            ast_coupling_errors: vec![],
+            kernel_conformance: run_kernel_conformance_suite(32),
+            cegar_counterexamples: vec![],
+            results: vec![],
+            duration_ms: 120.0,
+        };
+        let sigs_ok = bus.record_formal_verification_report(&ok_report, 1_760_000_010);
+        assert_eq!(sigs_ok.len(), 1);
+        assert_eq!(sigs_ok[0].source, SignalSource::FormalVerifier);
+        assert_eq!(sigs_ok[0].kind, SignalKind::WatcherHeartbeat);
+
+        // 2. Prover counterexample failure -> PolicyDeny + BenchmarkRegression
+        let mut fail_report = ok_report.clone();
+        fail_report.passed = false;
+        fail_report.status = "failed".to_string();
+        fail_report.failed_backends = vec!["dafny".to_string()];
+        fail_report.cegar_counterexamples = vec!["[dafny] meet_scope mismatch".to_string()];
+        let sigs_fail = bus.record_formal_verification_report(&fail_report, 1_760_000_011);
+        assert_eq!(sigs_fail.len(), 2);
+        assert_eq!(sigs_fail[0].kind, SignalKind::PolicyDeny);
+        assert_eq!(sigs_fail[1].kind, SignalKind::BenchmarkRegression);
+
+        // 3. Soundness tamper (escape hatch) -> Critical IntegrityTamper + watcher tampered
+        let mut tamper_report = ok_report;
+        tamper_report.passed = false;
+        tamper_report.results = vec![ProverVerificationResult {
+            backend: Backend::Lean4,
+            status: ProverStatus::Failed,
+            passed: false,
+            kernel_or_solver_verified: false,
+            venue: "native".to_string(),
+            ast_coupling_passed: true,
+            ast_coupling_errors: vec![],
+            soundness_audit_passed: false,
+            escape_hatches_found: vec!["Spec.lean:sorry".to_string()],
+            axioms_or_assumptions: vec![],
+            obligations_checked: vec![],
+            libraries_used: vec![],
+            counterexamples: vec![],
+            duration_ms: 10.0,
+            output_excerpt: String::new(),
+        }];
+        let sigs_tamper = bus.record_formal_verification_report(&tamper_report, 1_760_000_012);
+        assert_eq!(sigs_tamper.len(), 1);
+        assert_eq!(sigs_tamper[0].kind, SignalKind::IntegrityTamper);
+        // 4. Offline skipped provers with clean kernel conformance -> Info WatcherHeartbeat (non-limiting)
+        let mut skip_report = tamper_report.clone();
+        skip_report.results = vec![];
+        skip_report.status = "skipped_all_unavailable".to_string();
+        skip_report.passed = false;
+        skip_report.failed_backends = vec![];
+        let mut bus2 = ObservationBus::new();
+        let sigs_skip = bus2.record_formal_verification_report(&skip_report, 1_760_000_013);
+        assert_eq!(sigs_skip.len(), 1);
+        assert_eq!(sigs_skip[0].kind, SignalKind::WatcherHeartbeat);
+        assert_eq!(sigs_skip[0].severity, SignalSeverity::Info);
+
+        // 5. Coupling tamper -> Critical IntegrityTamper
+        let mut coupling_tamper = skip_report;
+        coupling_tamper.ast_coupling_passed = false;
+        coupling_tamper.ast_coupling_errors = vec!["alpha out of valid range".to_string()];
+        let sigs_ct = bus2.record_formal_verification_report(&coupling_tamper, 1_760_000_014);
+        assert_eq!(sigs_ct.len(), 1);
+        assert_eq!(sigs_ct[0].kind, SignalKind::IntegrityTamper);
+        assert_eq!(sigs_ct[0].severity, SignalSeverity::Critical);
     }
 }

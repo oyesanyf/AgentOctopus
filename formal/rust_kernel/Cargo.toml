@@ -1,0 +1,13 @@
+[package]
+name = "agent_octopus_containment_kernel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Zero-dependency no_std formal containment state machine kernel for AgentOctopus"
+
+[lib]
+name = "agent_octopus_containment_kernel"
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

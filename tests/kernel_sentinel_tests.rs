@@ -130,7 +130,7 @@ fn test_kernel_sentinel_driver_bridge_resilience() {
         assert!(!stats.tier2_connected);
         assert_eq!(
             stats.driver_status_label,
-            "Standby Native Job Substrate (Tier 1 Windows NT Job Object Enforcing)"
+            "Not Attached (User-Mode ETW + WFP/Job Substrate)"
         );
     }
 }

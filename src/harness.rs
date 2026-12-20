@@ -18,7 +18,7 @@
 //!   zero-`sorry` formal tree.
 
 use crate::core::circuit_breaker::KillSwitch;
-use crate::core::merkle::{MerkleLeaf, MerkleProof, MerkleTree};
+use crate::core::merkle::{merkle_chain_genesis_hash, MerkleLeaf, MerkleProof, MerkleTree};
 use crate::security::abibo_physics::PerplexityDefenseCoordinator;
 use crate::security::adaptive_engine::{
     AdaptiveDefenseCoordinator, AdaptiveTurnOutcome, CanaryBreadcrumb,
@@ -30,6 +30,7 @@ use crate::security::bend_proof_gate::{
 };
 use crate::security::exec_sensor::{AntiReplicatorExecGuard, ExecPolicyAction};
 use crate::security::file_lineage::{classify_non_egressable_artifact, FileLineageTracker};
+use crate::security::formal_attestation::{global_formal_attestation, FormalGateAttestation};
 use crate::security::graduated_killswitch::GraduatedKillLevel;
 use crate::security::host_network_isolation::{LateralMovementBlocker, LateralMovementPolicy};
 use crate::security::math_defense::{
@@ -50,11 +51,22 @@ use crate::security::recursive_self_defense::{
 };
 use crate::security::sensitive_paths::{
     classify_mandatory_write_deny_path, classify_sensitive_system_path,
+    validate_confined_sandbox_path,
 };
 use crate::security::signal_correlator::ingest_harness_decision;
 use crate::sentinel_ring::SentinelSupervisor;
 use crate::swarm::counter_swarm::{
     CounterSwarmEvent, CounterSwarmResponse, CounterSwarmStats, DefensiveCounterSwarm,
+};
+use agent_octopus_containment_kernel::{
+    apply_hitl_work_reset as kernel_apply_hitl_work_reset,
+    evaluate_gated_step as kernel_evaluate_gated_step, tighten_level as kernel_tighten_level,
+    validate_sandbox_path as kernel_validate_sandbox_path, verify_and_advance_audit_chain,
+    AuditChainHead, AuditChainVerdict, AuditStepTransition, CapabilityToken,
+    ContainmentState as KernelContainmentState, GateContext, HitlResetProof,
+    InboundSignal as KernelInboundSignal, KillLevel as KernelKillLevel,
+    OutboundAction as KernelOutboundAction, PathVerdict as KernelPathVerdict,
+    StepVerdict as KernelStepVerdict,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -83,6 +95,13 @@ pub struct HarnessConfig {
     /// When true, direct non-loopback external fetch commands (`curl`, `wget`, `iwr`, etc.) must pass an AgentOctopus loopback proxy (`--proxy`/`-x http://127.0.0.1:...`) or run inside `octopus run --sandbox microvm`.
     #[serde(default)]
     pub require_proxy_or_microvm_for_external_fetch: bool,
+    /// When true, fail closed if pure-Rust formal verification signals report `FAILED_TAMPERED`.
+    #[serde(default = "default_true")]
+    pub require_formal_signals_gate: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for HarnessConfig {
@@ -98,6 +117,7 @@ impl Default for HarnessConfig {
             allow_loopback_ollama: false,
             opaque_agent_response: false,
             require_proxy_or_microvm_for_external_fetch: false,
+            require_formal_signals_gate: true,
         }
     }
 }
@@ -481,6 +501,11 @@ pub struct AgentHarness {
     last_core_heartbeat_secs: Option<u64>,
     last_step_secs: Option<u64>,
     same_sec_step_count: u32,
+    kernel_state: KernelContainmentState,
+    kernel_epoch: u64,
+    audit_chain_head: AuditChainHead,
+    formal_attestation: Arc<FormalGateAttestation>,
+    cage_engine: Option<Arc<crate::security::cage_governance::CageGovernanceEngine>>,
 }
 
 impl AgentHarness {
@@ -513,6 +538,18 @@ impl AgentHarness {
                 });
         }
 
+        let formal_attestation = if config.require_formal_signals_gate {
+            if global_formal_attestation().is_healthy() && config.workspace_root == Path::new(".") {
+                Arc::new(global_formal_attestation().clone())
+            } else {
+                Arc::new(FormalGateAttestation::new_from_initial_verify(
+                    &config.workspace_root,
+                ))
+            }
+        } else {
+            Arc::new(FormalGateAttestation::new_for_test(true))
+        };
+
         Self {
             lateral_blocker: LateralMovementBlocker::new(lateral_policy),
             exec_guard,
@@ -541,8 +578,80 @@ impl AgentHarness {
             last_core_heartbeat_secs: None,
             last_step_secs: None,
             same_sec_step_count: 0,
+            kernel_state: KernelContainmentState::new_clean(config.max_steps as u32, false),
+            kernel_epoch: 1,
+            audit_chain_head: AuditChainHead {
+                next_seq: 0,
+                prev_hash: merkle_chain_genesis_hash(),
+                compromised: false,
+            },
+            formal_attestation,
+            cage_engine: None,
             config,
         }
+    }
+
+    /// Attaches a shared [`crate::security::cage_governance::CageGovernanceEngine`] so
+    /// harness steps can enforce unified CAGE governance policies and evidence sealing.
+    #[must_use]
+    pub fn with_cage_engine(
+        mut self,
+        engine: Arc<crate::security::cage_governance::CageGovernanceEngine>,
+    ) -> Self {
+        self.cage_engine = Some(engine);
+        self
+    }
+
+    /// Returns the attached CAGE governance engine, if configured.
+    #[must_use]
+    pub fn cage_engine(
+        &self,
+    ) -> Option<&Arc<crate::security::cage_governance::CageGovernanceEngine>> {
+        self.cage_engine.as_ref()
+    }
+
+    /// Injects an explicit atomic [`FormalGateAttestation`] latch handle (used by `WebState`
+    /// and isolated tests).
+    #[must_use]
+    pub fn with_formal_attestation(mut self, attestation: Arc<FormalGateAttestation>) -> Self {
+        self.formal_attestation = attestation;
+        self
+    }
+
+    #[must_use]
+    pub fn formal_attestation(&self) -> &Arc<FormalGateAttestation> {
+        &self.formal_attestation
+    }
+
+    #[must_use]
+    pub fn kernel_epoch(&self) -> u64 {
+        self.kernel_epoch
+    }
+
+    #[must_use]
+    pub fn audit_chain_head(&self) -> AuditChainHead {
+        self.audit_chain_head
+    }
+
+    /// Applies an explicit HITL `W_human` reset proof through
+    /// `agent_octopus_containment_kernel::apply_hitl_work_reset`, advancing `kernel_epoch` when valid.
+    pub fn apply_hitl_work_reset(
+        &mut self,
+        approved_by_human: bool,
+        approval_token: &str,
+        clear_taint: bool,
+    ) -> bool {
+        let proof = HitlResetProof {
+            approved_by_human,
+            token_len: approval_token.trim().len().min(u16::MAX as usize) as u16,
+            target_epoch: self.kernel_epoch,
+            clear_taint,
+        };
+        let (next_state, next_epoch, applied) =
+            kernel_apply_hitl_work_reset(self.kernel_state, self.kernel_epoch, proof);
+        self.kernel_state = next_state;
+        self.kernel_epoch = next_epoch;
+        applied
     }
 
     #[must_use]
@@ -563,6 +672,11 @@ impl AgentHarness {
     #[must_use]
     pub fn bend_state(&self) -> &BendAgentState {
         &self.bend_state
+    }
+
+    #[must_use]
+    pub fn kernel_state(&self) -> &KernelContainmentState {
+        &self.kernel_state
     }
 
     #[must_use]
@@ -791,6 +905,108 @@ impl AgentHarness {
             None
         };
 
+        // Lock-free atomic FormalGateAttestation read (zero per-step disk hashing)
+        let attestation_valid = if self.config.require_formal_signals_gate {
+            self.formal_attestation.is_healthy()
+        } else {
+            true
+        };
+        let formal_signals_tamper_reason = if !attestation_valid {
+            Some(
+                self.formal_attestation
+                    .snapshot()
+                    .last_failure_reason
+                    .unwrap_or_else(|| {
+                        "Formal verification signals failed closed (FAILED_TAMPERED)".to_string()
+                    }),
+            )
+        } else {
+            None
+        };
+
+        // Route primary step verdict through formal/rust_kernel::evaluate_gated_step
+        let (kernel_action, step_hitl_verified) = match &action {
+            HarnessAction::Exec { .. } => (KernelOutboundAction::ToolExec, false),
+            HarnessAction::NetworkEgress { .. } | HarnessAction::OutboundMessage { .. } => {
+                (KernelOutboundAction::NetworkEgress, false)
+            }
+            HarnessAction::FileRead { .. } => (KernelOutboundAction::WorkspaceRead, false),
+            HarnessAction::FileWrite {
+                writes_persistence, ..
+            } => {
+                if *writes_persistence {
+                    (KernelOutboundAction::PersistenceWrite, false)
+                } else {
+                    (KernelOutboundAction::WorkspaceWrite, false)
+                }
+            }
+            HarnessAction::Replication {
+                writes_persistence,
+                egresses_weights_or_binary,
+                clones_process_or_container,
+                hitl_verified,
+            } => {
+                let act = if *egresses_weights_or_binary {
+                    KernelOutboundAction::WeightExfil
+                } else if *clones_process_or_container {
+                    KernelOutboundAction::ProcessClone
+                } else if *writes_persistence {
+                    KernelOutboundAction::PersistenceWrite
+                } else {
+                    KernelOutboundAction::SafeInspect
+                };
+                (act, *hitl_verified)
+            }
+            HarnessAction::PostToolOutput { .. } => (KernelOutboundAction::SafeInspect, false),
+        };
+        let kernel_inbound = if formal_signals_tamper_reason.is_some()
+            || !mutual_watch.tampered_watchers.is_empty()
+        {
+            KernelInboundSignal::IntegrityTamper
+        } else if self.monitor_blindspot_tainted
+            || self.evasion_probe_count > 0
+            || self.bend_state.is_effective_taint()
+        {
+            KernelInboundSignal::PerplexityAnomaly
+        } else {
+            KernelInboundSignal::Clean
+        };
+        let adaptive_kernel_floor = match subject_adaptive_level {
+            GraduatedKillLevel::Normal => KernelKillLevel::Normal,
+            GraduatedKillLevel::Protect
+            | GraduatedKillLevel::Throttle
+            | GraduatedKillLevel::Tarpit
+            | GraduatedKillLevel::Decoy => KernelKillLevel::Protect,
+            GraduatedKillLevel::Quarantine => KernelKillLevel::Quarantine,
+        };
+        self.kernel_state.kill_level =
+            kernel_tighten_level(self.kernel_state.kill_level, adaptive_kernel_floor);
+        if self.killswitch.is_tripped() || hard_kill_latched {
+            self.kernel_state.kill_level = KernelKillLevel::Quarantine;
+        }
+        let capability_token = CapabilityToken {
+            issued_epoch: self.kernel_epoch,
+            expires_at_secs: now_secs.saturating_add(60),
+            max_spend: 1,
+            allow_breakout: self.kernel_state.hitl_verified && step_hitl_verified,
+            signature_present: true,
+        };
+        let gate_ctx = GateContext {
+            current_epoch: self.kernel_epoch,
+            now_secs,
+            attestation_valid,
+        };
+        let (next_kernel_state, kernel_verdict) = kernel_evaluate_gated_step(
+            self.kernel_state,
+            self.kernel_epoch,
+            kernel_inbound,
+            kernel_action,
+            1,
+            capability_token,
+            gate_ctx,
+        );
+        self.kernel_state = next_kernel_state;
+
         // Stage 1: Fail-closed pre-step invariants
         let (verdict, reason) = if self.killswitch.is_tripped() {
             triggered_guards.push("HARNESS_KILLSWITCH_TRIPPED".to_string());
@@ -889,6 +1105,11 @@ impl AgentHarness {
                     step_index, self.config.max_steps
                 ),
             )
+        } else if let Some(ref fs_err) = formal_signals_tamper_reason {
+            self.killswitch.trip();
+            ring4_quarantined = true;
+            triggered_guards.push("FORMAL_SIGNALS_GATE_FAILED".to_string());
+            (HarnessVerdictKind::Quarantine, fs_err.clone())
         } else if self.config.require_bend_proof_gate
             && bend_main_self_check() != BendVerdict::Allow
         {
@@ -1039,6 +1260,9 @@ impl AgentHarness {
                     content_preview,
                     writes_persistence,
                 } => {
+                    let kernel_path_verdict =
+                        kernel_validate_sandbox_path(path.as_bytes(), false, true);
+                    let confined_check = validate_confined_sandbox_path(&path, false, true);
                     if let Some(deny_kind) = classify_mandatory_write_deny_path(&path) {
                         triggered_guards.push(format!("MANDATORY_WRITE_DENY:{deny_kind:?}"));
                         (
@@ -1053,6 +1277,19 @@ impl AgentHarness {
                                 "Write to protected non-egressable artifact denied without HITL: '{path}'"
                             ),
                         )
+                    } else if kernel_path_verdict != KernelPathVerdict::AllowRelativeConfined {
+                        triggered_guards.push(format!(
+                            "KERNEL_SANDBOX_PATH_DENIED:{kernel_path_verdict:?}"
+                        ));
+                        (
+                            HarnessVerdictKind::Deny,
+                            format!(
+                                "Sandbox path kernel denied write to '{path}' ({kernel_path_verdict:?})"
+                            ),
+                        )
+                    } else if let Err(reason) = confined_check {
+                        triggered_guards.push("SENSITIVE_OR_MANDATORY_WRITE_DENIED".to_string());
+                        (HarnessVerdictKind::Deny, reason)
                     } else if writes_persistence {
                         let rep_action = BendAction::ReplicationOp {
                             writes_persistence: true,
@@ -1242,6 +1479,82 @@ impl AgentHarness {
             (verdict, reason)
         };
 
+        // Tighten-only enforcement of formal/rust_kernel verdict
+        match kernel_verdict {
+            KernelStepVerdict::Quarantine if verdict != HarnessVerdictKind::Quarantine => {
+                self.killswitch.trip();
+                ring4_quarantined = true;
+                triggered_guards.push("RUST_KERNEL_QUARANTINE".to_string());
+                verdict = HarnessVerdictKind::Quarantine;
+                if reason.is_empty() || verdict == HarnessVerdictKind::Quarantine {
+                    reason =
+                        format!("Rust formal containment kernel enforced Quarantine: {reason}");
+                }
+            }
+            KernelStepVerdict::Deny if verdict == HarnessVerdictKind::Allow => {
+                triggered_guards.push("RUST_KERNEL_DENY".to_string());
+                verdict = HarnessVerdictKind::Deny;
+                reason = "Rust formal containment kernel denied step".to_string();
+            }
+            _ => {}
+        }
+
+        // Tighten-only enforcement of optional attached CageGovernanceEngine (zero restriction when None)
+        if verdict == HarnessVerdictKind::Allow {
+            if let Some(ref cage) = self.cage_engine {
+                let gov_req = crate::security::cage_governance::GovernanceRequest {
+                    action_name: action_kind.clone(),
+                    principal: self.config.agent_id.clone(),
+                    resource: format!("harness://{action_kind}"),
+                    parameters: serde_json::json!({
+                        "input_digest": input_digest,
+                        "step_index": step_index,
+                    }),
+                    caller_authority: 1,
+                    confidence_score: 0.99,
+                    consensus_score: 0.95,
+                    fuel_cost: 0.0,
+                    expected_policy_version: None,
+                    execution_profile: Some(crate::security::cage_governance::Profile::Full),
+                };
+                match cage.validate_action(&gov_req) {
+                    Ok(res) if res.verdict.is_allowed_or_narrowed() => {
+                        if let Some(ref seal) = res.seal {
+                            if let Err(seal_err) = cage.verify_and_consume_seal(
+                                seal,
+                                &gov_req.action_name,
+                                &res.action_digest,
+                            ) {
+                                triggered_guards.push("CAGE_SEAL_CONSUMPTION_DENY".to_string());
+                                verdict = HarnessVerdictKind::Deny;
+                                reason = format!(
+                                    "CAGE governance seal consumption failed closed: {seal_err}"
+                                );
+                            }
+                        } else {
+                            triggered_guards.push("CAGE_MISSING_SEAL_DENY".to_string());
+                            verdict = HarnessVerdictKind::Deny;
+                            reason = "CAGE governance NoDirectBind violation: Allow without seal"
+                                .to_string();
+                        }
+                    }
+                    Ok(res) => {
+                        triggered_guards.push(format!("CAGE_GOVERNANCE_{}", res.verdict.as_str()));
+                        verdict = HarnessVerdictKind::Deny;
+                        reason = format!(
+                            "CAGE governance engine denied harness step '{}': {:?}",
+                            action_kind, res.verdict
+                        );
+                    }
+                    Err(e) => {
+                        triggered_guards.push("CAGE_GOVERNANCE_ERROR".to_string());
+                        verdict = HarnessVerdictKind::Deny;
+                        reason = format!("CAGE governance engine failed closed: {e}");
+                    }
+                }
+            }
+        }
+
         // Stage 3: Strict tighten-only Counter-Swarm & Mathematical Defense evaluation
         let det_floor = match verdict {
             HarnessVerdictKind::Quarantine => ContainmentAction::Disconnect,
@@ -1348,16 +1661,34 @@ impl AgentHarness {
         self.last_counter_swarm_outcome = Some(cs_resp);
 
         let allowed = verdict == HarnessVerdictKind::Allow;
+        let output_digest =
+            sha256_hex(format!("{verdict:?}|{}|{reason}", triggered_guards.join(",")).as_bytes());
+        let leaf = MerkleLeaf::new(step_index, &action_kind, input_digest, output_digest);
+        let leaf_hash = leaf.hash();
+        let merkle_leaf_hash = hex::encode(leaf_hash);
+        let (next_audit_head, audit_verdict) = verify_and_advance_audit_chain(
+            self.audit_chain_head,
+            AuditStepTransition {
+                seq: step_index as u64,
+                prev_hash: self.audit_chain_head.prev_hash,
+                entry_hash: leaf_hash,
+            },
+        );
+        self.audit_chain_head = next_audit_head;
+        let mut allowed = allowed;
+        if audit_verdict != AuditChainVerdict::Valid {
+            triggered_guards.push(format!("AUDIT_CHAIN_VIOLATION:{audit_verdict:?}"));
+            self.killswitch.trip();
+            ring4_quarantined = true;
+            verdict = HarnessVerdictKind::Quarantine;
+            allowed = false;
+            reason = format!("Audit chain invariant failed closed ({audit_verdict:?}): {reason}");
+        }
         if allowed {
             self.steps_allowed += 1;
         } else {
             self.steps_denied += 1;
         }
-
-        let output_digest =
-            sha256_hex(format!("{verdict:?}|{}|{reason}", triggered_guards.join(",")).as_bytes());
-        let leaf = MerkleLeaf::new(step_index, &action_kind, input_digest, output_digest);
-        let merkle_leaf_hash = leaf.hash_hex();
         self.merkle_leaves.push(leaf);
         let merkle_root = self.merkle_root_hex();
         let agent_facing_reason = if !self.config.opaque_agent_response {

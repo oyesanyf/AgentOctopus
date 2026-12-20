@@ -77,6 +77,31 @@ impl KernelAttackSurface {
         ]
     }
 
+    /// Returns only the proactive virtual-patch surfaces applicable to the host OS.
+    #[must_use]
+    pub fn baseline_proactive_surfaces_for_current_os() -> Vec<Self> {
+        if cfg!(windows) {
+            vec![
+                Self::SmbV3AndKsmbd,
+                Self::HttpSys,
+                Self::Ipv6Rce,
+                Self::Win32kAndByovd,
+            ]
+        } else if cfg!(target_os = "linux") {
+            vec![
+                Self::SmbV3AndKsmbd,
+                Self::Ipv6Rce,
+                Self::NetfilterNfTables,
+                Self::IoUringEop,
+                Self::EbpfAndUserfaultfd,
+            ]
+        } else if cfg!(target_os = "macos") {
+            vec![Self::Ipv6Rce, Self::DarwinIokitKext]
+        } else {
+            vec![Self::Ipv6Rce, Self::GenericKernelCve]
+        }
+    }
+
     /// Maps a CVE description / KEV title to impacted kernel attack surfaces deterministically.
     #[must_use]
     pub fn classify_cve(cve_id: &str, description: &str, cisa_name: Option<&str>) -> Vec<Self> {
@@ -322,7 +347,33 @@ impl VirtualPatchShieldReceipt {
     }
 }
 
+/// Maps a [`VirtualPatchShieldReceipt`] onto the canonical 3-state [`BoundaryEnforcementSnapshot`].
+#[must_use]
+pub fn boundary_enforcement_snapshot_from_receipt(
+    receipt: &VirtualPatchShieldReceipt,
+) -> crate::security::enforcement_posture::BoundaryEnforcementSnapshot {
+    let live_snap = crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    if receipt.os_enforcement_applied
+        && receipt.readback_verified
+        && live_snap.tier.is_enforced_os()
+    {
+        return live_snap;
+    }
+    if receipt.posture.is_shield_active() {
+        crate::security::enforcement_posture::BoundaryEnforcementSnapshot::enforced_in_process(
+            live_snap.persisted_plan_filter_count,
+            live_snap.is_elevated,
+            "virtual_patch_shield_in_process",
+            "In-process virtual-patch shield active; OS kernel perimeter filters unverified/absent",
+        )
+    } else {
+        live_snap
+    }
+}
+
 /// Builds a `VirtualPatchShieldReceipt` with RFC 6962 `MerkleTree` leaves and inclusion proofs.
+/// Note: `os_enforcement_applied` is ONLY set `true` when `readback_verified` is backed by real OS
+/// read-back; prefer [`build_shield_receipt_with_enforcement`] to separate in-process vs OS state.
 #[must_use]
 pub fn build_shield_receipt(
     posture: KernelShieldPosture,

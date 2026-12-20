@@ -1,0 +1,28 @@
+name = "AgentOctopusMathlibExt"
+version = "0.1.0"
+defaultTargets = ["AgentOctopusMathlibExt"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "AgentOctopusMathlibExt"
+
+# Isolated ecosystem dependencies (strictly separate from zero-dependency `formal/AgentOctopusFormal/`):
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.36.0"
+
+[[require]]
+name = "cslib"
+scope = "leanprover"
+rev = "v4.36.0"
+
+# Isolated ecosystem compatibility notes (non-breaking with `leanprover/lean4:v4.36.0`):
+# - PaperLib (`https://github.com/google-deepmind/formal-papers`, Lean v4.36.0):
+#   Optional sibling checkout at `../../vendor/formal-papers` when the submodule is populated.
+# - SciLean (`https://github.com/lecopivo/SciLean`, pinned at `v4.20.1` with OpenBLAS):
+#   Targets Lean v4.20.1 rather than v4.36.0; therefore kept isolated in a separate
+#   `v4.20.1` bridge (`scilean_bridge/` / Tier-2 container) so `formal/mathlib_ext/` stays
+#   aligned on `leanprover/lean4:v4.36.0`.

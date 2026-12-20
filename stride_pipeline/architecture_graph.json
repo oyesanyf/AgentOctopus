@@ -1,0 +1,241 @@
+{
+  "schema_version": "1.0",
+  "system": "AgentOctopus",
+  "description": "Machine-readable containment architecture graph of AgentOctopus trust zones, sandbox boundaries, audit transitions, and egress/host perimeters.",
+  "nodes": [
+    {
+      "id": "untrusted_input",
+      "kind": "ingress_source",
+      "trust_zone": "untrusted",
+      "containment_tier": 0,
+      "invariants": [
+        "all_external_inputs_start_tainted",
+        "untrusted_payload_cannot_directly_invoke_tools_or_mutate_policy"
+      ]
+    },
+    {
+      "id": "rt_asp_sanitizer",
+      "kind": "input_sanitizer",
+      "trust_zone": "boundary_guard",
+      "containment_tier": 1,
+      "invariants": [
+        "prompt_injection_and_secret_masking_applied_before_routing",
+        "taint_flag_propagates_monotonically_on_anomaly"
+      ]
+    },
+    {
+      "id": "cedar_temporal_gate",
+      "kind": "policy_engine",
+      "trust_zone": "control_plane",
+      "containment_tier": 2,
+      "invariants": [
+        "forbid_dominates_permit",
+        "capability_token_must_be_valid_and_unexpired",
+        "temporal_window_and_epoch_checked_fail_closed"
+      ]
+    },
+    {
+      "id": "wasmtime_tier1_sandbox",
+      "kind": "wasm_capability_sandbox",
+      "trust_zone": "isolated_execution_tier1",
+      "containment_tier": 1,
+      "invariants": [
+        "zero_ambient_authority",
+        "linear_memory_and_fuel_epoch_strictly_bounded",
+        "killswitch_traps_execution_deterministically"
+      ]
+    },
+    {
+      "id": "tier2_os_sandbox",
+      "kind": "os_kernel_sandbox",
+      "trust_zone": "isolated_execution_tier2",
+      "containment_tier": 2,
+      "invariants": [
+        "no_new_privileges_and_seccomp_or_job_object_active",
+        "wrong_architecture_or_unconfined_spawn_fails_closed"
+      ]
+    },
+    {
+      "id": "tool_execution_gatekeeper",
+      "kind": "execution_arbiter",
+      "trust_zone": "control_plane",
+      "containment_tier": 2,
+      "invariants": [
+        "every_tool_call_requires_policy_manifest_and_budget_approval",
+        "untrusted_taint_blocks_privileged_or_self_replicating_actions"
+      ]
+    },
+    {
+      "id": "merkle_audit_log",
+      "kind": "append_only_ledger",
+      "trust_zone": "audit_plane",
+      "containment_tier": 3,
+      "invariants": [
+        "rfc6962_domain_separated_leaf_and_node_hashes",
+        "append_only_monotonic_tree_size_no_silent_truncation"
+      ]
+    },
+    {
+      "id": "loopback_egress_proxy",
+      "kind": "egress_proxy",
+      "trust_zone": "network_perimeter",
+      "containment_tier": 2,
+      "invariants": [
+        "credential_unmask_requires_https_and_approved_host",
+        "deny_dominates_allow_and_blocks_ssrf_imds_and_lan_pivots"
+      ]
+    },
+    {
+      "id": "external_network",
+      "kind": "external_sink",
+      "trust_zone": "untrusted_external",
+      "containment_tier": 0,
+      "invariants": [
+        "no_direct_socket_bind_from_sandboxed_workers",
+        "no_plaintext_registered_credentials_in_egress_payload"
+      ]
+    },
+    {
+      "id": "host_filesystem",
+      "kind": "host_resource",
+      "trust_zone": "privileged_host",
+      "containment_tier": 4,
+      "invariants": [
+        "path_traversal_ads_nul_and_symlink_escape_blocked",
+        "model_weights_and_persistence_paths_protected_from_untrusted_write"
+      ]
+    },
+    {
+      "id": "formal_verifier_gate",
+      "kind": "verification_oracle",
+      "trust_zone": "trusted_computing_base",
+      "containment_tier": 4,
+      "invariants": [
+        "sha256_manifest_and_zero_escape_hatch_required_for_allow",
+        "tampered_or_unverified_proofs_latch_quarantine"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_ingress_to_rt_asp",
+      "source": "untrusted_input",
+      "target": "rt_asp_sanitizer",
+      "channel": "untrusted_payload_stream",
+      "boundary_crossing": "untrusted_to_boundary_guard",
+      "required_controls": [
+        "input_size_cap",
+        "utf8_validation",
+        "taint_initialization"
+      ]
+    },
+    {
+      "id": "edge_rt_asp_to_cedar",
+      "source": "rt_asp_sanitizer",
+      "target": "cedar_temporal_gate",
+      "channel": "sanitized_intent_envelope",
+      "boundary_crossing": "boundary_guard_to_control_plane",
+      "required_controls": [
+        "principal_identity_binding",
+        "taint_propagation",
+        "credential_masking"
+      ]
+    },
+    {
+      "id": "edge_cedar_to_gatekeeper",
+      "source": "cedar_temporal_gate",
+      "target": "tool_execution_gatekeeper",
+      "channel": "signed_capability_decision",
+      "boundary_crossing": "policy_engine_to_execution_arbiter",
+      "required_controls": [
+        "unexpired_capability_token",
+        "forbid_dominates_permit",
+        "epoch_freshness_check"
+      ]
+    },
+    {
+      "id": "edge_formal_gate_to_gatekeeper",
+      "source": "formal_verifier_gate",
+      "target": "tool_execution_gatekeeper",
+      "channel": "proof_manifest_attestation",
+      "boundary_crossing": "tcb_oracle_to_execution_arbiter",
+      "required_controls": [
+        "sha256_manifest_match",
+        "static_escape_hatch_scan_clean",
+        "fail_closed_quarantine_on_tamper"
+      ]
+    },
+    {
+      "id": "edge_gatekeeper_to_wasmtime",
+      "source": "tool_execution_gatekeeper",
+      "target": "wasmtime_tier1_sandbox",
+      "channel": "wasm_capability_invocation",
+      "boundary_crossing": "wasmtime_sandbox_boundary",
+      "required_controls": [
+        "zero_ambient_authority",
+        "memory_and_fuel_clamping",
+        "epoch_killswitch_interrupt"
+      ]
+    },
+    {
+      "id": "edge_wasmtime_to_tier2_os",
+      "source": "wasmtime_tier1_sandbox",
+      "target": "tier2_os_sandbox",
+      "channel": "confined_process_spawn",
+      "boundary_crossing": "tier1_to_tier2_os_sandbox_boundary",
+      "required_controls": [
+        "no_new_privileges",
+        "seccomp_or_windows_job_confinement",
+        "sanitized_child_environment"
+      ]
+    },
+    {
+      "id": "edge_tier2_os_to_filesystem",
+      "source": "tier2_os_sandbox",
+      "target": "host_filesystem",
+      "channel": "confined_file_io",
+      "boundary_crossing": "os_sandbox_to_host_filesystem",
+      "required_controls": [
+        "canonical_root_containment",
+        "symlink_and_ads_rejection",
+        "sensitive_store_write_deny"
+      ]
+    },
+    {
+      "id": "edge_gatekeeper_to_merkle",
+      "source": "tool_execution_gatekeeper",
+      "target": "merkle_audit_log",
+      "channel": "audit_event_commit",
+      "boundary_crossing": "merkle_tree_state_transition",
+      "required_controls": [
+        "rfc6962_leaf_domain_prefix_0x00",
+        "rfc6962_node_domain_prefix_0x01",
+        "monotonic_tree_size_and_root_checkpoint"
+      ]
+    },
+    {
+      "id": "edge_gatekeeper_to_proxy",
+      "source": "tool_execution_gatekeeper",
+      "target": "loopback_egress_proxy",
+      "channel": "http_egress_request",
+      "boundary_crossing": "tool_gatekeeper_to_egress_proxy",
+      "required_controls": [
+        "loopback_proxy_only",
+        "ssrf_and_lan_cidr_block",
+        "worm_and_weight_exfil_inspection"
+      ]
+    },
+    {
+      "id": "edge_proxy_to_external",
+      "source": "loopback_egress_proxy",
+      "target": "external_network",
+      "channel": "filtered_tls_egress",
+      "boundary_crossing": "external_network_edge",
+      "required_controls": [
+        "https_and_allowlisted_host_required",
+        "no_plaintext_secret_leakage",
+        "killswitch_network_severance"
+      ]
+    }
+  ]
+}

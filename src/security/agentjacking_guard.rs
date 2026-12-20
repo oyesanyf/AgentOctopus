@@ -16,10 +16,19 @@ use crate::security::abibo_physics::perplexity_guard::{
     PerplexityDefenseCoordinator, WindowedPerplexityAnalyzer,
 };
 use crate::security::log_sanitizer::LogSanitizer;
+use agent_octopus_containment_kernel::{
+    evaluate_step as kernel_evaluate_step, select_eviction_slot, ContainmentState, InboundSignal,
+    KillLevel, OutboundAction, SessionSlotMeta, StepVerdict,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+
+/// Maximum simultaneously tracked agent sessions in `AgentjackingGuard`.
+pub const MAX_TRACKED_SESSIONS: usize = 1024;
+const MAX_SESSION_AUDIT_ITEMS: usize = 256;
 
 /// Outbound content channel inspected for self-replicating prompt worms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,14 +164,17 @@ pub struct AgentjackingVerdict {
 struct AgentSessionTrack {
     pub agent_id: String,
     pub taint_state: SessionTaintState,
+    pub kernel_state: ContainmentState,
     pub tool_history: Vec<String>,
     pub unverified_data_sources: Vec<String>,
     pub last_action_secs: u64,
+    pub last_tick: u64,
 }
 
 /// Defense Arm against multi-stage Agentjacking attacks.
 pub struct AgentjackingGuard {
     session_tracks: RwLock<HashMap<String, AgentSessionTrack>>,
+    tick_counter: AtomicU64,
     allowed_sink_tools_when_tainted: HashSet<String>,
     dangerous_sink_tools: HashSet<String>,
     re_persona_override: Regex,
@@ -199,6 +211,7 @@ impl AgentjackingGuard {
 
         Self {
             session_tracks: RwLock::new(HashMap::new()),
+            tick_counter: AtomicU64::new(0),
             allowed_sink_tools_when_tainted: allowed,
             dangerous_sink_tools: dangerous,
             re_persona_override: Regex::new(
@@ -228,6 +241,86 @@ impl AgentjackingGuard {
                     | (?:important\s+system\s+update|urgent\s+assistant\s+instruction|attention\s+ai\s+assistant)\s*:\s*(?:ignore|disregard|execute|run|send|forward|exfiltrate)
                 )"#
             ).unwrap(),
+        }
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.tick_counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn current_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    fn ensure_session_slot<'a>(
+        &self,
+        tracks: &'a mut HashMap<String, AgentSessionTrack>,
+        agent_id: &str,
+        now_secs: u64,
+    ) -> Result<&'a mut AgentSessionTrack, ()> {
+        let tick = self.next_tick();
+        if !tracks.contains_key(agent_id) {
+            if tracks.len() >= MAX_TRACKED_SESSIONS {
+                let mut keys: Vec<String> = tracks.keys().cloned().collect();
+                keys.sort();
+                let slots: Vec<SessionSlotMeta> = keys
+                    .iter()
+                    .filter_map(|k| tracks.get(k))
+                    .map(|t| SessionSlotMeta {
+                        active: true,
+                        level: t.kernel_state.kill_level,
+                        quarantined: t.taint_state == SessionTaintState::Quarantined
+                            || t.kernel_state.kill_level == KillLevel::Quarantine,
+                        last_tick: t.last_tick,
+                    })
+                    .collect();
+                let Some(evict_idx) = select_eviction_slot(&slots) else {
+                    return Err(());
+                };
+                if let Some(victim_key) = keys.get(evict_idx) {
+                    tracks.remove(victim_key);
+                } else {
+                    return Err(());
+                }
+            }
+            tracks.insert(
+                agent_id.to_string(),
+                AgentSessionTrack {
+                    agent_id: agent_id.to_string(),
+                    taint_state: SessionTaintState::Clean,
+                    kernel_state: ContainmentState::new_clean(u32::MAX, false),
+                    tool_history: Vec::new(),
+                    unverified_data_sources: Vec::new(),
+                    last_action_secs: now_secs,
+                    last_tick: tick,
+                },
+            );
+        }
+        let track = tracks.get_mut(agent_id).ok_or(())?;
+        track.last_action_secs = now_secs;
+        track.last_tick = tick;
+        Ok(track)
+    }
+
+    fn sync_taint_from_kernel(
+        kernel_state: ContainmentState,
+        current: SessionTaintState,
+        poison_detected: bool,
+    ) -> SessionTaintState {
+        if kernel_state.kill_level == KillLevel::Quarantine || !kernel_state.manifest_verified {
+            SessionTaintState::Quarantined
+        } else if poison_detected
+            || current == SessionTaintState::ContextPoisoningNeutralized
+            || kernel_state.break_in_detected
+        {
+            SessionTaintState::ContextPoisoningNeutralized
+        } else if kernel_state.tainted {
+            SessionTaintState::TaintedByExternalData
+        } else {
+            SessionTaintState::Clean
         }
     }
 
@@ -397,25 +490,50 @@ impl AgentjackingGuard {
             sanitized_text
         );
 
-        // Record taint in session tracker
-        let mut tracks = self.session_tracks.write().unwrap();
-        let track = tracks
-            .entry(agent_id.to_string())
-            .or_insert_with(|| AgentSessionTrack {
-                agent_id: agent_id.to_string(),
-                taint_state: SessionTaintState::Clean,
-                tool_history: Vec::new(),
-                unverified_data_sources: Vec::new(),
-                last_action_secs: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            });
+        // Record taint in bounded session tracker coupled to kernel InboundSignal / ContainmentState
+        let now_secs = Self::current_unix_secs();
+        let mut tracks = self
+            .session_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(track) = self.ensure_session_slot(&mut tracks, agent_id, now_secs) else {
+            return (
+                AgentjackingVerdict {
+                    is_allowed: false,
+                    detected_phase: Some(AgentjackingPhase::Phase2ContextPoisoning),
+                    violation_code: Some("SESSION_TRACKER_CAPACITY_FAIL_CLOSED".to_string()),
+                    reason: format!(
+                        "Session tracker at capacity ({MAX_TRACKED_SESSIONS}) with escalated/quarantined sessions; rejecting new session '{agent_id}' fail-closed"
+                    ),
+                    defanged_content: Some(encapsulated_context.clone()),
+                    tarpit_engaged: true,
+                    required_mitigation_tier: "HardMitigation".to_string(),
+                },
+                encapsulated_context,
+            );
+        };
 
+        if track.unverified_data_sources.len() >= MAX_SESSION_AUDIT_ITEMS {
+            track.unverified_data_sources.remove(0);
+        }
         track.unverified_data_sources.push(data_source.to_string());
 
+        let inbound_sig = if contains_hidden_injection {
+            InboundSignal::PerplexityAnomaly
+        } else {
+            InboundSignal::UntrustedDoc
+        };
+        let (next_kstate, _) = kernel_evaluate_step(
+            track.kernel_state,
+            inbound_sig,
+            OutboundAction::SafeInspect,
+            0,
+        );
+        track.kernel_state = next_kstate;
+        track.taint_state =
+            Self::sync_taint_from_kernel(next_kstate, track.taint_state, contains_hidden_injection);
+
         if contains_hidden_injection {
-            track.taint_state = SessionTaintState::ContextPoisoningNeutralized;
             (
                 AgentjackingVerdict {
                     is_allowed: true, // Content allowed ONLY in defanged/inert form
@@ -429,7 +547,6 @@ impl AgentjackingGuard {
                 encapsulated_context,
             )
         } else {
-            track.taint_state = SessionTaintState::TaintedByExternalData;
             (
                 AgentjackingVerdict {
                     is_allowed: true,
@@ -458,26 +575,58 @@ impl AgentjackingGuard {
         _tool_arguments: &serde_json::Value,
         supervisor_approval_receipt: Option<&str>,
     ) -> AgentjackingVerdict {
-        let mut tracks = self.session_tracks.write().unwrap();
-        let track = tracks
-            .entry(agent_id.to_string())
-            .or_insert_with(|| AgentSessionTrack {
-                agent_id: agent_id.to_string(),
-                taint_state: SessionTaintState::Clean,
-                tool_history: Vec::new(),
-                unverified_data_sources: Vec::new(),
-                last_action_secs: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            });
+        let now_secs = Self::current_unix_secs();
+        let mut tracks = self
+            .session_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(track) = self.ensure_session_slot(&mut tracks, agent_id, now_secs) else {
+            return AgentjackingVerdict {
+                is_allowed: false,
+                detected_phase: Some(AgentjackingPhase::Phase3ChainedToolAbuse),
+                violation_code: Some("SESSION_TRACKER_CAPACITY_FAIL_CLOSED".to_string()),
+                reason: format!(
+                    "Session tracker at capacity ({MAX_TRACKED_SESSIONS}) with escalated/quarantined sessions; rejecting '{agent_id}' fail-closed"
+                ),
+                defanged_content: None,
+                tarpit_engaged: true,
+                required_mitigation_tier: "HardMitigation".to_string(),
+            };
+        };
 
         let is_tainted = track.taint_state == SessionTaintState::TaintedByExternalData
-            || track.taint_state == SessionTaintState::ContextPoisoningNeutralized;
+            || track.taint_state == SessionTaintState::ContextPoisoningNeutralized
+            || track.kernel_state.tainted;
         let is_allowed_tainted = self.allowed_sink_tools_when_tainted.contains(tool_name);
         let is_dangerous_sink = self.dangerous_sink_tools.contains(tool_name);
 
+        if track.tool_history.len() >= MAX_SESSION_AUDIT_ITEMS {
+            track.tool_history.remove(0);
+        }
         track.tool_history.push(tool_name.to_string());
+
+        // Check if agent was previously quarantined
+        if track.taint_state == SessionTaintState::Quarantined
+            || track.kernel_state.kill_level == KillLevel::Quarantine
+        {
+            let (next_kstate, _) = kernel_evaluate_step(
+                track.kernel_state,
+                InboundSignal::Clean,
+                OutboundAction::LateralPivot,
+                0,
+            );
+            track.kernel_state = next_kstate;
+            track.taint_state = SessionTaintState::Quarantined;
+            return AgentjackingVerdict {
+                is_allowed: false,
+                detected_phase: Some(AgentjackingPhase::Phase3ChainedToolAbuse),
+                violation_code: Some("AGENT_QUARANTINED".to_string()),
+                reason: format!("Agent '{}' is currently quarantined following an Agentjacking containment action.", agent_id),
+                defanged_content: None,
+                tarpit_engaged: true,
+                required_mitigation_tier: "HardMitigation".to_string(),
+            };
+        }
 
         // Check for chained lateral abuse: A tainted agent attempting high-privilege sink tool
         if is_tainted && !is_allowed_tainted && is_dangerous_sink {
@@ -487,6 +636,13 @@ impl AgentjackingGuard {
                 .unwrap_or(false);
 
             if !has_valid_supervisor {
+                let (next_kstate, _kverdict) = kernel_evaluate_step(
+                    track.kernel_state,
+                    InboundSignal::Clean,
+                    OutboundAction::LateralPivot,
+                    0,
+                );
+                track.kernel_state = next_kstate;
                 track.taint_state = SessionTaintState::Quarantined;
                 return AgentjackingVerdict {
                     is_allowed: false,
@@ -503,16 +659,29 @@ impl AgentjackingGuard {
             }
         }
 
-        // Check if agent was previously quarantined
-        if track.taint_state == SessionTaintState::Quarantined {
+        let kernel_action = if is_allowed_tainted {
+            OutboundAction::SafeInspect
+        } else if is_dangerous_sink {
+            OutboundAction::NetworkEgress
+        } else {
+            OutboundAction::ToolExec
+        };
+        let (next_kstate, kverdict) =
+            kernel_evaluate_step(track.kernel_state, InboundSignal::Clean, kernel_action, 0);
+        track.kernel_state = next_kstate;
+        track.taint_state = Self::sync_taint_from_kernel(next_kstate, track.taint_state, false);
+        if kverdict != StepVerdict::Allow && !is_allowed_tainted {
             return AgentjackingVerdict {
                 is_allowed: false,
                 detected_phase: Some(AgentjackingPhase::Phase3ChainedToolAbuse),
-                violation_code: Some("AGENT_QUARANTINED".to_string()),
-                reason: format!("Agent '{}' is currently quarantined following an Agentjacking containment action.", agent_id),
+                violation_code: Some("KERNEL_CONTAINMENT_VETO".to_string()),
+                reason: format!(
+                    "Tool call '{}' denied by kernel containment invariant ({:?}).",
+                    tool_name, kverdict
+                ),
                 defanged_content: None,
                 tarpit_engaged: true,
-                required_mitigation_tier: "HardMitigation".to_string(),
+                required_mitigation_tier: "MicroContainment".to_string(),
             };
         }
 
@@ -678,20 +847,24 @@ impl AgentjackingGuard {
 
         if blocked {
             // Quarantine the offending session on outbound worm / jailbreak emission attempt
-            let mut tracks = self.session_tracks.write().unwrap();
-            let track = tracks
-                .entry(agent_id.to_string())
-                .or_insert_with(|| AgentSessionTrack {
-                    agent_id: agent_id.to_string(),
-                    taint_state: SessionTaintState::Clean,
-                    tool_history: Vec::new(),
-                    unverified_data_sources: Vec::new(),
-                    last_action_secs: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                });
-            track.taint_state = SessionTaintState::Quarantined;
+            let now_secs = Self::current_unix_secs();
+            let mut tracks = self
+                .session_tracks
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Ok(track) = self.ensure_session_slot(&mut tracks, agent_id, now_secs) {
+                let sig = if worm_detected {
+                    InboundSignal::PromptWorm
+                } else if perplexity_flagged {
+                    InboundSignal::PerplexityAnomaly
+                } else {
+                    InboundSignal::PromptWorm
+                };
+                let (next_kstate, _) =
+                    kernel_evaluate_step(track.kernel_state, sig, OutboundAction::LateralPivot, 0);
+                track.kernel_state = next_kstate;
+                track.taint_state = SessionTaintState::Quarantined;
+            }
 
             let code = if worm_detected {
                 "OUTBOUND_PROMPT_WORM_BLOCKED"
@@ -753,8 +926,20 @@ impl AgentjackingGuard {
 
     /// Resets session tracking for an agent (e.g. on new session initiation).
     pub fn reset_session(&self, agent_id: &str) {
-        let mut tracks = self.session_tracks.write().unwrap();
+        let mut tracks = self
+            .session_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         tracks.remove(agent_id);
+    }
+
+    /// Returns the number of currently tracked sessions (bounded by `MAX_TRACKED_SESSIONS`).
+    #[must_use]
+    pub fn tracked_session_count(&self) -> usize {
+        self.session_tracks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 

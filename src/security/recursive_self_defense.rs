@@ -24,8 +24,10 @@
 
 use super::adaptive_engine::AdaptiveDefenseCoordinator;
 use super::dwm_analyzer::MinCutSeverancePlan;
+use super::formal_attestation::FormalGateAttestation;
 use super::graduated_killswitch::{GraduatedKillLevel, OperatorResetRequest, MAX_SCOPED_SESSIONS};
 use super::observation_bus::{SignalKind, SignalSeverity};
+use super::proof_gated_promotion::{PromotionProofReceipt, ProofGatedPromotion, TightenProposal};
 use super::reverse_llm_advisor::ReverseLlmAdvice;
 use crate::security::log_sanitizer::LogSanitizer;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Maximum total learned rules (`unique_sessions + revoked_capabilities + blocked_undeclared_edges`).
 pub const MAX_LEARNED_RULES: usize = 256;
@@ -479,6 +482,7 @@ pub enum RejectionReason {
     RuleCapacityExceeded,
     HardKillImmutable,
     MalformedCandidate,
+    FormalProofGateBlocked,
 }
 
 /// Verdict emitted by the Verify-Before-Commit gate for a single `HardeningCandidate`.
@@ -629,6 +633,7 @@ pub struct RecursiveSelfDefenseEngine {
     audit_receipts: VecDeque<HardeningAuditReceipt>,
     receipts_evicted: bool,
     reentrancy_active: bool,
+    promotion_gate: Arc<ProofGatedPromotion>,
 }
 
 impl Default for RecursiveSelfDefenseEngine {
@@ -641,6 +646,12 @@ impl RecursiveSelfDefenseEngine {
     /// Creates a new `RecursiveSelfDefenseEngine` at baseline policy and generation `0`.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_promotion_gate(Arc::new(ProofGatedPromotion::new_default()))
+    }
+
+    /// Creates a `RecursiveSelfDefenseEngine` sharing an already-initialized [`ProofGatedPromotion`].
+    #[must_use]
+    pub fn new_with_promotion_gate(promotion_gate: Arc<ProofGatedPromotion>) -> Self {
         Self {
             policy: DefenseLatticePolicy::default(),
             hardening_generation: 0,
@@ -648,6 +659,7 @@ impl RecursiveSelfDefenseEngine {
             audit_receipts: VecDeque::new(),
             receipts_evicted: false,
             reentrancy_active: false,
+            promotion_gate,
         }
     }
 
@@ -661,7 +673,32 @@ impl RecursiveSelfDefenseEngine {
             audit_receipts: VecDeque::new(),
             receipts_evicted: false,
             reentrancy_active: false,
+            promotion_gate: Arc::new(ProofGatedPromotion::new_default()),
         })
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_promotion_gate(mut self, gate: Arc<ProofGatedPromotion>) -> Self {
+        self.promotion_gate = gate;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_formal_attestation(mut self, attestation: Arc<FormalGateAttestation>) -> Self {
+        self.promotion_gate = Arc::new(ProofGatedPromotion::with_formal_attestation(attestation));
+        self
+    }
+
+    #[must_use]
+    pub fn promotion_gate(&self) -> &Arc<ProofGatedPromotion> {
+        &self.promotion_gate
+    }
+
+    #[must_use]
+    pub fn recent_promotion_receipts(&self) -> Vec<PromotionProofReceipt> {
+        self.promotion_gate.list_recent_receipts()
     }
 
     #[must_use]
@@ -1571,32 +1608,57 @@ impl RecursiveSelfDefenseEngine {
             let mut rejected_ids: Vec<String> = Vec::new();
 
             for cand in &candidates {
-                let verdict = self.verify_candidate(&self.policy, cand, controls);
-                match &verdict {
-                    CandidateVerdict::Accepted {
-                        candidate_id,
-                        changed,
-                        ..
-                    } => {
-                        if *changed {
-                            if let Ok(next_policy) = Self::apply_candidate_raw(&self.policy, cand) {
-                                self.policy = next_policy;
-                                self.sync_action_to_coordinator(
-                                    cand.subject_scope.as_deref(),
-                                    &cand.action,
-                                    coordinator,
-                                    latest_ts,
-                                );
-                                accepted_in_round += 1;
-                                total_accepted += 1;
-                                accepted_ids.push(candidate_id.clone());
+                let mut verdict = self.verify_candidate(&self.policy, cand, controls);
+                if let CandidateVerdict::Accepted {
+                    candidate_id,
+                    changed,
+                    ..
+                } = &verdict
+                {
+                    if *changed {
+                        if let Ok(next_policy) = Self::apply_candidate_raw(&self.policy, cand) {
+                            let proposal = TightenProposal::RsdPolicyDelta {
+                                candidate_id: candidate_id.clone(),
+                                summary: cand.rationale.clone(),
+                                prev_digest: self.policy.digest_hex(),
+                                next_digest: next_policy.digest_hex(),
+                                monotonic_dominates: next_policy.dominates(&self.policy),
+                                benign_controls_passed: evaluate_benign_controls(
+                                    &next_policy,
+                                    controls,
+                                )
+                                .is_ok(),
+                                rule_count: next_policy.total_rules(),
+                                max_rules: MAX_LEARNED_RULES,
+                            };
+                            match self.promotion_gate.evaluate_and_promote(&proposal) {
+                                Ok(_receipt) => {
+                                    self.policy = next_policy;
+                                    self.sync_action_to_coordinator(
+                                        cand.subject_scope.as_deref(),
+                                        &cand.action,
+                                        coordinator,
+                                        latest_ts,
+                                    );
+                                    accepted_in_round += 1;
+                                    total_accepted += 1;
+                                    accepted_ids.push(candidate_id.clone());
+                                }
+                                Err(gate_err) => {
+                                    total_rejected += 1;
+                                    rejected_ids.push(candidate_id.clone());
+                                    verdict = CandidateVerdict::Rejected {
+                                        candidate_id: candidate_id.clone(),
+                                        reason: RejectionReason::FormalProofGateBlocked,
+                                        detail: gate_err.to_string(),
+                                    };
+                                }
                             }
                         }
                     }
-                    CandidateVerdict::Rejected { candidate_id, .. } => {
-                        total_rejected += 1;
-                        rejected_ids.push(candidate_id.clone());
-                    }
+                } else if let CandidateVerdict::Rejected { candidate_id, .. } = &verdict {
+                    total_rejected += 1;
+                    rejected_ids.push(candidate_id.clone());
                 }
                 all_verdicts.push(verdict);
             }
@@ -1825,6 +1887,7 @@ impl RecursiveSelfDefenseEngine {
             audit_receipts: parsed.audit_receipts.into_iter().collect(),
             receipts_evicted: parsed.receipts_evicted,
             reentrancy_active: false,
+            promotion_gate: Arc::new(ProofGatedPromotion::new_default()),
         };
         engine.verify_audit_chain()?;
         Ok(engine)
@@ -1883,10 +1946,15 @@ mod tests {
         coord
     }
 
+    fn test_rsd_engine() -> RecursiveSelfDefenseEngine {
+        RecursiveSelfDefenseEngine::new()
+            .with_formal_attestation(Arc::new(FormalGateAttestation::new_for_test(true)))
+    }
+
     #[test]
     fn recursive_cycle_converges_to_fixed_point_and_syncs_coordinator() {
         let mut coord = sample_coordinator_with_dwm_and_signals();
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         let report = engine
@@ -1941,7 +2009,7 @@ mod tests {
     #[test]
     fn non_monotonic_weakening_candidate_is_rejected() {
         let mut coord = sample_coordinator_with_dwm_and_signals();
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         let _ = engine
@@ -1991,7 +2059,7 @@ mod tests {
     #[test]
     fn benign_control_regression_prevents_self_dos() {
         let mut coord = AdaptiveDefenseCoordinator::empty();
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         let bad_cap = HardeningCandidate {
@@ -2068,7 +2136,7 @@ mod tests {
             "Canary hit on actor A",
             50,
         ));
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         let cross_session_cand = HardeningCandidate {
@@ -2128,7 +2196,7 @@ mod tests {
     #[test]
     fn enforces_max_learned_rules_and_max_recursion_depth_bounds() {
         let mut coord = AdaptiveDefenseCoordinator::empty();
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         let mut many_caps: Vec<HardeningCandidate> = Vec::new();
@@ -2191,7 +2259,7 @@ mod tests {
     #[test]
     fn reentrancy_guard_fails_closed_when_active() {
         let mut coord = AdaptiveDefenseCoordinator::empty();
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         engine.set_reentrancy_for_test(true);
@@ -2217,7 +2285,7 @@ mod tests {
             "Integrity tamper detected",
             200,
         ));
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
 
         let _ = engine
@@ -2292,7 +2360,7 @@ mod tests {
     #[test]
     fn audit_chain_detects_tampering_and_persistence_validates_bounds() {
         let mut coord = sample_coordinator_with_dwm_and_signals();
-        let mut engine = RecursiveSelfDefenseEngine::new();
+        let mut engine = test_rsd_engine();
         let controls = default_benign_controls();
         let _ = engine
             .run_recursive_cycle(&mut coord, &controls, &[], MAX_RECURSION_DEPTH)
@@ -2384,6 +2452,27 @@ mod tests {
         let err = evaluate_benign_controls(&policy, &controls)
             .expect_err("excess benign controls must fail closed");
         assert!(err.contains("MAX_BENIGN_CONTROLS_REPLAY"));
+    }
+
+    #[test]
+    fn unhealthy_formal_attestation_blocks_rsd_promotion_fail_closed() {
+        let mut coord = sample_coordinator_with_dwm_and_signals();
+        let mut engine = RecursiveSelfDefenseEngine::new()
+            .with_formal_attestation(Arc::new(FormalGateAttestation::new_for_test(false)));
+        let controls = default_benign_controls();
+        let report = engine
+            .run_recursive_cycle(&mut coord, &controls, &[], MAX_RECURSION_DEPTH)
+            .expect("cycle reports rejections cleanly");
+        assert_eq!(report.total_accepted, 0);
+        assert!(report.total_rejected > 0);
+        assert!(report.verdicts.iter().any(|v| matches!(
+            v,
+            CandidateVerdict::Rejected {
+                reason: RejectionReason::FormalProofGateBlocked,
+                ..
+            }
+        )));
+        assert_eq!(engine.hardening_generation(), 0);
     }
 
     #[cfg(unix)]

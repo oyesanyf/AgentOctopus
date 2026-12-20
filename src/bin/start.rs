@@ -48,9 +48,11 @@ mod win_console {
 }
 
 /// Ensures MSI post-install CustomAction, Start Menu, Windows SCM, and `--watchdog` launches
-/// resolve `config/`, `.env`, `bend/`, and `logs/` from the installed binary directory (e.g.
-/// `%LOCALAPPDATA%\AgentOctopus`) rather than `C:\Windows\System32` (which has a built-in
-/// `config\` directory for Windows Registry hives, not `config\egress_domains.json`).
+/// resolve `config/`, `.env`, `bend/`, `formal/`, `stride_pipeline/`, and `logs/` from the
+/// installed binary or OS package root (e.g. `%LOCALAPPDATA%\AgentOctopus`,
+/// `/usr/share/agent-octopus`, `/Library/Application Support/AgentOctopus`) rather than
+/// `C:\Windows\System32` (which has a built-in `config\` directory for Windows Registry hives,
+/// not `config\egress_domains.json`).
 fn ensure_installed_working_dir() {
     let Ok(exe_path) = std::env::current_exe() else {
         return;
@@ -58,16 +60,51 @@ fn ensure_installed_working_dir() {
     let Some(exe_dir) = exe_path.parent() else {
         return;
     };
+    let has_formal_or_stride = |d: &std::path::Path| -> bool {
+        d.join("formal").join("proof_manifest.json").is_file()
+            || d.join("bend").join("LAWS.bend").is_file()
+            || d.join("stride_pipeline")
+                .join("architecture_graph.json")
+                .is_file()
+            || d.join("stride_pipeline")
+                .join("stride_threats.json")
+                .is_file()
+    };
+    let is_dev_or_configured_root = |d: &std::path::Path| -> bool {
+        d.join("config").join("egress_domains.json").is_file()
+            || (d.join("Cargo.toml").is_file() && has_formal_or_stride(d))
+    };
+
     let cwd_is_octopus_root = std::env::current_dir()
-        .map(|d| {
-            d.join("config").join("egress_domains.json").is_file() || d.join("Cargo.toml").is_file()
-        })
+        .map(|d| is_dev_or_configured_root(&d))
         .unwrap_or(false);
-    let exe_is_installed_root = exe_dir.join("config").join("egress_domains.json").is_file()
-        && !exe_dir.join("Cargo.toml").is_file();
+    let exe_is_installed_root = !exe_dir.join("Cargo.toml").is_file()
+        && (exe_dir.join("config").join("egress_domains.json").is_file()
+            || has_formal_or_stride(exe_dir));
 
     if !cwd_is_octopus_root && exe_is_installed_root {
         let _ = std::env::set_current_dir(exe_dir);
+        return;
+    }
+
+    if !cwd_is_octopus_root {
+        let mut os_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(parent) = exe_dir.parent() {
+            os_candidates.push(parent.join("Resources"));
+        }
+        os_candidates.push(std::path::PathBuf::from("/usr/share/agent-octopus"));
+        os_candidates.push(std::path::PathBuf::from(
+            "/Library/Application Support/AgentOctopus",
+        ));
+        for cand in os_candidates {
+            if !cand.join("Cargo.toml").is_file()
+                && cand.join("config").join("egress_domains.json").is_file()
+                && has_formal_or_stride(&cand)
+            {
+                let _ = std::env::set_current_dir(&cand);
+                return;
+            }
+        }
     }
 }
 

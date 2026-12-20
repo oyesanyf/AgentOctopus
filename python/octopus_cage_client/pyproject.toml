@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "octopus-cage-client"
+version = "0.1.0"
+description = "Optional zero-dependency Python drop-in SDK for AgentOctopus CAGE Governance"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = ["octopus_cage_client*"]

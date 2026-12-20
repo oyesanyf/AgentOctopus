@@ -269,6 +269,15 @@ impl DlpBaggage {
 // 4. Thread-Safe DLP Lineage Engine
 // ============================================================================
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn dlp_unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 pub struct DlpLineageEngine {
     process_taints: RwLock<HashMap<ProcessInstanceKey, DlpBaggage>>,
     artifact_taints: RwLock<HashMap<ArtifactKey, DlpBaggage>>,
@@ -295,15 +304,21 @@ impl DlpLineageEngine {
         if !baggage.source_sha256.is_empty() {
             self.digest_rehydration
                 .write()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(baggage.source_sha256.clone(), baggage.clone());
         }
-        self.artifact_taints.write().unwrap().insert(key, baggage);
+        self.artifact_taints
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, baggage);
     }
 
     /// Tags a process instance with initial classification and policy.
     pub fn tag_process(&self, key: ProcessInstanceKey, baggage: DlpBaggage) {
-        self.process_taints.write().unwrap().insert(key, baggage);
+        self.process_taints
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, baggage);
     }
 
     /// Propagates taint when a process reads an artifact.
@@ -311,19 +326,43 @@ impl DlpLineageEngine {
         let art_baggage = self
             .artifact_taints
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&art_key)
             .cloned()
             .unwrap_or_else(DlpBaggage::public_clean);
 
-        let mut p_map = self.process_taints.write().unwrap();
-        let cur_proc_baggage = p_map
-            .get(&proc_key)
-            .cloned()
-            .unwrap_or_else(DlpBaggage::public_clean);
+        let updated = {
+            let mut p_map = self
+                .process_taints
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_proc_baggage = p_map
+                .get(&proc_key)
+                .cloned()
+                .unwrap_or_else(DlpBaggage::public_clean);
 
-        let updated = cur_proc_baggage.join(&art_baggage);
-        p_map.insert(proc_key, updated.clone());
+            let updated = cur_proc_baggage.join(&art_baggage);
+            p_map.insert(proc_key, updated.clone());
+            updated
+        };
+
+        if updated.tainted || updated.non_egressable {
+            crate::security::siquery::record_live_file_event(
+                crate::security::siquery::FileEventRecord {
+                    osquery_id: String::new(),
+                    target_path: art_key.to_string(),
+                    action: if updated.non_egressable {
+                        "DLP_READ_NON_EGRESSABLE".to_string()
+                    } else {
+                        "DLP_READ".to_string()
+                    },
+                    pid: proc_key.pid as i64,
+                    process_name: "dlp_lineage".to_string(),
+                    sha256: updated.source_sha256.clone(),
+                    time: dlp_unix_now_secs(),
+                },
+            );
+        }
         updated
     }
 
@@ -337,7 +376,7 @@ impl DlpLineageEngine {
         let mut proc_baggage = self
             .process_taints
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&proc_key)
             .cloned()
             .unwrap_or_else(DlpBaggage::public_clean);
@@ -346,20 +385,44 @@ impl DlpLineageEngine {
             proc_baggage.transform = Some(tf.to_string());
         }
 
-        let mut a_map = self.artifact_taints.write().unwrap();
-        let cur_art_baggage = a_map
-            .get(&art_key)
-            .cloned()
-            .unwrap_or_else(DlpBaggage::public_clean);
+        let updated = {
+            let mut a_map = self
+                .artifact_taints
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_art_baggage = a_map
+                .get(&art_key)
+                .cloned()
+                .unwrap_or_else(DlpBaggage::public_clean);
 
-        let updated = cur_art_baggage.join(&proc_baggage);
-        a_map.insert(art_key, updated.clone());
+            let updated = cur_art_baggage.join(&proc_baggage);
+            a_map.insert(art_key, updated.clone());
+            updated
+        };
 
         if !updated.source_sha256.is_empty() {
             self.digest_rehydration
                 .write()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(updated.source_sha256.clone(), updated.clone());
+        }
+
+        if updated.tainted || updated.non_egressable {
+            crate::security::siquery::record_live_file_event(
+                crate::security::siquery::FileEventRecord {
+                    osquery_id: String::new(),
+                    target_path: art_key.to_string(),
+                    action: if updated.non_egressable {
+                        "DLP_WRITE_NON_EGRESSABLE".to_string()
+                    } else {
+                        "DLP_WRITE".to_string()
+                    },
+                    pid: proc_key.pid as i64,
+                    process_name: transform.unwrap_or("dlp_lineage").to_string(),
+                    sha256: updated.source_sha256.clone(),
+                    time: dlp_unix_now_secs(),
+                },
+            );
         }
 
         updated
@@ -369,7 +432,7 @@ impl DlpLineageEngine {
     pub fn rehydrate_by_digest(&self, sha256_hex: &str) -> Option<DlpBaggage> {
         self.digest_rehydration
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(sha256_hex)
             .cloned()
     }
@@ -385,6 +448,17 @@ impl DlpLineageEngine {
         let key = ArtifactKey::from_synthetic_path(path);
         let baggage = DlpBaggage::non_egressable(kind.as_str(), sha256_hex);
         self.tag_artifact(key, baggage.clone());
+        crate::security::siquery::record_live_file_event(
+            crate::security::siquery::FileEventRecord {
+                osquery_id: String::new(),
+                target_path: path.to_string(),
+                action: "NON_EGRESSABLE_TAGGED".to_string(),
+                pid: std::process::id() as i64,
+                process_name: "dlp_lineage".to_string(),
+                sha256: sha256_hex.to_string(),
+                time: dlp_unix_now_secs(),
+            },
+        );
         Some((key, baggage))
     }
 
@@ -399,7 +473,7 @@ impl DlpLineageEngine {
         let art_baggage = self
             .artifact_taints
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&art_key)
             .cloned()
             .unwrap_or_else(DlpBaggage::public_clean);
@@ -462,7 +536,7 @@ impl DlpLineageEngine {
         let baggage = self
             .process_taints
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&proc_key)
             .cloned()
             .unwrap_or_else(DlpBaggage::public_clean);
@@ -500,6 +574,17 @@ impl DlpLineageEngine {
         } else {
             (true, Some(baggage.policy), "DLP_PERMIT".to_string())
         }
+    }
+
+    /// Returns a snapshot of all tagged artifact keys and their DLP baggage.
+    #[must_use]
+    pub fn snapshot_artifact_keys(&self) -> Vec<(ArtifactKey, DlpBaggage)> {
+        self.artifact_taints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
     }
 }
 

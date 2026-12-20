@@ -4,8 +4,13 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::json_util::{escape_json, json_opt_str, json_str_array};
 use super::obligations::Backend;
@@ -13,6 +18,11 @@ use super::obligations::Backend;
 pub const DOCKER_IMAGE_ROCQ: &str = "arxiv-to-code-verifiers:rocq";
 pub const DOCKER_IMAGE_ISABELLE: &str = "arxiv-to-code-verifiers:isabelle";
 pub const DOCKER_IMAGE_RUST_LEAN: &str = "arxiv-to-code-verifiers:rust-lean";
+pub const DEFAULT_PROVER_TIMEOUT_SEC: u64 = 300;
+pub const DEFAULT_PROBE_TIMEOUT_SEC: u64 = 20;
+pub const DOCKER_INFO_PROBE_TIMEOUT_SEC: u64 = 35;
+
+static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct BackendAvailability {
@@ -51,6 +61,7 @@ impl BackendAvailability {
 pub struct VerifierEnvironment {
     pub cache_dir: PathBuf,
     pub docker_linux_ready: bool,
+    pub has_rust_lean_image: bool,
     pub docker_bin: Option<PathBuf>,
     pub backends: Vec<BackendAvailability>,
 }
@@ -86,6 +97,7 @@ impl VerifierEnvironment {
                 "\"engine\":\"arxiv-verifier-engine-rust\",",
                 "\"cache_dir\":{},",
                 "\"docker_linux_ready\":{},",
+                "\"has_rust_lean_image\":{},",
                 "\"ready_count\":{},",
                 "\"total_count\":{},",
                 "\"all_ready\":{},",
@@ -95,6 +107,7 @@ impl VerifierEnvironment {
             ),
             escape_json(&self.cache_dir.display().to_string()),
             self.docker_linux_ready,
+            self.has_rust_lean_image,
             ready.len(),
             self.backends.len(),
             ready.len() == self.backends.len(),
@@ -200,12 +213,40 @@ fn first_non_empty_line(s: &str) -> String {
     String::new()
 }
 
-pub fn run_command_capture(
+/// Returns the prover subprocess timeout in seconds, configurable via
+/// `ARXIV_TO_CODE_PROVER_TIMEOUT_SEC` (default: `300s`).
+pub fn prover_timeout_secs() -> u64 {
+    env::var("ARXIV_TO_CODE_PROVER_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_PROVER_TIMEOUT_SEC)
+}
+
+/// Generates a unique Docker-safe container name: `a2c-rs-verify-<pid>-<nanos>-<atomic_seq>`.
+pub fn generate_container_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("a2c-rs-verify-{}-{nanos}-{seq}", std::process::id())
+}
+
+/// Spawns a child process with non-blocking stdout/stderr reader threads and enforces a hard
+/// wall-clock timeout via `try_wait()`, invoking `child.kill()` and optional `on_timeout`
+/// cleanup so subprocesses and containers never leak.
+pub fn run_command_capture_with_timeout_and_cleanup<F>(
     program: &Path,
     args: &[&str],
     cwd: Option<&Path>,
     extra_env: &[(&str, String)],
-) -> (i32, String, String) {
+    timeout: Duration,
+    on_timeout: Option<F>,
+) -> (i32, String, String, bool)
+where
+    F: FnOnce(),
+{
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -217,22 +258,139 @@ pub fn run_command_capture(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    match cmd.output() {
-        Ok(out) => (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        ),
-        Err(e) => (-1, String::new(), format!("spawn error: {e}")),
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (-1, String::new(), format!("spawn error: {e}"), false),
+    };
+
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        })
+    });
+
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = err_tx.send(buf);
+        })
+    });
+
+    let mut cleanup_cb = on_timeout;
+    let start = Instant::now();
+    let (exit_code, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code().unwrap_or(-1), false),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(cb) = cleanup_cb.take() {
+                        cb();
+                    }
+                    break (-2, true);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(cb) = cleanup_cb.take() {
+                    cb();
+                }
+                break (-1, false);
+            }
+        }
+    };
+
+    let stdout_bytes = if timed_out {
+        out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default()
+    } else {
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        out_rx.try_recv().unwrap_or_default()
+    };
+    let stderr_bytes = if timed_out {
+        err_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default()
+    } else {
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        err_rx.try_recv().unwrap_or_default()
+    };
+
+    (
+        exit_code,
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        timed_out,
+    )
+}
+
+pub fn run_probe_capture(
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, String)],
+    timeout_secs: u64,
+) -> (i32, String, String) {
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let (rc, out, mut err, timed_out) = run_command_capture_with_timeout_and_cleanup(
+        program,
+        args,
+        None,
+        extra_env,
+        timeout,
+        None::<fn()>,
+    );
+    if timed_out {
+        if !err.is_empty() {
+            err.push('\n');
+        }
+        err.push_str(&format!("Probe timed out after {}s", timeout.as_secs()));
     }
+    (rc, out, err)
+}
+
+pub fn run_command_capture(
+    program: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &[(&str, String)],
+) -> (i32, String, String) {
+    let timeout = Duration::from_secs(prover_timeout_secs());
+    let (rc, out, mut err, timed_out) = run_command_capture_with_timeout_and_cleanup(
+        program,
+        args,
+        cwd,
+        extra_env,
+        timeout,
+        None::<fn()>,
+    );
+    if timed_out {
+        if !err.is_empty() {
+            err.push('\n');
+        }
+        err.push_str(&format!("Command timed out after {}s", timeout.as_secs()));
+    }
+    (rc, out, err)
 }
 
 fn probe_docker_image(docker_bin: &Path, tag: &str) -> bool {
-    let (rc, _, _) = run_command_capture(
+    let (rc, _, _) = run_probe_capture(
         docker_bin,
         &["image", "inspect", "--format", "{{.Id}}", tag],
-        None,
         &[],
+        DEFAULT_PROBE_TIMEOUT_SEC,
     );
     rc == 0
 }
@@ -256,7 +414,12 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
 
     let docker_bin = find_on_path("docker");
     let docker_linux_ready = if let Some(ref d) = docker_bin {
-        let (rc, out, _) = run_command_capture(d, &["info", "--format", "{{.OSType}}"], None, &[]);
+        let (rc, out, _) = run_probe_capture(
+            d,
+            &["info", "--format", "{{.OSType}}"],
+            &[],
+            DOCKER_INFO_PROBE_TIMEOUT_SEC,
+        );
         rc == 0 && first_non_empty_line(&out).eq_ignore_ascii_case("linux")
     } else {
         false
@@ -283,7 +446,8 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
         }
     };
     let lean_avail = if let Some(bin) = lean_cand {
-        let (rc, out, err) = run_command_capture(&bin, &["--version"], None, &[]);
+        let (rc, out, err) =
+            run_probe_capture(&bin, &["--version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
         BackendAvailability {
             backend: Backend::Lean4,
             available: rc == 0,
@@ -309,7 +473,7 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
 
     // 2. Rocq + MathComp
     let rocq_avail = if let Some(bin) = find_on_path("rocq").or_else(|| find_on_path("coqc")) {
-        let (rc, out, _) = run_command_capture(&bin, &["-v"], None, &[]);
+        let (rc, out, _) = run_probe_capture(&bin, &["-v"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
         BackendAvailability {
             backend: Backend::Rocq,
             available: rc == 0,
@@ -340,7 +504,7 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
 
     // 3. Isabelle/HOL + AFP
     let isabelle_avail = if let Some(bin) = find_on_path("isabelle") {
-        let (rc, out, _) = run_command_capture(&bin, &["version"], None, &[]);
+        let (rc, out, _) = run_probe_capture(&bin, &["version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
         BackendAvailability {
             backend: Backend::Isabelle,
             available: rc == 0,
@@ -380,7 +544,8 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
         let z3_name = format!("z3{suffix}");
         let fstar_z3 = find_file_recursive(root_guess, &[z3_name.as_str(), "z3"], 6)
             .or_else(|| detect_z3(&cache));
-        let (rc, out, err) = run_command_capture(&bin, &["--version"], None, &[]);
+        let (rc, out, err) =
+            run_probe_capture(&bin, &["--version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
         BackendAvailability {
             backend: Backend::FStar,
             available: rc == 0,
@@ -424,7 +589,7 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
         }
     };
     let dafny_avail = if let Some((bin, venue)) = dafny_bin {
-        let (rc, out, _) = run_command_capture(&bin, &["--version"], None, &[]);
+        let (rc, out, _) = run_probe_capture(&bin, &["--version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
         let has_z3 = dafny_z3.as_ref().map(|p| p.is_file()).unwrap_or(false);
         BackendAvailability {
             backend: Backend::Dafny,
@@ -458,7 +623,8 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
         if let Some(ref zp) = v_z3 {
             extra.push(("VERUS_Z3_PATH", zp.display().to_string()));
         }
-        let (rc, out, err) = run_command_capture(&bin, &["--version"], None, &extra);
+        let (rc, out, err) =
+            run_probe_capture(&bin, &["--version"], &extra, DEFAULT_PROBE_TIMEOUT_SEC);
         BackendAvailability {
             backend: Backend::Verus,
             available: rc == 0 && has_z3,
@@ -486,7 +652,8 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
     // 7. Kani (native on Unix, Docker on Windows)
     let kani_avail = if !cfg!(windows) {
         if let Some(bin) = find_on_path("kani") {
-            let (rc, out, _) = run_command_capture(&bin, &["--version"], None, &[]);
+            let (rc, out, _) =
+                run_probe_capture(&bin, &["--version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
             BackendAvailability {
                 backend: Backend::Kani,
                 available: rc == 0,
@@ -537,7 +704,8 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
     // 8. Charon + Aeneas -> Lean 4
     let aeneas_avail = match (find_on_path("charon"), find_on_path("aeneas")) {
         (Some(c), Some(a)) if !cfg!(windows) => {
-            let (rc, out, _) = run_command_capture(&c, &["--version"], None, &[]);
+            let (rc, out, _) =
+                run_probe_capture(&c, &["--version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
             BackendAvailability {
                 backend: Backend::Aeneas,
                 available: rc == 0,
@@ -568,6 +736,7 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
     VerifierEnvironment {
         cache_dir: cache,
         docker_linux_ready,
+        has_rust_lean_image: has_rust_lean_img,
         docker_bin,
         backends: vec![
             lean_avail,
@@ -582,14 +751,13 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
     }
 }
 
-/// Runs a prover inside a hardened `--network=none --cap-drop=ALL --security-opt=no-new-privileges`
-/// Linux container mounting `workdir` at `/work`.
-pub fn run_in_verifier_container(
-    docker_bin: &Path,
+/// Builds the hardened `docker run` argument vector with unique `--name` and resource bounds.
+pub fn build_container_run_args(
+    container_name: &str,
     image_tag: &str,
     workdir: &Path,
     inner_args: &[&str],
-) -> (i32, String, String) {
+) -> Vec<String> {
     let abs_dir = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
     let mut host_str = abs_dir.display().to_string();
     if let Some(stripped) = host_str.strip_prefix(r"\\?\") {
@@ -599,6 +767,8 @@ pub fn run_in_verifier_container(
     let mut argv: Vec<String> = vec![
         "run".into(),
         "--rm".into(),
+        "--name".into(),
+        container_name.into(),
         "--network=none".into(),
         "--cap-drop=ALL".into(),
         "--security-opt=no-new-privileges".into(),
@@ -614,6 +784,58 @@ pub fn run_in_verifier_container(
     for a in inner_args {
         argv.push((*a).to_string());
     }
+    argv
+}
+
+/// Best-effort forced removal (`docker rm -f <container_name>`) with a 10s timeout to prevent
+/// leaked containers after host timeout or cancellation.
+pub fn force_remove_docker_container(docker_bin: &Path, container_name: &str) -> bool {
+    let (rc, _, _, timed_out) = run_command_capture_with_timeout_and_cleanup(
+        docker_bin,
+        &["rm", "-f", container_name],
+        None,
+        &[],
+        Duration::from_secs(10),
+        None::<fn()>,
+    );
+    !timed_out && rc == 0
+}
+
+/// Runs a prover inside a hardened `--network=none --cap-drop=ALL --security-opt=no-new-privileges`
+/// Linux container mounting `workdir` at `/work`, enforcing a bounded timeout with forced
+/// `docker rm -f <name>` cleanup on timeout so containers never leak.
+pub fn run_in_verifier_container(
+    docker_bin: &Path,
+    image_tag: &str,
+    workdir: &Path,
+    inner_args: &[&str],
+) -> (i32, String, String) {
+    let container_name = generate_container_name();
+    let argv = build_container_run_args(&container_name, image_tag, workdir, inner_args);
     let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    run_command_capture(docker_bin, &arg_refs, None, &[])
+    let timeout_secs = prover_timeout_secs();
+    let timeout = Duration::from_secs(timeout_secs);
+    let cleanup_docker = docker_bin.to_path_buf();
+    let cleanup_name = container_name.clone();
+    let (rc, out, mut err, timed_out) = run_command_capture_with_timeout_and_cleanup(
+        docker_bin,
+        &arg_refs,
+        None,
+        &[],
+        timeout,
+        Some(move || {
+            let _ = force_remove_docker_container(&cleanup_docker, &cleanup_name);
+        }),
+    );
+    if timed_out {
+        let notice = format!(
+            "Container verification timed out after {timeout_secs}s (cleaned up {container_name})"
+        );
+        if err.is_empty() {
+            err = notice;
+        } else {
+            err = format!("{err}\n{notice}");
+        }
+    }
+    (rc, out, err)
 }

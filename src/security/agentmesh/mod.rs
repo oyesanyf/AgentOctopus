@@ -159,6 +159,20 @@ impl AgentMeshEngine {
         config: AgentMeshConfig,
         killswitch: Arc<KillSwitch>,
     ) -> Result<Self, OctopusSecurityError> {
+        Self::new_unstarted_with_cage_engine(
+            config,
+            killswitch,
+            Arc::new(CageGovernanceEngine::default()),
+        )
+    }
+
+    /// Synchronously constructs `AgentMeshEngine` sharing a caller-provided [`CageGovernanceEngine`]
+    /// so `WebState`, `ArmRingRegistry`, and `AgentMeshEngine` enforce one unified CAGE policy & ledger.
+    pub fn new_unstarted_with_cage_engine(
+        config: AgentMeshConfig,
+        killswitch: Arc<KillSwitch>,
+        cage_engine: Arc<CageGovernanceEngine>,
+    ) -> Result<Self, OctopusSecurityError> {
         let audience = std::env::var("AGENTMESH_AUDIENCE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -187,7 +201,6 @@ impl AgentMeshEngine {
 
         let wasm_executor = Arc::new(WasmTier1Executor::try_new()?);
         wasm_executor.attach_killswitch(&killswitch);
-        let cage_engine = Arc::new(CageGovernanceEngine::default());
 
         let engine_state = if config.external_mesh_node_url.is_some() {
             "RUNNING_EXTERNAL_NODE".to_string()

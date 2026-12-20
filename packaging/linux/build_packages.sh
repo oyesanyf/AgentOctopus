@@ -33,7 +33,7 @@ DIST_DIR="$(cd "${DIST_DIR}" && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-BINS=(
+REQUIRED_BINS=(
     "agent_octopus"
     "octopus"
     "start"
@@ -41,11 +41,24 @@ BINS=(
     "octopus-supervisor"
     "octopus-worker"
 )
+OPTIONAL_BINS=(
+    "octopus-r8-calibrate"
+    "octopus-formal-verifier"
+)
 
-for b in "${BINS[@]}"; do
+ACTIVE_BINS=()
+for b in "${REQUIRED_BINS[@]}"; do
     if [ ! -f "${BIN_DIR}/${b}" ]; then
         echo "[-] Missing required binary: ${BIN_DIR}/${b}" >&2
         exit 1
+    fi
+    ACTIVE_BINS+=("${b}")
+done
+for b in "${OPTIONAL_BINS[@]}"; do
+    if [ -f "${BIN_DIR}/${b}" ]; then
+        ACTIVE_BINS+=("${b}")
+    else
+        echo "[*] Optional binary not found in ${BIN_DIR} (skipping): ${b}"
     fi
 done
 
@@ -58,6 +71,21 @@ BEND_DIST_FILES=(
     "containment.c"
     "containment.mjs"
     "PROOF.bendtt"
+)
+REQUIRED_ASSETS=(
+    "config/egress_domains.json"
+    "formal/proof_manifest.json"
+    "formal/rust_kernel/src/lib.rs"
+    "stride_pipeline/architecture_graph.json"
+    "stride_pipeline/stride_threats.json"
+    "stride_pipeline/threat_model_status.json"
+    "stride_pipeline/pipeline.py"
+    "stride_pipeline/schemas.py"
+    "stride_pipeline/__init__.py"
+    "scripts/provision_formal_verifiers.ps1"
+    "scripts/provision_formal_verifiers.sh"
+    "scripts/run_aeneas_extract.ps1"
+    "docker/Dockerfile.formal-verifiers"
 )
 
 for bf in "${BEND_SRC_FILES[@]}"; do
@@ -72,23 +100,43 @@ for df in "${BEND_DIST_FILES[@]}"; do
         exit 1
     fi
 done
+for ra in "${REQUIRED_ASSETS[@]}"; do
+    if [ ! -f "${ROOT_DIR}/${ra}" ]; then
+        echo "[-] Missing required formal/STRIDE/script/docker asset: ${ROOT_DIR}/${ra}" >&2
+        exit 1
+    fi
+done
+
+stage_shared_assets() {
+    local share_root="$1"
+    mkdir -p "${share_root}/bend/dist" "${share_root}/formal" "${share_root}/stride_pipeline" "${share_root}/scripts" "${share_root}/docker"
+    for bf in "${BEND_SRC_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/${bf}" "${share_root}/bend/${bf}"
+    done
+    for df in "${BEND_DIST_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${share_root}/bend/dist/${df}"
+    done
+    tar --exclude='.lake' --exclude='*/.lake' --exclude='rust_kernel/target' --exclude='*/target' \
+        -cf - -C "${ROOT_DIR}/formal" . | tar -xf - -C "${share_root}/formal"
+    tar --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+        -cf - -C "${ROOT_DIR}/stride_pipeline" . | tar -xf - -C "${share_root}/stride_pipeline"
+    install -m 644 "${ROOT_DIR}/scripts/provision_formal_verifiers.ps1" "${share_root}/scripts/provision_formal_verifiers.ps1"
+    install -m 755 "${ROOT_DIR}/scripts/provision_formal_verifiers.sh" "${share_root}/scripts/provision_formal_verifiers.sh"
+    install -m 644 "${ROOT_DIR}/scripts/run_aeneas_extract.ps1" "${share_root}/scripts/run_aeneas_extract.ps1"
+    install -m 644 "${ROOT_DIR}/docker/Dockerfile.formal-verifiers" "${share_root}/docker/Dockerfile.formal-verifiers"
+}
 
 echo "[*] Packaging AgentOctopus v${VERSION} for Linux (${DEB_ARCH} / ${RPM_ARCH})"
 
 # 1. Portable Tarball (.tar.gz)
 TAR_TMP="$(mktemp -d)"
 STAGE="${TAR_TMP}/${PACKAGE_NAME}-${VERSION}-linux-${RPM_ARCH}"
-mkdir -p "${STAGE}/bin" "${STAGE}/config" "${STAGE}/bend/dist"
-for b in "${BINS[@]}"; do
+mkdir -p "${STAGE}/bin" "${STAGE}/config"
+for b in "${ACTIVE_BINS[@]}"; do
     install -m 755 "${BIN_DIR}/${b}" "${STAGE}/bin/${b}"
 done
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${STAGE}/config/egress_domains.json"
-for bf in "${BEND_SRC_FILES[@]}"; do
-    install -m 644 "${ROOT_DIR}/bend/${bf}" "${STAGE}/bend/${bf}"
-done
-for df in "${BEND_DIST_FILES[@]}"; do
-    install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${STAGE}/bend/dist/${df}"
-done
+stage_shared_assets "${STAGE}"
 [ -f "${ROOT_DIR}/LICENSE-MIT" ] && install -m 644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/LICENSE-MIT"
 [ -f "${ROOT_DIR}/LICENSE-APACHE" ] && install -m 644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/LICENSE-APACHE"
 
@@ -99,18 +147,18 @@ if [ "$(id -u)" -ne 0 ]; then
     exec sudo "$0" "$@"
 fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-mkdir -p /usr/bin /etc/agent-octopus /usr/share/agent-octopus/bend/dist
-for b in agent_octopus octopus start octopus-sentinel octopus-supervisor octopus-worker; do
-    install -m 755 "${SCRIPT_DIR}/bin/${b}" "/usr/bin/${b}"
+mkdir -p /usr/bin /etc/agent-octopus /usr/share/agent-octopus
+for bin_path in "${SCRIPT_DIR}"/bin/*; do
+    [ -f "${bin_path}" ] && install -m 755 "${bin_path}" "/usr/bin/$(basename "${bin_path}")"
 done
 install -m 644 "${SCRIPT_DIR}/config/egress_domains.json" /etc/agent-octopus/egress_domains.json
-for bf in Containment.bend LAWS.bend PROOF.bend; do
-    install -m 644 "${SCRIPT_DIR}/bend/${bf}" "/usr/share/agent-octopus/bend/${bf}"
+for subdir in bend formal stride_pipeline scripts docker; do
+    if [ -d "${SCRIPT_DIR}/${subdir}" ]; then
+        rm -rf "/usr/share/agent-octopus/${subdir}"
+        cp -a "${SCRIPT_DIR}/${subdir}" "/usr/share/agent-octopus/${subdir}"
+    fi
 done
-for df in containment.c containment.mjs PROOF.bendtt; do
-    install -m 644 "${SCRIPT_DIR}/bend/dist/${df}" "/usr/share/agent-octopus/bend/dist/${df}"
-done
-echo "[+] Installed AgentOctopus binaries into /usr/bin and Bend artifacts into /usr/share/agent-octopus/bend (Zero-Touch PATH)."
+echo "[+] Installed AgentOctopus binaries into /usr/bin and formal/STRIDE/Bend assets into /usr/share/agent-octopus (Zero-Touch PATH)."
 EOF
 chmod 755 "${STAGE}/install.sh"
 
@@ -119,20 +167,33 @@ tar -czf "${TAR_OUT}" -C "${TAR_TMP}" "$(basename "${STAGE}")"
 rm -rf "${TAR_TMP}"
 echo "[+] Created: ${TAR_OUT}"
 
+TAR_LIST="$(tar -tzf "${TAR_OUT}")"
+for check_path in \
+    "formal/proof_manifest.json" \
+    "stride_pipeline/architecture_graph.json" \
+    "stride_pipeline/stride_threats.json" \
+    "scripts/provision_formal_verifiers.sh" \
+    "docker/Dockerfile.formal-verifiers"
+do
+    if ! printf '%s\n' "${TAR_LIST}" | grep -qF "${check_path}"; then
+        echo "[-] Tarball verification failed: missing ${check_path}" >&2
+        exit 1
+    fi
+done
+if printf '%s\n' "${TAR_LIST}" | grep -qE '(/\.lake/|/rust_kernel/target/)'; then
+    echo "[-] Tarball verification failed: leaked .lake or rust_kernel/target" >&2
+    exit 1
+fi
+
 # 2. Debian Package (.deb)
 if command -v dpkg-deb >/dev/null 2>&1; then
     DEB_TMP="$(mktemp -d)"
-    mkdir -p "${DEB_TMP}/DEBIAN" "${DEB_TMP}/usr/bin" "${DEB_TMP}/etc/agent-octopus" "${DEB_TMP}/usr/share/agent-octopus/bend/dist"
-    for b in "${BINS[@]}"; do
+    mkdir -p "${DEB_TMP}/DEBIAN" "${DEB_TMP}/usr/bin" "${DEB_TMP}/etc/agent-octopus"
+    for b in "${ACTIVE_BINS[@]}"; do
         install -m 755 "${BIN_DIR}/${b}" "${DEB_TMP}/usr/bin/${b}"
     done
     install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${DEB_TMP}/etc/agent-octopus/egress_domains.json"
-    for bf in "${BEND_SRC_FILES[@]}"; do
-        install -m 644 "${ROOT_DIR}/bend/${bf}" "${DEB_TMP}/usr/share/agent-octopus/bend/${bf}"
-    done
-    for df in "${BEND_DIST_FILES[@]}"; do
-        install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${DEB_TMP}/usr/share/agent-octopus/bend/dist/${df}"
-    done
+    stage_shared_assets "${DEB_TMP}/usr/share/agent-octopus"
     cat <<EOF > "${DEB_TMP}/DEBIAN/control"
 Package: ${PACKAGE_NAME}
 Version: ${VERSION}
@@ -142,20 +203,40 @@ Architecture: ${DEB_ARCH}
 Maintainer: Agent Octopus Security <oyesanyf@gmail.com>
 Description: Agent Octopus Zero-Trust Wasm, Kernel Patcher, Kernel Firewall & AgentMesh Runtime
  Biologically-inspired decentralized autonomous swarm breakout defense, AWS Cedar v4.13
- zero-trust policy engine, dynamic kernel patching shield, and native kernel firewall.
+ zero-trust policy engine, formal verification signals & STRIDE pipeline, and native kernel firewall.
 EOF
     DEB_OUT="${DIST_DIR}/${PACKAGE_NAME}_${VERSION}_${DEB_ARCH}.deb"
     dpkg-deb --build --root-owner-group "${DEB_TMP}" "${DEB_OUT}"
     rm -rf "${DEB_TMP}"
     echo "[+] Created: ${DEB_OUT}"
+
+    DEB_LIST="$(dpkg-deb -c "${DEB_OUT}")"
+    for check_path in \
+        "usr/share/agent-octopus/formal/proof_manifest.json" \
+        "usr/share/agent-octopus/stride_pipeline/architecture_graph.json" \
+        "usr/share/agent-octopus/scripts/provision_formal_verifiers.sh" \
+        "usr/share/agent-octopus/docker/Dockerfile.formal-verifiers"
+    do
+        if ! printf '%s\n' "${DEB_LIST}" | grep -qF "${check_path}"; then
+            echo "[-] .deb verification failed: missing ${check_path}" >&2
+            exit 1
+        fi
+    done
 fi
 
 # 3. RPM Package (.rpm)
 if command -v rpmbuild >/dev/null 2>&1; then
     RPM_TOP="$(mktemp -d)"
-    mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+    mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,STAGED/bin,STAGED/etc,STAGED/share}
+    for b in "${ACTIVE_BINS[@]}"; do
+        install -m 755 "${BIN_DIR}/${b}" "${RPM_TOP}/STAGED/bin/${b}"
+    done
+    install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${RPM_TOP}/STAGED/etc/egress_domains.json"
+    stage_shared_assets "${RPM_TOP}/STAGED/share"
+
     SPEC_FILE="${RPM_TOP}/SPECS/${PACKAGE_NAME}.spec"
-    cat <<EOF > "${SPEC_FILE}"
+    {
+        cat <<EOF
 Name:           ${PACKAGE_NAME}
 Version:        ${VERSION}
 Release:        1
@@ -166,40 +247,41 @@ AutoReqProv:    no
 
 %description
 Biologically-inspired decentralized autonomous swarm breakout defense, AWS Cedar v4.13
-zero-trust policy engine, dynamic kernel patching shield, and native kernel firewall.
+zero-trust policy engine, formal verification signals & STRIDE pipeline, and native kernel firewall.
 
 %install
-mkdir -p %{buildroot}/usr/bin %{buildroot}/etc/agent-octopus %{buildroot}/usr/share/agent-octopus/bend/dist
-install -m 755 "${BIN_DIR}/agent_octopus" %{buildroot}/usr/bin/agent_octopus
-install -m 755 "${BIN_DIR}/octopus" %{buildroot}/usr/bin/octopus
-install -m 755 "${BIN_DIR}/start" %{buildroot}/usr/bin/start
-install -m 755 "${BIN_DIR}/octopus-sentinel" %{buildroot}/usr/bin/octopus-sentinel
-install -m 755 "${BIN_DIR}/octopus-supervisor" %{buildroot}/usr/bin/octopus-supervisor
-install -m 755 "${BIN_DIR}/octopus-worker" %{buildroot}/usr/bin/octopus-worker
-install -m 644 "${ROOT_DIR}/config/egress_domains.json" %{buildroot}/etc/agent-octopus/egress_domains.json
-install -m 644 "${ROOT_DIR}/bend/Containment.bend" %{buildroot}/usr/share/agent-octopus/bend/Containment.bend
-install -m 644 "${ROOT_DIR}/bend/LAWS.bend" %{buildroot}/usr/share/agent-octopus/bend/LAWS.bend
-install -m 644 "${ROOT_DIR}/bend/PROOF.bend" %{buildroot}/usr/share/agent-octopus/bend/PROOF.bend
-install -m 644 "${ROOT_DIR}/bend/dist/containment.c" %{buildroot}/usr/share/agent-octopus/bend/dist/containment.c
-install -m 644 "${ROOT_DIR}/bend/dist/containment.mjs" %{buildroot}/usr/share/agent-octopus/bend/dist/containment.mjs
-install -m 644 "${ROOT_DIR}/bend/dist/PROOF.bendtt" %{buildroot}/usr/share/agent-octopus/bend/dist/PROOF.bendtt
+mkdir -p %{buildroot}/usr/bin %{buildroot}/etc/agent-octopus %{buildroot}/usr/share/agent-octopus
+cp -a "${RPM_TOP}/STAGED/bin/." %{buildroot}/usr/bin/
+cp -a "${RPM_TOP}/STAGED/etc/." %{buildroot}/etc/agent-octopus/
+cp -a "${RPM_TOP}/STAGED/share/." %{buildroot}/usr/share/agent-octopus/
 
 %files
-/usr/bin/agent_octopus
-/usr/bin/octopus
-/usr/bin/start
-/usr/bin/octopus-sentinel
-/usr/bin/octopus-supervisor
-/usr/bin/octopus-worker
-%config(noreplace) /etc/agent-octopus/egress_domains.json
-/usr/share/agent-octopus/bend/
 EOF
+        for b in "${ACTIVE_BINS[@]}"; do
+            echo "/usr/bin/${b}"
+        done
+        echo "%config(noreplace) /etc/agent-octopus/egress_domains.json"
+        echo "/usr/share/agent-octopus/"
+    } > "${SPEC_FILE}"
+
     rpmbuild --define "_topdir ${RPM_TOP}" --target "${RPM_ARCH}" -bb "${SPEC_FILE}"
     RPM_BUILT="$(find "${RPM_TOP}/RPMS" -name '*.rpm' | head -n 1)"
     if [ -n "${RPM_BUILT}" ]; then
         RPM_OUT="${DIST_DIR}/${PACKAGE_NAME}-${VERSION}-1.${RPM_ARCH}.rpm"
         cp -f "${RPM_BUILT}" "${RPM_OUT}"
         echo "[+] Created: ${RPM_OUT}"
+        RPM_LIST="$(rpm -qlp "${RPM_OUT}")"
+        for check_path in \
+            "/usr/share/agent-octopus/formal/proof_manifest.json" \
+            "/usr/share/agent-octopus/stride_pipeline/architecture_graph.json" \
+            "/usr/share/agent-octopus/scripts/provision_formal_verifiers.sh" \
+            "/usr/share/agent-octopus/docker/Dockerfile.formal-verifiers"
+        do
+            if ! printf '%s\n' "${RPM_LIST}" | grep -qF "${check_path}"; then
+                echo "[-] .rpm verification failed: missing ${check_path}" >&2
+                exit 1
+            fi
+        done
     fi
     rm -rf "${RPM_TOP}"
 fi

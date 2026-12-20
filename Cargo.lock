@@ -15,6 +15,7 @@ dependencies = [
 name = "agent_octopus"
 version = "0.1.0"
 dependencies = [
+ "agent_octopus_containment_kernel",
  "aho-corasick",
  "base64 0.22.1",
  "cedar-policy",
@@ -51,6 +52,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
 ]
+
+[[package]]
+name = "agent_octopus_containment_kernel"
+version = "0.1.0"
 
 [[package]]
 name = "aho-corasick"

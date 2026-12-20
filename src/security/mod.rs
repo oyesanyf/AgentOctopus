@@ -193,12 +193,24 @@ pub use harness2::{
 
 pub mod agent_classifier;
 pub mod alignment_scanner;
+pub mod arxiv_continuous;
 pub mod console_defense;
 pub mod dlp_lineage;
+pub mod enforcement_posture;
 pub mod file_lineage;
+pub mod formal_attestation;
+pub mod formal_verification_signals;
 pub mod glm_fusion_calibration;
+pub mod guard_service;
 pub mod mercury_guard;
+pub mod proof_gated_promotion;
 pub mod spider_physics;
+pub mod stride_formal_loop;
+
+pub use enforcement_posture::{BoundaryEnforcementSnapshot, EnforcementTierStatus};
+pub use formal_attestation::{
+    global_formal_attestation, FormalAttestationSnapshot, FormalGateAttestation,
+};
 
 pub use agent_classifier::{
     AgentClassificationVerdict, DynamicAgentClassifier, ProcessBehavioralTelemetry,
@@ -350,6 +362,7 @@ pub mod exec_sensor;
 pub mod graduated_killswitch;
 pub mod microvm_runner;
 pub mod observation_bus;
+pub mod os_event_orchestrator;
 pub mod persistence_watchdog;
 pub mod process_immunity;
 pub mod recursive_self_defense;
@@ -483,6 +496,17 @@ pub use exec_sensor::{
     ExecEventSubscriber, ExecGuardSnapshot, ExecPolicyAction, ExecRuleVerdict, ExecSensorBuffer,
     ExecThreatCategory, EXEC_SENSOR_BUFFER, EXEC_SENSOR_DEFAULT_CAPACITY, GLOBAL_EXEC_GUARD,
 };
+pub use formal_verification_signals::{
+    check_no_symlinks_under_root, emit_formal_signals_to_bus, resolve_formal_root,
+    resolve_formal_root_with_exe, resolve_stride_root, resolve_stride_root_with_exe,
+    scan_proof_source_for_escapes, strip_comments_and_strings_for_scan, summarize_stride_archive,
+    verify_formal_signals, verify_formal_signals_with_options, ArtifactVerificationRecord,
+    FormalVerificationSignalsReport, OverallSignalStatus, ProofManifest, ProofManifestEntry,
+    ProverId, ProverSignalEntry, ProverSignalStatus, StrideArchiveSummary, TrustedProverDiscovery,
+    VerifySignalsRequest, DEFAULT_PROVER_TIMEOUT_SECS, MAX_MANIFEST_FILE_BYTES,
+    MAX_PROOF_FILE_BYTES, MAX_PROVER_TIMEOUT_SECS, MIN_PROVER_TIMEOUT_SECS, PINNED_PROOF_ARTIFACTS,
+    PROOF_MANIFEST_JSON_SHA256,
+};
 pub use latent_shield::{
     extract_sbom_features, load_cyclonedx_sbom_file, parse_cyclonedx_sbom_bounded,
     validate_sbom_bounds, AgentRuntimeGuard, ComponentProperty, CycloneDxSbom, GuardVerdict,
@@ -515,6 +539,10 @@ pub use monitorability::{
     MonitorabilitySuiteReport, NoCotAndLegibilityAdapter, ProceduralPuzzle,
     SandboxEscapeBenchAdapter, ScopeClaim, ScopeReconciliationVerdict, ThinkFastPuzzlesAdapter,
     ThinkFastTaskKind, TimeHorizonFit, AI_MONITORABILITY_STANDALONE_CHECKS,
+};
+pub use os_event_orchestrator::{
+    OsEventOrchestrator, OsEventOrchestratorConfig, OsEventOrchestratorDeps,
+    OsEventOrchestratorStatus, OsEventTickReport,
 };
 pub use persistence_watchdog::{
     collect_all_host_persistence_entries, decode_utf8_or_utf16_bytes, global_egress_budget_tracker,
@@ -549,6 +577,10 @@ pub use sensitive_paths::{
     SensitiveCredentialStoreKind, SensitiveSystemPathGuard, SensitiveSystemStoreKind,
 };
 pub use siquery::{
-    register_lineage_file_events_hook, register_lineage_open_files_hook, FileEventRecord,
-    SiqueryEngine, SiqueryRow, LIVE_FILE_EVENTS, SIQUERY_LAST_TELEMETRY,
+    compute_stable_osquery_id, record_live_edr_threat, register_lineage_file_events_hook,
+    register_lineage_open_files_hook, snapshot_live_edr_threats, wire_default_lineage_hooks,
+    CollectorStatus, CollectorStatusRecord, DnsEventRecord, EdrThreatRecord, FileEventRecord,
+    ProcessEventRecord, SiqueryEngine, SiqueryRow, SocketEventRecord, LIVE_DNS_EVENTS,
+    LIVE_EDR_THREATS, LIVE_FILE_EVENTS, LIVE_PROCESS_EVENTS, LIVE_SOCKET_EVENTS,
+    MAX_LIVE_EDR_THREATS, SIQUERY_COLLECTOR_STATUS, SIQUERY_LAST_TELEMETRY,
 };

@@ -881,7 +881,10 @@ fn collect_lean_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read_dir formal/") {
         let entry = entry.expect("dir entry");
         let path = entry.path();
-        if path.file_name().and_then(|s| s.to_str()) == Some(".lake") {
+        if matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some(".lake" | "mathlib_ext")
+        ) {
             continue;
         }
         if path.is_dir() {
@@ -1164,6 +1167,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "AdaptiveWatchDefense",
         "RecursiveSelfDefense",
         "NoBreachNoBreakout",
+        "AeneasContainment",
+        "NoBreakInNoBreakOutSignals",
     ];
     for sub in expected_submodules {
         assert!(
@@ -1177,6 +1182,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
     assert!(axiom_audit.contains("import AgentOctopusFormal.CounterSwarmMathDefense"));
     assert!(axiom_audit.contains("import AgentOctopusFormal.AdaptiveWatchDefense"));
     assert!(axiom_audit.contains("import AgentOctopusFormal.RecursiveSelfDefense"));
+    assert!(axiom_audit.contains("import AgentOctopusFormal.AeneasContainment"));
+    assert!(axiom_audit.contains("import AgentOctopusFormal.NoBreakInNoBreakOutSignals"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breakout"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breach"));
     assert!(
@@ -1203,6 +1210,16 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "rsd_bounded_termination_and_fixed_point",
         "rsd_per_session_isolation",
         "rsd_hard_kill_immutable_without_operator_reset",
+        "AeneasContainment.no_break_in",
+        "AeneasContainment.no_break_out",
+        "AeneasContainment.monotonic_tightening",
+        "AeneasContainment.fail_closed_absorbing",
+        "NoBreakInNoBreakOutSignals.verified_clean_requires_all_provers_and_hashes",
+        "NoBreakInNoBreakOutSignals.missing_or_tampered_forces_fail_closed",
+        "NoBreakInNoBreakOutSignals.tamper_emits_critical_quarantine",
+        "NoBreakInNoBreakOutSignals.multi_prover_disjunction_impossible_for_clean",
+        "NoBreakInNoBreakOutSignals.clean_containment_step_requires_verified_signals",
+        "NoBreakInNoBreakOutSignals.unverified_signals_force_aeneas_quarantine",
     ] {
         assert!(
             axiom_audit.contains(&format!("#print axioms AgentOctopusFormal.{thm}")),
@@ -1214,8 +1231,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
     collect_lean_files(&formal_dir, &mut lean_files);
     assert_eq!(
         lean_files.len(),
-        20,
-        "Expected AgentOctopusFormal.lean + 18 submodules + AxiomAudit.lean"
+        22,
+        "Expected AgentOctopusFormal.lean + 20 submodules + AxiomAudit.lean"
     );
 
     for path in &lean_files {

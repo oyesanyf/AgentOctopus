@@ -1,5 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <?ifndef IncludeR8Calibrate?>
+        <?define IncludeR8Calibrate = "0" ?>
+    <?endif?>
+    <?ifndef IncludeFormalVerifier?>
+        <?define IncludeFormalVerifier = "0" ?>
+    <?endif?>
+    <?ifndef IncludeGuardSvc?>
+        <?define IncludeGuardSvc = "0" ?>
+    <?endif?>
+    <?ifndef IncludeStagedAssets?>
+        <?define IncludeStagedAssets = "0" ?>
+    <?endif?>
+    <?ifndef IncludeVerifiers?>
+        <?define IncludeVerifiers = "0" ?>
+    <?endif?>
+
     <Package Name="Agent Octopus"
              Manufacturer="Agent Octopus Security"
              Version="$(var.Version)"
@@ -21,6 +37,15 @@
                     <File Id="OctopusSentinelExe" Source="$(var.BinDir)\octopus-sentinel.exe" />
                     <File Id="OctopusSupervisorExe" Source="$(var.BinDir)\octopus-supervisor.exe" />
                     <File Id="OctopusWorkerExe" Source="$(var.BinDir)\octopus-worker.exe" />
+                    <?if $(var.IncludeR8Calibrate) = "1" ?>
+                        <File Id="OctopusR8CalibrateExe" Source="$(var.BinDir)\octopus-r8-calibrate.exe" />
+                    <?endif?>
+                    <?if $(var.IncludeFormalVerifier) = "1" ?>
+                        <File Id="OctopusFormalVerifierExe" Source="$(var.BinDir)\octopus-formal-verifier.exe" />
+                    <?endif?>
+                    <?if $(var.IncludeGuardSvc) = "1" ?>
+                        <File Id="OctopusGuardSvcExe" Source="$(var.BinDir)\octopus-guard-svc.exe" />
+                    <?endif?>
                     <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
                     <RegistryValue Root="HKCU" Key="Software\AgentOctopus" Name="CoreInstalled" Type="integer" Value="1" KeyPath="yes" />
                 </Component>
@@ -77,6 +102,12 @@
             <ComponentRef Id="BendPolicySources" />
             <ComponentRef Id="BendDistArtifacts" />
             <ComponentRef Id="StartMenuShortcutComponent" />
+            <?if $(var.IncludeStagedAssets) = "1" ?>
+                <ComponentGroupRef Id="StagedFormalAndStrideAssets" />
+            <?endif?>
+            <?if $(var.IncludeVerifiers) = "1" ?>
+                <ComponentGroupRef Id="StagedVerifierAssets" />
+            <?endif?>
         </Feature>
 
         <!-- Automatically launch the Agent Octopus Web UI Dashboard (start.exe -> http://127.0.0.1:5050)

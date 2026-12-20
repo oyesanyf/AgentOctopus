@@ -1,0 +1,4 @@
+(coq.theory
+ (name AgentOctopusRocq)
+ (package agent_octopus_rocq)
+ (theories HB mathcomp))

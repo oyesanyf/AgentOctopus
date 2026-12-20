@@ -112,14 +112,14 @@ pub fn strip_paren_star_comments_and_strings(
         }
 
         if allow_isabelle_cartouches && depth == 0 {
-            if raw[i..].starts_with("\\<open>") {
+            if bytes[i..].starts_with(b"\\<open>") {
                 cartouche_depth += 1;
                 out.push(' ');
                 i += 7;
                 continue;
             }
             if cartouche_depth > 0 {
-                if raw[i..].starts_with("\\<close>") {
+                if bytes[i..].starts_with(b"\\<close>") {
                     cartouche_depth -= 1;
                     i += 8;
                     continue;
@@ -240,14 +240,15 @@ pub fn strip_c_style_comments_and_strings(raw: &str, nested_block_comments: bool
                 for _ in 0..hashes {
                     closing.push('#');
                 }
+                let closing_bytes = closing.as_bytes();
                 let mut k = j + 1;
-                while k < n && !raw[k..].starts_with(&closing) {
+                while k < n && !bytes[k..].starts_with(closing_bytes) {
                     if bytes[k] == b'\n' {
                         out.push('\n');
                     }
                     k += 1;
                 }
-                i = (k + closing.len()).min(n);
+                i = (k + closing_bytes.len()).min(n);
                 out.push(' ');
                 continue;
             }

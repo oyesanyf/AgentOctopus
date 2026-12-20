@@ -64,24 +64,35 @@ impl KernelShieldCoordinator {
         Self::with_global_bridge(false)
     }
 
+    fn current_host_os_family() -> OsFamily {
+        if cfg!(windows) {
+            OsFamily::Windows
+        } else if cfg!(target_os = "macos") {
+            OsFamily::MacOS
+        } else if cfg!(target_os = "linux") {
+            OsFamily::Linux
+        } else if cfg!(target_os = "freebsd") {
+            OsFamily::FreeBSD
+        } else if cfg!(target_os = "openbsd") {
+            OsFamily::OpenBSD
+        } else if cfg!(target_os = "netbsd") {
+            OsFamily::NetBSD
+        } else {
+            OsFamily::Unknown(std::env::consts::OS.to_string())
+        }
+    }
+
     fn with_global_bridge(sync_to_global_posture: bool) -> Self {
-        let initial_surfaces = vec![
-            VirtualPatchSurface::WasmTier1Promotion,
-            VirtualPatchSurface::LinuxSeccompHighCveSyscalls,
-            VirtualPatchSurface::WindowsWin32kAndImageLoadClamp,
-            VirtualPatchSurface::WindowsOsoosiByovdBlock,
-            VirtualPatchSurface::MacOsSeatbeltKernelClamp,
-            VirtualPatchSurface::KernelPerimeterInboundShield,
-            VirtualPatchSurface::CedarTightenOnlyForbid,
-        ];
+        let host_os = Self::current_host_os_family();
+        let initial_surfaces = baseline_virtual_patch_surfaces(&host_os);
         let shield = VirtualPatchShieldState {
-            active: true,
+            active: false,
             shield_locked_until_reboot: false,
             telemetry_degraded_fail_closed: true,
             monotonic_revision: 1,
             active_surfaces: initial_surfaces,
             mitigated_cves: Vec::new(),
-            read_back_verified: true,
+            read_back_verified: false,
             merkle_root: "0000000000000000000000000000000000000000000000000000000000000000"
                 .to_string(),
         };
@@ -184,7 +195,9 @@ impl KernelShieldCoordinator {
                 &[],
                 guard.shield.shield_locked_until_reboot,
             )?;
-            guard.shield.read_back_verified = true;
+            let os_snapshot =
+                crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+            guard.shield.read_back_verified = os_snapshot.tier.is_enforced_os();
             receipt
         };
 
@@ -270,7 +283,9 @@ impl KernelShieldCoordinator {
                 target_cpe,
             );
             Self::verify_read_back(&guard.shield, &expected_surfaces, &cve_ids, lock_reboot)?;
-            guard.shield.read_back_verified = true;
+            let os_snapshot =
+                crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+            guard.shield.read_back_verified = os_snapshot.tier.is_enforced_os();
             receipt
         };
 
@@ -360,7 +375,9 @@ impl KernelShieldCoordinator {
                 &[],
                 lock_reboot,
             )?;
-            guard.shield.read_back_verified = true;
+            let os_snapshot =
+                crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+            guard.shield.read_back_verified = os_snapshot.tier.is_enforced_os();
             receipt
         };
 
@@ -487,6 +504,18 @@ impl KernelShieldCoordinator {
         );
 
         Ok(receipt)
+    }
+
+    /// Performs live OS kernel/perimeter read-back verification (WFP / guard service / Netlink / PF)
+    /// and updates `read_back_verified` honestly from the OS snapshot.
+    pub fn verify_os_read_back(
+        &self,
+    ) -> crate::security::enforcement_posture::BoundaryEnforcementSnapshot {
+        let os_snapshot =
+            crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shield.read_back_verified = os_snapshot.tier.is_enforced_os();
+        os_snapshot
     }
 
     /// Generates an RFC 6962 `MerkleTree` over all shield transitions recorded by this coordinator.

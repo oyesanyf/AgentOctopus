@@ -1,3 +1,4 @@
+pub mod cage;
 pub mod latent_shield;
 pub mod policy;
 pub mod proxy;
@@ -15,6 +16,8 @@ pub const EXIT_TIMEOUT: i32 = 124;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
+    #[serde(rename = "auto-microvm")]
+    AutoMicroVm,
     Standard,
     Strict,
     #[serde(rename = "wasm-strict")]
@@ -26,6 +29,7 @@ pub enum SandboxMode {
 impl SandboxMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            SandboxMode::AutoMicroVm => "auto-microvm",
             SandboxMode::Standard => "standard",
             SandboxMode::Strict => "strict",
             SandboxMode::WasmStrict => "wasm-strict",
@@ -78,9 +82,12 @@ pub fn print_octopus_help() {
          \x20 verify       Run 7-phase deterministic subsystem self-diagnostics\n\
          \x20 status       Show Host KillSwitch containment status (JSON)\n\
          \x20 protocols    Show Universal Protocol Catalog summary (JSON)\n\
-         \x20 hook         Evaluate or install AI coding-agent RT-ASP hooks\n\
-         \x20 harness      Run deterministic AgentHarness doctor, self-check, or PreToolUse eval\n\
-         \x20 mcp-proxy    Run stdio MCP JSON-RPC RT-ASP sanitizer proxy\n\
+         \x20 hook           Evaluate or install AI coding-agent RT-ASP hooks\n\
+         \x20 harness        Run deterministic AgentHarness doctor, self-check, or PreToolUse eval\n\
+         \x20 verify-signals Verify multi-prover SHA-256 manifests, static hygiene, live provers & STRIDE archive\n\
+         \x20 formal-verify  Run 8-ecosystem formal verification engine (status|verify|verify-core|audit|emit-suites)\n\
+         \x20 cage           Verify/export offline CAGE Ed25519 evidence bundles and BFS proof status\n\
+         \x20 mcp-proxy      Run stdio MCP JSON-RPC RT-ASP sanitizer proxy\n\
          \x20 siquery      Run relational EDR / process / socket audit query\n\
          \x20 sbom-guard   Run UnifiedSecurityShield Gate 1 SBOM or Gate 2 runtime step check (alias: latent-shield)\n\
          \x20 kernel-patch Scan kernel CVEs/KEVs, inspect livepatch/reboot shield, or apply OS patches\n\
@@ -101,10 +108,10 @@ pub fn print_octopus_run_help() {
     println!(
         "octopus run — Execute a workload under deterministic Cedar + OS/Wasmtime + Egress Proxy containment\n\n\
          USAGE:\n\
-         \x20 octopus run --policy <PATH> [--sandbox <strict|standard|wasm-strict>] [--wasm-promote] [--timeout <SECS>] [--cwd <DIR>] [--baseline-sbom <PATH> --sbom <PATH>] [--sbom-intent <patch|minor|refactor>] [--latent-weights <PATH>] [--json] -- <COMMAND> [ARGS...]\n\n\
+         \x20 octopus run --policy <PATH> [--sandbox <auto-microvm|microvm|strict|standard|wasm-strict>] [--wasm-promote] [--timeout <SECS>] [--cwd <DIR>] [--baseline-sbom <PATH> --sbom <PATH>] [--sbom-intent <patch|minor|refactor>] [--latent-weights <PATH>] [--json] -- <COMMAND> [ARGS...]\n\n\
          OPTIONS:\n\
          \x20 --policy <PATH>                        Path to .json or .cedar containment policy (required)\n\
-         \x20 --sandbox <strict|standard|wasm-strict> OS/Wasmtime sandbox posture (default: standard; wasm-strict enforces Wasmtime when shield is active, else strict OS containment)\n\
+         \x20 --sandbox <auto-microvm|microvm|strict|standard|wasm-strict> Isolation posture (default: auto-microvm; attempts Micro-VM then falls back cleanly to strict/standard with explicit telemetry)\n\
          \x20 --wasm-promote                         Fail closed unless target is a .wasm/.wat guest when Virtual-Patch Shield is active\n\
          \x20 --timeout <SECS>                       Wall-clock timeout in seconds (0 disables timeout; default: policy or 60)\n\
          \x20 --cwd <DIR>                            Working directory for the contained workload\n\
@@ -130,10 +137,11 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
         "--help" | "-h" | "help" => return CliParseResult::Help,
         "--version" | "-V" => return CliParseResult::Version,
         "run" => {}
-        "verify" | "--verify" | "--check" | "-v" | "status" | "protocols" | "hook" | "harness"
-        | "mcp-proxy" | "siquery" | "killswitch" | "isolate" | "engage" | "restore" | "disarm"
-        | "service" | "--service" | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch"
-        | "sbom-guard" | "latent-shield" | "abibo" | "evolve-abibo" | "dwm" | "adaptive" => {
+        "verify" | "--verify" | "--check" | "-v" | "verify-signals" | "formal-verify" | "cage"
+        | "status" | "protocols" | "hook" | "harness" | "mcp-proxy" | "siquery" | "killswitch"
+        | "isolate" | "engage" | "restore" | "disarm" | "service" | "--service" | "start"
+        | "serve" | "ui" | "patch-kernel" | "kernel-patch" | "sbom-guard" | "latent-shield"
+        | "abibo" | "evolve-abibo" | "dwm" | "adaptive" => {
             return CliParseResult::Delegate(first.to_string())
         }
         other => {
@@ -153,7 +161,7 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
     }
 
     let mut policy_path: Option<PathBuf> = None;
-    let mut sandbox = SandboxMode::Standard;
+    let mut sandbox = SandboxMode::AutoMicroVm;
     let mut wasm_promote = false;
     let mut timeout_secs: Option<u64> = None;
     let mut cwd: Option<PathBuf> = None;
@@ -348,12 +356,13 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
 
 fn parse_sandbox_mode(val: &str) -> Result<SandboxMode, String> {
     match val.trim().to_ascii_lowercase().as_str() {
+        "auto-microvm" | "auto" => Ok(SandboxMode::AutoMicroVm),
         "standard" => Ok(SandboxMode::Standard),
         "strict" => Ok(SandboxMode::Strict),
         "wasm-strict" => Ok(SandboxMode::WasmStrict),
         "microvm" | "micro-vm" => Ok(SandboxMode::MicroVm),
         other => Err(format!(
-            "invalid '--sandbox' value '{}': expected 'strict', 'standard', 'wasm-strict', or 'microvm'",
+            "invalid '--sandbox' value '{}': expected 'auto-microvm', 'microvm', 'strict', 'standard', or 'wasm-strict'",
             other
         )),
     }
@@ -762,6 +771,18 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
         "harness" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);
             Some(execute_harness_cli(sub_args))
+        }
+        "verify-signals" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(execute_verify_signals_cli(sub_args))
+        }
+        "formal-verify" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(execute_formal_verify_cli(sub_args))
+        }
+        "cage" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(cage::execute_cage_cli(sub_args))
         }
         "sbom-guard" | "latent-shield" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);
@@ -2034,4 +2055,509 @@ pub fn execute_adaptive_cli(sub_args: &[String]) -> i32 {
             EXIT_PREFLIGHT_DENIED
         }
     }
+}
+
+/// Executes `octopus verify-signals [--live] [--provers <csv>] [--stride-check] [--json]`.
+pub fn execute_verify_signals_cli(sub_args: &[String]) -> i32 {
+    use crate::security::formal_verification_signals::{
+        verify_formal_signals, ProverId, VerifySignalsRequest,
+    };
+
+    if sub_args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "help")
+    {
+        println!(
+            "octopus verify-signals — Multi-Prover Formal Verification Signals & STRIDE Gate\n\n\
+             USAGE:\n\
+             \x20 octopus verify-signals [--live] [--provers <csv>] [--stride-check] [--workspace <DIR>] [--timeout <SECS>] [--json]\n\n\
+             OPTIONS:\n\
+             \x20 --live              Execute provisioned Tier 1 (Lean/Bend/Dafny/Verus/F*) & Tier 2 Docker provers\n\
+             \x20 --provers <csv>     Comma-separated prover filter (lean4,bend2,dafny,verus,fstar,kani,aeneas,rocq,isabelle)\n\
+             \x20 --stride-check      Require STRIDE archive verification with zero unverified security gaps\n\
+             \x20 --workspace <DIR>   Override workspace / formal root directory\n\
+             \x20 --timeout <SECS>    Per-prover execution timeout in seconds (5..=180, default 60)\n\
+             \x20 --json              Emit structured JSON report\n"
+        );
+        return 0;
+    }
+
+    let mut live = false;
+    let mut provers: Option<Vec<ProverId>> = None;
+    let mut stride_check = false;
+    let mut json_output = false;
+    let mut workspace_root: Option<PathBuf> = None;
+    let mut timeout_secs: Option<u64> = None;
+
+    let mut i = 0usize;
+    while i < sub_args.len() {
+        let arg = sub_args[i].as_str();
+        if arg == "--live" {
+            live = true;
+            i += 1;
+        } else if arg == "--stride-check" {
+            stride_check = true;
+            i += 1;
+        } else if arg == "--json" {
+            json_output = true;
+            i += 1;
+        } else if arg == "--provers" {
+            let Some(csv) = sub_args.get(i + 1) else {
+                eprintln!("[octopus] error: missing value for '--provers'");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            match parse_prover_csv(csv) {
+                Ok(parsed) => provers = Some(parsed),
+                Err(msg) => {
+                    eprintln!("[octopus] error: {msg}");
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+            }
+            i += 2;
+        } else if let Some(csv) = arg.strip_prefix("--provers=") {
+            match parse_prover_csv(csv) {
+                Ok(parsed) => provers = Some(parsed),
+                Err(msg) => {
+                    eprintln!("[octopus] error: {msg}");
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+            }
+            i += 1;
+        } else if arg == "--workspace" || arg == "-w" {
+            let Some(val) = sub_args.get(i + 1) else {
+                eprintln!("[octopus] error: missing value for '{arg}'");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            workspace_root = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--workspace=") {
+            workspace_root = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "--timeout" {
+            let Some(val) = sub_args.get(i + 1) else {
+                eprintln!("[octopus] error: missing value for '--timeout'");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            match val.parse::<u64>() {
+                Ok(secs) => timeout_secs = Some(secs),
+                Err(_) => {
+                    eprintln!("[octopus] error: invalid '--timeout' value '{val}'");
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+            }
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--timeout=") {
+            match val.parse::<u64>() {
+                Ok(secs) => timeout_secs = Some(secs),
+                Err(_) => {
+                    eprintln!("[octopus] error: invalid '--timeout' value '{val}'");
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+            }
+            i += 1;
+        } else {
+            eprintln!("[octopus] error: unknown verify-signals option '{arg}'");
+            return EXIT_PREFLIGHT_DENIED;
+        }
+    }
+
+    let req = VerifySignalsRequest {
+        live,
+        provers,
+        include_stride: true,
+        timeout_secs,
+        workspace_root,
+    };
+    let report = verify_formal_signals(&req);
+    let stride_ok = if stride_check {
+        report.stride_summary.as_ref().is_some_and(|s| {
+            s.available && !s.fail_closed_triggered && s.unverified_gaps.is_empty()
+        })
+    } else {
+        true
+    };
+    let all_ok = report.passed && stride_ok;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "AgentOctopus Formal Verification Signals: {} (passed={}, kill_level_floor={})",
+            report.overall_status.as_str(),
+            all_ok,
+            report.kill_level_floor.as_str()
+        );
+        println!(
+            "  Root: {} | Manifest Verified: {} | Zero Escapes: {} | Artifacts: {}",
+            report.resolved_root,
+            report.manifest_verified,
+            report.zero_escapes,
+            report.artifacts.len()
+        );
+        for p in &report.provers {
+            println!(
+                "  - {:<8} [{:<12}] {:<23} ({} ms) — {}",
+                p.prover.as_str(),
+                p.tier,
+                p.status.as_str(),
+                p.duration_ms,
+                p.detail
+            );
+        }
+        if let Some(ref stride) = report.stride_summary {
+            println!(
+                "  STRIDE Archive: available={} | status={} | threats={} | categories={} | gaps={} | fail_closed={}",
+                stride.available,
+                stride.pipeline_status,
+                stride.threat_count,
+                stride.categories_covered.len(),
+                stride.unverified_gaps.len(),
+                stride.fail_closed_triggered
+            );
+            if !stride.unverified_gaps.is_empty() {
+                println!(
+                    "  STRIDE Unverified Gaps: {}",
+                    stride.unverified_gaps.join(", ")
+                );
+            }
+        } else if stride_check {
+            println!("  STRIDE Archive: MISSING (fail-closed under --stride-check)");
+        }
+        if !report.failure_reasons.is_empty() {
+            println!("  Failure Reasons:");
+            for reason in &report.failure_reasons {
+                println!("    * {reason}");
+            }
+        }
+    }
+
+    if all_ok {
+        0
+    } else {
+        EXIT_PREFLIGHT_DENIED
+    }
+}
+
+/// Executes `octopus formal-verify <status|verify|verify-core|audit|emit-suites> [OPTIONS]`.
+pub fn execute_formal_verify_cli(sub_args: &[String]) -> i32 {
+    use crate::formal_verifier::discovery::detect_all_verifiers;
+    use crate::formal_verifier::json_util::{escape_json, json_str_array};
+    use crate::formal_verifier::obligations::{extract_proof_obligations, resolve_backends};
+    use crate::formal_verifier::orchestrator::{
+        run_multi_prover_verification_with_options, VerificationOptions,
+    };
+    use crate::formal_verifier::soundness::scan_files;
+    use crate::formal_verifier::synthesizer::{
+        synthesize_aeneas_bridge_fragment, synthesize_dafny_rust_oracle_spec,
+        synthesize_dafny_spec, synthesize_fstar_lowstar_c_module, synthesize_fstar_spec,
+        synthesize_isabelle_session, synthesize_kani_harness, synthesize_lean4_spec,
+        synthesize_mathlib_cslib_lean, synthesize_pure_rust_kernel, synthesize_rocq_mathcomp_spec,
+        synthesize_scilean_numerical_check, synthesize_verus_spec,
+    };
+
+    const CANONICAL_CORE_OBLIGATION_SRC: &str = r#"
+ARXIV_RULE_ID = "ARXIV-PY-2608.15888"
+DETECTOR_STATUS = "spec_derived"
+COUPLED_ALPHA_MICRO = 10000
+COUPLED_TAU_MICRO = 300000
+COUPLED_INDICATOR_COUNT = 6
+COUPLED_NONCE_CAP = 4096
+
+struct ScopeMask64 {}
+fn meet_scope() {}
+fn constant_time_eq() {}
+fn combine_taint() {}
+"#;
+
+    if sub_args.is_empty() || matches!(sub_args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            "octopus formal-verify — Zero-Dependency 8-Ecosystem Formal Verification Engine\n\n\
+             USAGE:\n\
+             \x20 octopus formal-verify status\n\
+             \x20 octopus formal-verify verify-core [--profile <fast|standard|all>] [--backends <csv>] [--jobs <N>] [--output-dir <DIR>] [--require-all]\n\
+             \x20 octopus formal-verify verify --source <FILE> [--arxiv-id <ID>] [--profile <fast|standard|all>] [--backends <csv>] [--jobs <N>] [--rust-source <FILE>] [--output-dir <DIR>] [--require-all]\n\
+             \x20 octopus formal-verify audit --backend <BACKEND> <FILES...>\n\
+             \x20 octopus formal-verify emit-suites --output-dir <DIR> [--arxiv-id <ID>] [--source <FILE>]"
+        );
+        return 0;
+    }
+
+    match sub_args[0].as_str() {
+        "status" => {
+            println!("{}", detect_all_verifiers().to_json());
+            0
+        }
+        "audit" => {
+            let mut backend = String::new();
+            let mut files: Vec<PathBuf> = Vec::new();
+            let mut i = 1usize;
+            while i < sub_args.len() {
+                if sub_args[i] == "--backend" && i + 1 < sub_args.len() {
+                    backend = sub_args[i + 1].clone();
+                    i += 2;
+                } else {
+                    files.push(PathBuf::from(&sub_args[i]));
+                    i += 1;
+                }
+            }
+            if backend.is_empty() || files.is_empty() {
+                eprintln!("[octopus] error: formal-verify audit requires --backend <name> and at least one file");
+                return EXIT_PREFLIGHT_DENIED;
+            }
+            let refs: Vec<&std::path::Path> = files.iter().map(PathBuf::as_path).collect();
+            let hits = scan_files(&backend, &refs);
+            println!(
+                "{{\"backend\":{},\"files_checked\":{},\"passed\":{},\"escape_hatches\":{}}}",
+                escape_json(&backend),
+                files.len(),
+                hits.is_empty(),
+                json_str_array(&hits),
+            );
+            if hits.is_empty() {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        "verify" | "verify-core" | "verify-kernel" => {
+            let is_core = sub_args[0] == "verify-core";
+            let is_kernel = sub_args[0] == "verify-kernel";
+            let mut source_path: Option<PathBuf> = None;
+            let mut rust_source_path: Option<PathBuf> = None;
+            let mut arxiv_id = "2608.15888".to_string();
+            let mut profile: Option<String> = None;
+            let mut backends_csv: Option<String> = None;
+            let mut output_dir: Option<PathBuf> = None;
+            let mut jobs: usize = 4;
+            let mut require_all = false;
+            let mut i = 1usize;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--source" if i + 1 < sub_args.len() => {
+                        source_path = Some(PathBuf::from(&sub_args[i + 1]));
+                        i += 2;
+                    }
+                    "--rust-source" if i + 1 < sub_args.len() => {
+                        rust_source_path = Some(PathBuf::from(&sub_args[i + 1]));
+                        i += 2;
+                    }
+                    "--arxiv-id" if i + 1 < sub_args.len() => {
+                        arxiv_id = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--profile" if i + 1 < sub_args.len() => {
+                        profile = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--backends" if i + 1 < sub_args.len() => {
+                        backends_csv = Some(sub_args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--output-dir" if i + 1 < sub_args.len() => {
+                        output_dir = Some(PathBuf::from(&sub_args[i + 1]));
+                        i += 2;
+                    }
+                    "--jobs" if i + 1 < sub_args.len() => {
+                        jobs = sub_args[i + 1].parse::<usize>().unwrap_or(4).max(1);
+                        i += 2;
+                    }
+                    "--require-all" => {
+                        require_all = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("[octopus] error: unknown formal-verify option '{other}'");
+                        return EXIT_PREFLIGHT_DENIED;
+                    }
+                }
+            }
+            let source_code = if is_core || is_kernel {
+                CANONICAL_CORE_OBLIGATION_SRC.to_string()
+            } else if let Some(ref sp) = source_path {
+                match std::fs::read_to_string(sp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[octopus] error: failed to read {}: {e}", sp.display());
+                        return EXIT_PREFLIGHT_DENIED;
+                    }
+                }
+            } else if let Some(ref rp) = rust_source_path {
+                match std::fs::read_to_string(rp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[octopus] error: failed to read {}: {e}", rp.display());
+                        return EXIT_PREFLIGHT_DENIED;
+                    }
+                }
+            } else {
+                eprintln!("[octopus] error: formal-verify verify requires --source <file> or --rust-source <file>");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            let selected = match resolve_backends(backends_csv.as_deref(), profile.as_deref()) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[octopus] error: {e}");
+                    return EXIT_PREFLIGHT_DENIED;
+                }
+            };
+            let opts = VerificationOptions {
+                jobs,
+                rust_source_override: if is_core && rust_source_path.is_none() {
+                    Some(include_str!("../formal_verifier/verified_core.rs").to_string())
+                } else {
+                    None
+                },
+                rust_source_path,
+            };
+            let rep = run_multi_prover_verification_with_options(
+                &source_code,
+                &arxiv_id,
+                &selected,
+                output_dir.as_deref(),
+                require_all,
+                &opts,
+            );
+            // Emit structured FormalVerifier telemetry onto ObservationBus
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut obs_bus = crate::security::observation_bus::ObservationBus::new();
+            let emitted_sigs = obs_bus.record_formal_verification_report(&rep, now_secs);
+            if let Some(ref out_dir) = output_dir {
+                let _ = std::fs::create_dir_all(out_dir);
+                if let Ok(sig_json) = serde_json::to_string_pretty(&emitted_sigs) {
+                    let _ = std::fs::write(out_dir.join("observation_bus_signals.json"), sig_json);
+                }
+            }
+            println!("{}", rep.to_json());
+            if rep.passed {
+                0
+            } else {
+                EXIT_PREFLIGHT_DENIED
+            }
+        }
+        "emit-suites" => {
+            let mut output_dir: Option<PathBuf> = None;
+            let mut source_path: Option<PathBuf> = None;
+            let mut arxiv_id = "2608.15888".to_string();
+            let mut i = 1usize;
+            while i < sub_args.len() {
+                match sub_args[i].as_str() {
+                    "--output-dir" if i + 1 < sub_args.len() => {
+                        output_dir = Some(PathBuf::from(&sub_args[i + 1]));
+                        i += 2;
+                    }
+                    "--source" if i + 1 < sub_args.len() => {
+                        source_path = Some(PathBuf::from(&sub_args[i + 1]));
+                        i += 2;
+                    }
+                    "--arxiv-id" if i + 1 < sub_args.len() => {
+                        arxiv_id = sub_args[i + 1].clone();
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("[octopus] error: unknown emit-suites option '{other}'");
+                        return EXIT_PREFLIGHT_DENIED;
+                    }
+                }
+            }
+            let Some(root) = output_dir else {
+                eprintln!("[octopus] error: emit-suites requires --output-dir <dir>");
+                return EXIT_PREFLIGHT_DENIED;
+            };
+            let source_code = match source_path {
+                Some(ref sp) => std::fs::read_to_string(sp)
+                    .unwrap_or_else(|_| CANONICAL_CORE_OBLIGATION_SRC.to_string()),
+                None => CANONICAL_CORE_OBLIGATION_SRC.to_string(),
+            };
+            let ob = extract_proof_obligations(&source_code, &arxiv_id);
+            let write_f = |rel: &str, body: String| {
+                let p = root.join(rel);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(p, body);
+            };
+            write_f("lean4_coupled/ArxivSpec.lean", synthesize_lean4_spec(&ob));
+            write_f(
+                "lean4_coupled/MathlibCSLibSpec.lean",
+                synthesize_mathlib_cslib_lean(&ob),
+            );
+            write_f(
+                "lean4_coupled/SciLeanRiskCheck.lean",
+                synthesize_scilean_numerical_check(&ob),
+            );
+            for (name, body) in synthesize_rocq_mathcomp_spec(&ob) {
+                write_f(&format!("rocq/{name}"), body);
+            }
+            for (name, body) in synthesize_isabelle_session(&ob) {
+                write_f(&format!("isabelle/{name}"), body);
+            }
+            write_f("fstar/ArxivSpec.fst", synthesize_fstar_spec(&ob));
+            write_f(
+                "fstar/ArxivLowStar.fst",
+                synthesize_fstar_lowstar_c_module().to_string(),
+            );
+            write_f("dafny/ArxivSpec.dfy", synthesize_dafny_spec(&ob));
+            write_f(
+                "dafny/ArxivOracleRs.dfy",
+                synthesize_dafny_rust_oracle_spec().to_string(),
+            );
+            write_f("verus/verus_defense_spec.rs", synthesize_verus_spec(&ob));
+            write_f("kani/kani_harness.rs", synthesize_kani_harness(&ob));
+            write_f(
+                "aeneas/Cargo.toml",
+                "[package]\nname = \"arxiv_defense_kernel\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n".to_string(),
+            );
+            write_f("aeneas/src/lib.rs", synthesize_pure_rust_kernel(&ob));
+            write_f(
+                "aeneas/RustBridgeTheorems.fragment",
+                synthesize_aeneas_bridge_fragment().to_string(),
+            );
+            println!(
+                "{{\"emitted\":true,\"arxiv_id\":{},\"output_dir\":{},\"ecosystems\":8}}",
+                escape_json(&ob.arxiv_id),
+                escape_json(&root.display().to_string()),
+            );
+            0
+        }
+        other => {
+            eprintln!("[octopus] error: unknown formal-verify action '{other}' (expected status|verify|verify-core|audit|emit-suites)");
+            EXIT_PREFLIGHT_DENIED
+        }
+    }
+}
+
+fn parse_prover_csv(
+    csv: &str,
+) -> Result<Vec<crate::security::formal_verification_signals::ProverId>, String> {
+    use crate::security::formal_verification_signals::ProverId;
+
+    let mut out = Vec::new();
+    for raw in csv.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match ProverId::parse_str(trimmed) {
+            Some(p) => {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+            None => {
+                return Err(format!(
+                    "unknown prover identifier '{trimmed}' (expected lean4,bend2,dafny,verus,fstar,kani,aeneas,rocq,isabelle)"
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("'--provers' list cannot be empty".to_string());
+    }
+    Ok(out)
 }

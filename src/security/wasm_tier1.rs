@@ -35,7 +35,12 @@ use crate::security::latent_shield::{
 };
 use crate::security::sensitive_paths::{
     classify_mandatory_write_deny_path, classify_pinned_parent_for_write_deny,
-    classify_sensitive_system_path, scan_for_sensitive_system_path,
+    classify_sensitive_system_path, scan_for_sensitive_system_path, validate_confined_sandbox_path,
+};
+use agent_octopus_containment_kernel::{
+    validate_sandbox_path, wasm_charge_output, wasm_charge_scratch_write, wasm_consume_fuel,
+    wasm_grow_memory, wasm_grow_table, wasm_sync_fuel_remaining, PathVerdict, WasmResourceConfig,
+    WasmResourceState, WasmResourceVerdict,
 };
 use ndarray::Array1;
 use serde::{Deserialize, Serialize};
@@ -268,6 +273,8 @@ fn verify_linear_memory_contains_no_secrets(mem_bytes: &[u8]) -> bool {
 /// Per-invocation host state owned by `wasmtime::Store<WasmHostState>`.
 pub struct WasmHostState {
     pub limits: WasmSandboxLimits,
+    pub resource_config: WasmResourceConfig,
+    pub resource_state: WasmResourceState,
     pub input_bytes: Vec<u8>,
     pub output_buffer: Vec<u8>,
     pub peak_memory_bytes: usize,
@@ -321,8 +328,21 @@ impl WasmHostState {
             })
         };
         let runtime_guard_action = limits.runtime_guard_action.unwrap_or([1.0, 0.0, 0.0]);
+        let resource_config = WasmResourceConfig {
+            fuel_budget: limits.fuel_budget,
+            max_linear_memory_bytes: limits.max_linear_memory_bytes as u64,
+            max_table_elements: limits.max_table_elements as u64,
+            max_output_bytes: limits.max_output_bytes as u64,
+            max_scratch_write_bytes: limits.max_output_bytes as u64,
+        };
+        let resource_state = WasmResourceState {
+            peak_memory_bytes: 65_536,
+            ..WasmResourceState::default()
+        };
         Self {
             limits,
+            resource_config,
+            resource_state,
             input_bytes,
             output_buffer: Vec::new(),
             peak_memory_bytes: 65_536, // 1 Wasm page initial baseline
@@ -470,6 +490,37 @@ impl WasmHostState {
         }
         Ok(())
     }
+
+    pub fn consume_fuel_units(&mut self, units: u64) -> WasmResourceVerdict {
+        let (next, verdict) = wasm_consume_fuel(self.resource_config, self.resource_state, units);
+        self.resource_state = next;
+        verdict
+    }
+
+    pub fn sync_fuel_remaining(&mut self, remaining: u64) -> WasmResourceVerdict {
+        let (next, verdict) =
+            wasm_sync_fuel_remaining(self.resource_config, self.resource_state, remaining);
+        self.resource_state = next;
+        verdict
+    }
+
+    pub fn charge_output_bytes(&mut self, bytes: u64) -> WasmResourceVerdict {
+        let (next, verdict) = wasm_charge_output(self.resource_config, self.resource_state, bytes);
+        self.resource_state = next;
+        verdict
+    }
+
+    pub fn check_scratch_write_quota(
+        &self,
+        bytes: u64,
+    ) -> (WasmResourceState, WasmResourceVerdict) {
+        wasm_charge_scratch_write(self.resource_config, self.resource_state, bytes)
+    }
+
+    pub fn commit_scratch_write_state(&mut self, next_state: WasmResourceState) {
+        self.resource_state = next_state;
+        self.scratch_bytes_written = next_state.scratch_bytes_written;
+    }
 }
 
 impl ResourceLimiter for WasmHostState {
@@ -481,20 +532,23 @@ impl ResourceLimiter for WasmHostState {
     ) -> Result<bool, wasmtime::Error> {
         if let Some(max) = maximum {
             if desired > max {
+                self.resource_state.trapped = true;
                 self.memory_limit_exceeded = true;
                 return Ok(false);
             }
         }
-        if desired > self.limits.max_linear_memory_bytes {
+        let (next_state, verdict) =
+            wasm_grow_memory(self.resource_config, self.resource_state, desired as u64);
+        self.resource_state = next_state;
+        self.peak_memory_bytes = next_state.peak_memory_bytes as usize;
+        if verdict != WasmResourceVerdict::Allow {
             self.memory_limit_exceeded = true;
             return Ok(false);
-        }
-        if desired > self.peak_memory_bytes {
-            self.peak_memory_bytes = desired;
         }
         if desired.saturating_sub(65_536) >= 1024 * 1024 {
             if let Some(verdict) = self.evaluate_runtime_guard_step(None) {
                 if verdict.block_execution {
+                    self.resource_state.trapped = true;
                     self.memory_limit_exceeded = true;
                     return Ok(false);
                 }
@@ -511,11 +565,15 @@ impl ResourceLimiter for WasmHostState {
     ) -> Result<bool, wasmtime::Error> {
         if let Some(max) = maximum {
             if desired > max {
+                self.resource_state.trapped = true;
                 self.table_limit_exceeded = true;
                 return Ok(false);
             }
         }
-        if desired > self.limits.max_table_elements {
+        let (next_state, verdict) =
+            wasm_grow_table(self.resource_config, self.resource_state, desired as u64);
+        self.resource_state = next_state;
+        if verdict != WasmResourceVerdict::Allow {
             self.table_limit_exceeded = true;
             return Ok(false);
         }
@@ -758,6 +816,13 @@ fn check_wasm_scratch_fs_policy(
     is_write: bool,
 ) -> Result<(), String> {
     let trimmed = rel_path.trim();
+    let kernel_verdict = validate_sandbox_path(trimmed.as_bytes(), true, is_write);
+    if kernel_verdict != PathVerdict::AllowRelativeConfined {
+        return Err(format!(
+            "KERNEL_SANDBOX_PATH_DENIED [{kernel_verdict:?}] for '{trimmed}'"
+        ));
+    }
+    validate_confined_sandbox_path(trimmed, true, is_write)?;
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("empty or NUL path rejected".to_string());
     }
@@ -1202,7 +1267,8 @@ impl WasmTier1Executor {
         }
         let execution_us = exec_begin.elapsed().as_micros() as u64;
         let fuel_remaining = store.get_fuel().unwrap_or(0);
-        let fuel_consumed = fuel_budget.saturating_sub(fuel_remaining);
+        let _ = store.data_mut().sync_fuel_remaining(fuel_remaining);
+        let fuel_consumed = store.data().resource_state.fuel_consumed;
         let linear_memory_zero_secret_verified = instance
             .get_memory(&mut store, "memory")
             .map(|mem| verify_linear_memory_contains_no_secrets(mem.data(&store)))
@@ -1380,8 +1446,21 @@ impl WasmTier1Executor {
         // Update peak memory from exported linear memory if present
         if let Some(mem) = instance.get_memory(&mut store, "memory") {
             let cur_size = mem.data_size(&store);
+            let (next_res, mem_verdict) = wasm_grow_memory(
+                store.data().resource_config,
+                store.data().resource_state,
+                cur_size as u64,
+            );
+            store.data_mut().resource_state = next_res;
             if cur_size > store.data().peak_memory_bytes {
                 store.data_mut().peak_memory_bytes = cur_size;
+            }
+            if mem_verdict != WasmResourceVerdict::Allow {
+                store.data_mut().memory_limit_exceeded = true;
+                return Err(OctopusSecurityError::ResourceQuotaExceeded(format!(
+                    "TIER1_WASM_MEMORY_LIMIT_EXCEEDED [{}]: initial memory exceeds {} bytes",
+                    tool_name, max_linear_memory_bytes
+                )));
             }
         }
 
@@ -1452,6 +1531,12 @@ impl WasmTier1Executor {
             let cur_size = mem.data_size(&store);
             linear_memory_zero_secret_verified =
                 verify_linear_memory_contains_no_secrets(mem.data(&store));
+            let (next_res, _) = wasm_grow_memory(
+                store.data().resource_config,
+                store.data().resource_state,
+                cur_size as u64,
+            );
+            store.data_mut().resource_state = next_res;
             if cur_size > store.data().peak_memory_bytes {
                 store.data_mut().peak_memory_bytes = cur_size;
             }
@@ -1459,7 +1544,8 @@ impl WasmTier1Executor {
 
         let execution_us = exec_begin.elapsed().as_micros() as u64;
         let fuel_remaining = store.get_fuel().unwrap_or(0);
-        let fuel_consumed = fuel_budget.saturating_sub(fuel_remaining);
+        let _ = store.data_mut().sync_fuel_remaining(fuel_remaining);
+        let fuel_consumed = store.data().resource_state.fuel_consumed;
 
         let mut state = store.into_data();
         let runtime_guard_verdict = state
@@ -1566,9 +1652,8 @@ impl WasmTier1Executor {
                         }
                         data[start..end].to_vec()
                     };
-                    let max_out = caller.data().limits.max_output_bytes;
                     let state = caller.data_mut();
-                    if state.output_buffer.len().saturating_add(slice.len()) > max_out {
+                    if state.charge_output_bytes(slice.len() as u64) != WasmResourceVerdict::Allow {
                         return Ok(WASI_ERR_ACCESS_DENIED);
                     }
                     state.output_buffer.extend_from_slice(&slice);
@@ -1705,7 +1790,9 @@ impl WasmTier1Executor {
                     }
                     let max_write_quota = caller.data().limits.max_output_bytes as u64;
                     let cur_written = caller.data().scratch_bytes_written;
-                    if cur_written.saturating_add(src_len as u64) > max_write_quota {
+                    let (projected_write_state, write_verdict) =
+                        caller.data().check_scratch_write_quota(src_len as u64);
+                    if write_verdict != WasmResourceVerdict::Allow {
                         caller.data_mut().record_blocked_escape(
                             format!(
                                 "scratch_write denied: write quota exceeded ({} + {} > {})",
@@ -1758,7 +1845,7 @@ impl WasmTier1Executor {
                         return Ok(WASI_ERR_IO);
                     }
                     let state = caller.data_mut();
-                    state.scratch_bytes_written += payload.len() as u64;
+                    state.commit_scratch_write_state(projected_write_state);
                     state.scratch_write_ops = state.scratch_write_ops.saturating_add(1);
                     if let Some(verdict) = state.evaluate_runtime_guard_step(Some([0.0, 1.0, 0.0]))
                     {

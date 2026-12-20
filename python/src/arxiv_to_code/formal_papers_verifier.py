@@ -684,7 +684,12 @@ def _raw_alpha_and_tau_micro(params: PythonSpecParameters) -> Tuple[int, int]:
     return a_micro, t_micro
 
 
-def _synthesize_companion_spec_lean(params: PythonSpecParameters, module_name: str) -> str:
+def _synthesize_companion_spec_lean(
+    params: PythonSpecParameters,
+    module_name: str,
+    *,
+    require_security_shell: bool = True,
+) -> str:
     """
     Emits a strict Lean 4.36.0 companion mathematical specification coupled 1-to-1
     to `PythonSpecParameters` (`warningAsError = true`, `autoImplicit = false`,
@@ -697,7 +702,12 @@ def _synthesize_companion_spec_lean(params: PythonSpecParameters, module_name: s
     paper_id_esc = _lean_escape_str(params.arxiv_paper_id)
     rule_id_esc = _lean_escape_str(params.arxiv_rule_id)
     det_status_esc = _lean_escape_str(params.detector_status)
-    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized")
+    allows_zero_ind = (not require_security_shell) or params.detector_status in (
+        "no_detector_implemented",
+        "behavioral_candidate_control",
+        "llm_spec_synthesized",
+        "rust_verified_core",
+    )
 
     ind_theorem = (
         "theorem coupled_indicators_valid :\n"
@@ -926,19 +936,30 @@ end
 """
 
 
-def _verify_spec_coupling(params: PythonSpecParameters, spec_lean_text: str) -> Tuple[bool, List[str]]:
+def _verify_spec_coupling(
+    params: PythonSpecParameters,
+    spec_lean_text: str,
+    *,
+    require_security_shell: bool = True,
+) -> Tuple[bool, List[str]]:
     """
-    Verifies exact 1-to-1 AST parameter parity between Python code and `Spec.lean`.
+    Verifies exact 1-to-1 AST parameter parity between Python/Rust code and `Spec.lean`.
     Does NOT silently clamp invalid alpha/tau values — out-of-range values fail closed.
     """
     mismatches: List[str] = []
     if not params.ast_valid:
         mismatches.append(params.parse_error or "Python AST invalid")
-    if not params.has_delegation_scope or not params.has_meet_method:
-        mismatches.append("Missing DelegationScope.meet() semilattice in Python source")
-    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized")
-    if not params.indicators and not allows_zero_ind:
-        mismatches.append("MULTI_TOKEN_TECHNICAL_INDICATORS missing or empty in Python AST")
+    if require_security_shell:
+        if not params.has_delegation_scope or not params.has_meet_method:
+            mismatches.append("Missing DelegationScope.meet() semilattice in Python source")
+        allows_zero_ind = params.detector_status in (
+            "no_detector_implemented",
+            "behavioral_candidate_control",
+            "llm_spec_synthesized",
+            "rust_verified_core",
+        )
+        if not params.indicators and not allows_zero_ind:
+            mismatches.append("MULTI_TOKEN_TECHNICAL_INDICATORS missing or empty in Python AST")
 
     expected_alpha_micro, expected_tau_micro = _raw_alpha_and_tau_micro(params)
     if expected_alpha_micro <= 0 or expected_alpha_micro > 1_000_000:
@@ -966,6 +987,49 @@ def _verify_spec_coupling(params: PythonSpecParameters, spec_lean_text: str) -> 
     return len(mismatches) == 0, mismatches
 
 
+def _extract_rust_spec_parameters(source_code: str, fallback_arxiv_id: str) -> PythonSpecParameters:
+    """Extracts `PythonSpecParameters` from Rust source code without invoking Python `ast.parse`."""
+    alpha_val = 0.01
+    tau_val = 0.30
+    ind_cnt = 0
+    for line in source_code.splitlines():
+        if not line or line[0].isspace():
+            continue
+        m = re.match(
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)?\s*([A-Za-z_]\w*)\s*(?::\s*[A-Za-z0-9_]+)?\s*=\s*([+-]?\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:32|64))?\s*;?",
+            line,
+        )
+        if not m:
+            continue
+        nm, raw_v = m.group(1), m.group(2).replace("_", "")
+        try:
+            fval = float(raw_v)
+        except ValueError:
+            continue
+        if nm == "COUPLED_ALPHA_MICRO":
+            alpha_val = fval / 1_000_000.0
+        elif nm == "DEFAULT_ALPHA":
+            alpha_val = fval
+        elif nm == "COUPLED_TAU_MICRO":
+            tau_val = fval / 1_000_000.0
+        elif nm == "DEFAULT_THRESHOLD_TAU":
+            tau_val = fval
+        elif nm == "COUPLED_INDICATOR_COUNT":
+            ind_cnt = max(0, min(int(fval), 64))
+    return PythonSpecParameters(
+        arxiv_paper_id=fallback_arxiv_id,
+        arxiv_rule_id=f"ARXIV-RS-{fallback_arxiv_id}",
+        indicators=tuple(f"rust_ind_{i}" for i in range(ind_cnt)),
+        alpha=alpha_val,
+        threshold_tau=tau_val,
+        has_delegation_scope=("ScopeMask64" in source_code or "ApcScope" in source_code),
+        has_meet_method=("fn meet_scope(" in source_code or "fn meet(" in source_code),
+        has_hmac_compare_digest=("constant_time_eq" in source_code or "compare_digest" in source_code),
+        detector_status="rust_verified_core",
+        ast_valid=True,
+    )
+
+
 def generate_companion_lean_spec(
     source_code: str,
     arxiv_id: str,
@@ -974,6 +1038,9 @@ def generate_companion_lean_spec(
     toolchain: str = DEFAULT_LEAN_TOOLCHAIN,
     link_paperlib: bool = False,
     python_source_path: Optional[Path] = None,
+    *,
+    require_security_shell: bool = True,
+    is_rust_source: bool = False,
 ) -> Dict[str, Any]:
     """
     Writes standalone Lake package (`lean-toolchain`, `lakefile.toml`, `ArxivSpec_<id>/Spec.lean`)
@@ -983,7 +1050,11 @@ def generate_companion_lean_spec(
     id_slug = _clean_lean_ident_slug(clean_id)
     lib_name = f"ArxivSpec_{id_slug}"
     pkg_name = f"arxiv_{id_slug}_spec"
-    params = extract_python_spec_parameters(source_code, fallback_arxiv_id=clean_id)
+    params = (
+        _extract_rust_spec_parameters(source_code, fallback_arxiv_id=clean_id)
+        if is_rust_source
+        else extract_python_spec_parameters(source_code, fallback_arxiv_id=clean_id)
+    )
 
     spec_root = Path(lean_spec_dir).resolve(strict=False)
     mod_dir = spec_root / lib_name
@@ -1024,7 +1095,11 @@ def generate_companion_lean_spec(
     )
     (spec_root / "lakefile.toml").write_text(lakefile_toml, encoding="utf-8")
 
-    spec_text = _synthesize_companion_spec_lean(params, lib_name)
+    spec_text = _synthesize_companion_spec_lean(
+        params,
+        lib_name,
+        require_security_shell=require_security_shell,
+    )
     spec_path = mod_dir / "Spec.lean"
     spec_path.write_text(spec_text, encoding="utf-8")
 
@@ -1034,11 +1109,23 @@ def generate_companion_lean_spec(
     # Re-read persisted files from disk (never trust the in-memory string alone)
     persisted_spec_text = spec_path.read_text(encoding="utf-8")
     if python_source_path is not None and Path(python_source_path).is_file():
-        persisted_py = Path(python_source_path).read_text(encoding="utf-8")
-        reread_params = extract_python_spec_parameters(persisted_py, fallback_arxiv_id=clean_id)
+        persisted_src = Path(python_source_path).read_text(encoding="utf-8")
+        reread_params = (
+            _extract_rust_spec_parameters(persisted_src, fallback_arxiv_id=clean_id)
+            if is_rust_source
+            else extract_python_spec_parameters(persisted_src, fallback_arxiv_id=clean_id)
+        )
     else:
-        reread_params = extract_python_spec_parameters(source_code, fallback_arxiv_id=clean_id)
-    coupling_ok, coupling_errors = _verify_spec_coupling(reread_params, persisted_spec_text)
+        reread_params = (
+            _extract_rust_spec_parameters(source_code, fallback_arxiv_id=clean_id)
+            if is_rust_source
+            else extract_python_spec_parameters(source_code, fallback_arxiv_id=clean_id)
+        )
+    coupling_ok, coupling_errors = _verify_spec_coupling(
+        reread_params,
+        persisted_spec_text,
+        require_security_shell=require_security_shell,
+    )
     return {
         "spec_root": str(spec_root),
         "spec_lean_path": str(spec_path),
@@ -1136,7 +1223,7 @@ def _audit_spec_axioms_with_lean(
     and `lake env leanchecker <lib_name>` kernel replay.
     """
     mods = list(target_modules) if target_modules else [f"{lib_name}.Spec"]
-    imports_block = "\n".join(["import Lean", *(f"import {m}" for m in mods)])
+    imports_block = "import Lean.Util.CollectAxioms\nimport Lean.CoreM"
     mods_lit = ", ".join(f"`{m}" for m in mods)
     import_entries = ", ".join(f"{{ module := `{m} }}" for m in mods)
     audit_code = f"""{imports_block}
@@ -1179,18 +1266,24 @@ def main : IO UInt32 := do
     with tempfile.TemporaryDirectory(prefix="arxiv_axiom_audit_") as tmpdir:
         audit_file = Path(tmpdir) / "AxiomCheck.lean"
         audit_file.write_text(audit_code, encoding="utf-8")
-        proc = subprocess.run(
-            [lake_bin, "env", lean_bin, "--run", str(audit_file)],
-            cwd=str(spec_root),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        try:
+            proc = subprocess.run(
+                [lake_bin, "env", lean_bin, "--run", str(audit_file)],
+                cwd=str(spec_root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            audit_rc = int(proc.returncode)
+            out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        except subprocess.TimeoutExpired as exc:
+            audit_rc = -1
+            out = f"TimeoutExpired after {timeout_sec}s: {exc}"
     forbidden_axioms: List[str] = []
     checked_decls = 0
     for ln in out.splitlines():
@@ -1212,6 +1305,7 @@ def main : IO UInt32 := do
             [lake_bin, "env", "leanchecker", lib_name],
             cwd=str(spec_root),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1228,7 +1322,7 @@ def main : IO UInt32 := do
         checker_out = f"{type(exc).__name__}: {exc}"
 
     audit_ok = (
-        proc.returncode == 0
+        audit_rc == 0
         and "AXIOM_AUDIT=OK" in out
         and checked_decls > 0
         and not forbidden_axioms
@@ -1238,7 +1332,7 @@ def main : IO UInt32 := do
     )
     return {
         "executed": True,
-        "exit_code": int(proc.returncode),
+        "exit_code": audit_rc,
         "passed": audit_ok,
         "checked_declarations": checked_decls,
         "allowed_axioms": sorted(ALLOWED_LEAN_AXIOMS),
@@ -1265,6 +1359,8 @@ def verify_generated_code_with_formal_papers(
     min_free_ram_gb: float = 1.5,
     timeout_sec: int = 240,
     python_source_path: Optional[Path] = None,
+    require_security_shell: bool = True,
+    is_rust_source: bool = False,
 ) -> Dict[str, Any]:
     """
     Runs full `formal-papers` grounding + companion Lean 4 spec verification sequentially:
@@ -1309,6 +1405,8 @@ def verify_generated_code_with_formal_papers(
             formal_papers_root=fp_root,
             link_paperlib=paperlib_prebuilt,
             python_source_path=python_source_path,
+            require_security_shell=require_security_shell,
+            is_rust_source=is_rust_source,
         )
 
         script_checks: Dict[str, Any] = {
@@ -1388,33 +1486,39 @@ def verify_generated_code_with_formal_papers(
             lake_bin = lean_info["binaries"]["lake"] or "lake"
             lean_bin = lean_info["binaries"]["lean"] or "lean"
             env_lean = build_lean_process_env(elan_home=elan_home)
-            proc_b = subprocess.run(
-                [lake_bin, "build", spec_info["lib_name"]],
-                cwd=str(effective_spec_dir),
-                env=env_lean,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            b_out = ((proc_b.stdout or "") + "\n" + (proc_b.stderr or "")).strip()
+            try:
+                proc_b = subprocess.run(
+                    [lake_bin, "build", spec_info["lib_name"]],
+                    cwd=str(effective_spec_dir),
+                    env=env_lean,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                b_rc = int(proc_b.returncode)
+                b_out = ((proc_b.stdout or "") + "\n" + (proc_b.stderr or "")).strip()
+            except subprocess.TimeoutExpired as exc:
+                b_rc = -1
+                b_out = f"lake build TimeoutExpired after {timeout_sec}s: {exc}"
             lean_build_res = {
                 "executed": True,
-                "passed": proc_b.returncode == 0,
+                "passed": b_rc == 0,
                 "skipped_reason": "",
-                "exit_code": int(proc_b.returncode),
+                "exit_code": b_rc,
                 "output_tail": b_out[:900] if len(b_out) <= 900 else (b_out[:500] + "\n...\n" + b_out[-400:]),
             }
-            if proc_b.returncode == 0:
+            if b_rc == 0:
                 axiom_res = _audit_spec_axioms_with_lean(
                     spec_root=effective_spec_dir,
                     lib_name=spec_info["lib_name"],
                     lean_bin=lean_bin,
                     lake_bin=lake_bin,
                     env=env_lean,
-                    timeout_sec=min(timeout_sec, 120),
+                    timeout_sec=min(max(timeout_sec, 120), 240),
                 )
 
         # Fail-closed verdict: never return `passed: True` when Lean was skipped

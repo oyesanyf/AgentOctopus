@@ -653,6 +653,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Delegate --verify-formal execution to the compiled pure-Rust arxiv-verifier-engine binary",
     )
+    g_codegen.add_argument(
+        "--formal-jobs",
+        type=int,
+        default=4,
+        help="Parallel worker count for --verify-formal across formal ecosystems (default: 4, Docker concurrency bounded to 2)",
+    )
+    g_codegen.add_argument(
+        "--rust-source",
+        type=str,
+        default=None,
+        help="Optional path to a real Rust source file (e.g. verified_core.rs) to verify directly with Verus, Kani, and Charon+Aeneas",
+    )
 
     g_dynarot = parser.add_argument_group("4. ModelFusion DynaRot Hardware Sizing & Auto-Provisioning")
     g_dynarot.add_argument(
@@ -1263,6 +1275,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("================================================================================", flush=True)
         print("[SWARM] EXECUTING 4-ARM ARIXV-TO-CODE STATEGRAPH SWARM", flush=True)
         print("================================================================================", flush=True)
+        explicit_swarm_backends = (
+            [b.strip() for b in args.formal_backends.split(",") if b.strip()]
+            if args.formal_backends
+            else None
+        )
         with spinner("Running 4-Arm HMAC-SHA256 Signed LangGraph Research & Evolution Swarm", enabled=show_ui):
             final_state = run_langgraph_research_swarm(
                 query=args.query,
@@ -1271,6 +1288,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 min_score=args.min_score,
                 only_novel_enhancements=only_novel,
                 evolve_mode=args.evolve_mode,
+                run_formal_provers=bool(args.verify_formal),
+                formal_backends=explicit_swarm_backends,
             )
         print(json.dumps(final_state, indent=2), flush=True)
         has_post_swarm_work = bool(
@@ -1461,6 +1480,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     llm_synth_model=args.synth_llm_model,
                     allow_unsandboxed=bool(args.allow_unsandboxed_exec),
                     container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                    verify_formal_provers=bool(args.verify_formal),
                 )
             trace_md = render_traceability_markdown(
                 paper_spec,
@@ -1529,6 +1549,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 print("================================================================================", flush=True)
                 elites_target = args.elites_dir or str(paper_paths["elites_dir"])
+                explicit_evo_backends = (
+                    [b.strip() for b in args.formal_backends.split(",") if b.strip()]
+                    if args.formal_backends
+                    else None
+                )
                 evo_report = run_combined_shinka_openevolve(
                     seed_python_code=code_bundle["production_python_code"],
                     arxiv_id=code_bundle["clean_arxiv_id"],
@@ -1542,6 +1567,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     use_ollama_llm=args.evolve_llm,
                     allow_unsandboxed=bool(args.allow_unsandboxed_exec),
                     container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                    run_formal_provers=bool(args.verify_formal),
+                    formal_backends=explicit_evo_backends,
                 )
                 print(
                     f"  Baseline Seed Fitness : {evo_report['baseline_seed_metrics']['total_fitness']}/100 "
@@ -1609,6 +1636,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     enable_skill_coevolution=enable_skills,
                     export_dapo_jsonl_path=args.export_rlvr_dapo,
                     dapo_config=dapo_cfg,
+                    run_formal_provers=bool(args.verify_formal),
                 )
                 rl_pol = rl_report["promoted_policy"]
                 rl_pool = rl_report["replay_world_pool_summary"]
@@ -1790,8 +1818,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                         verification_report = ver_obj.to_dict()
 
                 if args.auto_repair:
+                    explicit_formal_backends = (
+                        [b.strip() for b in args.formal_backends.split(",") if b.strip()]
+                        if args.formal_backends
+                        else None
+                    )
                     with spinner(
-                        f"Auto-Repair Loop (max {args.max_repairs} attempts): verifying & patching any Ruff/mypy/fuzz/pytest/LLM defects",
+                        f"Auto-Repair Loop (max {args.max_repairs} attempts): verifying & patching any Ruff/mypy/fuzz/pytest/formal/LLM defects",
                         enabled=show_ui,
                     ):
                         repair_res = auto_repair_generated_code(
@@ -1808,6 +1841,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                             panel_models=explicit_panel,
                             dynarot_decision=dynarot_decision,
                             enable_llm=True,
+                            verify_formal=bool(args.verify_formal),
+                            formal_profile=args.formal_profile,
+                            formal_backends=explicit_formal_backends,
+                            use_rust_engine=bool(args.use_rust_verifier),
+                            spec=paper_spec,
                         )
                     ver_obj = repair_res.final_verification_report
                     verification_report = ver_obj.to_dict()
@@ -1952,9 +1990,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         profile=args.formal_profile,
                         output_dir=paper_paths["paper_dir"] / "formal_verifiers",
                         formal_papers_dir=args.formal_papers_dir,
+                        rust_source_path=args.rust_source,
                         allow_unsandboxed=mp_allow,
                         require_all_selected=bool(args.require_all_verifiers),
                         use_rust_engine=bool(args.use_rust_verifier),
+                        max_workers=max(1, int(args.formal_jobs)),
                     )
                 print("\n================================================================================", flush=True)
                 print(

@@ -111,46 +111,56 @@ impl DelegationScopeGuard {
         target_role: &ArmRole,
         requested_tool: &str,
     ) -> Result<(), OctopusSecurityError> {
-        // 1. Check delegation chain depth
-        if delegation_chain.len() > self.max_delegation_depth {
-            return Err(OctopusSecurityError::DelegationScopeViolation(format!(
-                "Delegation chain length {} exceeds maximum allowable depth {}",
-                delegation_chain.len(),
-                self.max_delegation_depth
-            )));
-        }
+        use crate::formal_verifier::verified_core::{
+            validate_chain_depth_and_intersection, DelegationChainError,
+        };
 
-        // 2. Check Originator Authority
-        // Invariant: If the originator doesn't have the permission, it can NEVER delegate it!
-        let originator_tools = Self::permitted_tools_for_role(originator_role);
-        if !originator_tools.contains(requested_tool) {
-            return Err(OctopusSecurityError::DelegationScopeViolation(format!(
-                "Privilege laundering attempt detected! Originating agent ({:?}) lacks authority for tool '{}'. \
-                 Cannot launder privilege via delegate agent ({:?})!",
-                originator_role, requested_tool, target_role
-            )));
-        }
+        // Map requested_tool presence across originator, intermediate hops, and target into bit 0
+        // and verify depth + monotonic intersection directly through the formally verified core.
+        const TOOL_BIT: u64 = 1u64;
+        let orig_mask =
+            u64::from(Self::permitted_tools_for_role(originator_role).contains(requested_tool));
+        let hop_masks: Vec<u64> = delegation_chain
+            .iter()
+            .map(|r| u64::from(Self::permitted_tools_for_role(r).contains(requested_tool)))
+            .collect();
+        let target_mask =
+            u64::from(Self::permitted_tools_for_role(target_role).contains(requested_tool));
 
-        // 3. Check every intermediate delegator in the chain
-        for (hop, delegator) in delegation_chain.iter().enumerate() {
-            let delegator_tools = Self::permitted_tools_for_role(delegator);
-            if !delegator_tools.contains(requested_tool) {
-                return Err(OctopusSecurityError::DelegationScopeViolation(format!(
+        match validate_chain_depth_and_intersection(
+            self.max_delegation_depth,
+            orig_mask,
+            &hop_masks,
+            target_mask,
+            TOOL_BIT,
+        ) {
+            Ok(_) => Ok(()),
+            Err(DelegationChainError::DepthExceeded) => {
+                Err(OctopusSecurityError::DelegationScopeViolation(format!(
+                    "Delegation chain length {} exceeds maximum allowable depth {}",
+                    delegation_chain.len(),
+                    self.max_delegation_depth
+                )))
+            }
+            Err(DelegationChainError::OriginatorLacksCapability) => {
+                Err(OctopusSecurityError::DelegationScopeViolation(format!(
+                    "Privilege laundering attempt detected! Originating agent ({:?}) lacks authority for tool '{}'. \
+                     Cannot launder privilege via delegate agent ({:?})!",
+                    originator_role, requested_tool, target_role
+                )))
+            }
+            Err(DelegationChainError::IntermediateHopLacksCapability(hop)) => {
+                Err(OctopusSecurityError::DelegationScopeViolation(format!(
                     "Delegation broken at hop {} ({:?}): delegator lacks authority for tool '{}'",
-                    hop, delegator, requested_tool
-                )));
+                    hop, delegation_chain[hop], requested_tool
+                )))
+            }
+            Err(DelegationChainError::TargetLacksCapability) => {
+                Err(OctopusSecurityError::DelegationScopeViolation(format!(
+                    "Target agent ({:?}) cannot execute tool '{}'",
+                    target_role, requested_tool
+                )))
             }
         }
-
-        // 4. Check Target Agent Authority
-        let target_tools = Self::permitted_tools_for_role(target_role);
-        if !target_tools.contains(requested_tool) {
-            return Err(OctopusSecurityError::DelegationScopeViolation(format!(
-                "Target agent ({:?}) cannot execute tool '{}'",
-                target_role, requested_tool
-            )));
-        }
-
-        Ok(())
     }
 }

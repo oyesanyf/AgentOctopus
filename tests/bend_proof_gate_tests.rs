@@ -630,17 +630,18 @@ fn test_msi_and_bundle_bend_root_fallback_resolution() {
     );
     assert!(!BendProofGate::inspect_workspace(tampered_ws.root()).verified);
 
-    let incomplete_cargo_ws = TempWorkspace::new("incomplete_cargo_ws");
+    // Third-party Rust workspace with Cargo.toml (no bend/) falls back cleanly to installed MSI root
+    let third_party_cargo_ws = TempWorkspace::new("incomplete_cargo_ws");
     fs::write(
-        incomplete_cargo_ws.root().join("Cargo.toml"),
+        third_party_cargo_ws.root().join("Cargo.toml"),
         "[package]\nname=\"x\"\nversion=\"0.1.0\"\n",
     )
     .expect("write Cargo.toml");
     assert_eq!(
-        resolve_bend_gate_root_with_exe(incomplete_cargo_ws.root(), Some(&msi_exe)),
-        incomplete_cargo_ws.root()
+        resolve_bend_gate_root_with_exe(third_party_cargo_ws.root(), Some(&msi_exe)),
+        msi_dir.root()
     );
-    assert!(!BendProofGate::inspect_workspace(incomplete_cargo_ws.root()).verified);
+    assert!(!BendProofGate::inspect_workspace(third_party_cargo_ws.root()).verified);
 }
 
 #[test]

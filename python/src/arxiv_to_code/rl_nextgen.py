@@ -556,6 +556,7 @@ class EvolvedSkill:
     source_tree_id: str
     flow_signature: str
     verifier_passed: bool
+    formal_verified: bool = False
     empirical_mean: float = 0.0
     sample_count: int = 1
     sample_var: float = 1.0
@@ -575,6 +576,7 @@ class EvolvedSkill:
             source_tree_id=str(data.get("source_tree_id", "")),
             flow_signature=str(data.get("flow_signature", "")),
             verifier_passed=bool(data.get("verifier_passed", False)),
+            formal_verified=bool(data.get("formal_verified", False)),
             empirical_mean=float(data.get("empirical_mean", 0.0)),
             sample_count=int(data.get("sample_count", 1)),
             sample_var=float(data.get("sample_var", 1.0)),
@@ -666,6 +668,9 @@ class SkillLibrary:
         operator_registry: Dict[str, Tuple[str, Any]],
         evaluator_fn: Callable[[str, str], CandidateScoreMetrics] = evaluate_python_candidate,
         prior_tau2: float = 1.0,
+        run_formal_gate: bool = True,
+        run_formal_provers: bool = False,
+        arxiv_id: str = "custom",
     ) -> Tuple[bool, str, Optional[EvolvedSkill]]:
         """
         Verifier-gated skill admission:
@@ -697,6 +702,21 @@ class SkillLibrary:
         if metrics.error is not None or metrics.tests_passed != metrics.tests_total:
             return False, f"verifier_failed:{metrics.error or 'unit_tests'}", None
 
+        formal_verified = False
+        if run_formal_gate:
+            from .multi_prover_orchestrator import run_fast_formal_gate
+
+            fg = run_fast_formal_gate(
+                candidate_src,
+                arxiv_id=arxiv_id,
+                enabled=True,
+                run_provers=run_formal_provers,
+                timeout_sec=35.0,
+            )
+            if not bool(fg.get("passed", True)):
+                return False, f"formal_gate_rejected:{fg.get('status', 'failed')}", None
+            formal_verified = bool(fg.get("formal_verified", False))
+
         flow_sig = self.compute_flow_signature(composed_block, seq)
         if flow_sig in self._flow_to_skill_id:
             existing_id = self._flow_to_skill_id[flow_sig]
@@ -705,6 +725,8 @@ class SkillLibrary:
             sk.sample_count = len(sk.reward_history)
             sk.empirical_mean, sk.sample_var = compute_sample_mean_var(sk.reward_history)
             sk.version += 1
+            if formal_verified:
+                sk.formal_verified = True
             self.recompute_empirical_bayes(prior_tau2=prior_tau2)
             return True, "merged_flow_share", sk
 
@@ -718,6 +740,7 @@ class SkillLibrary:
             source_tree_id=source_tree_id,
             flow_signature=flow_sig,
             verifier_passed=True,
+            formal_verified=formal_verified,
             empirical_mean=round(s_mean, 4),
             sample_count=1,
             sample_var=round(s_var, 4),

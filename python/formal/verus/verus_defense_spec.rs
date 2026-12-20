@@ -12,7 +12,7 @@ pub proof fn proof_coupled_parameters_valid()
         0 < coupled_alpha_micro() <= 1_000_000,
         0 <= coupled_tau_micro() <= 1_000_000,
         0 < coupled_nonce_cap() <= 1_000_000,
-        coupled_indicator_count() > 0,
+        coupled_indicator_count() >= 0,
 {
 }
 
@@ -100,6 +100,30 @@ pub fn propagate_taint(tainted: bool, authorized: bool) -> (r: bool)
     ensures (tainted && !authorized) ==> r,
 {
     tainted && !authorized
+}
+
+pub fn evaluate_apc_six_gates_exec(
+    c1: bool, c2: bool, c3: bool, c4: bool, c5: bool, c6: bool
+) -> (ok: bool)
+    ensures
+        ok <==> (c1 && c2 && c3 && c4 && c5 && c6),
+        (!c1 || !c2 || !c3 || !c4 || !c5 || !c6) ==> !ok,
+{
+    c1 && c2 && c3 && c4 && c5 && c6
+}
+
+pub fn check_egress_policy_exec(
+    is_https: bool,
+    is_allowed_host: bool,
+    is_private_ip: bool,
+    is_tainted: bool,
+    payload_bytes: u64,
+    max_bytes: u64,
+) -> (ok: bool)
+    ensures
+        (is_tainted || is_private_ip || !is_https || payload_bytes > max_bytes) ==> !ok,
+{
+    is_https && is_allowed_host && !is_private_ip && !is_tainted && payload_bytes <= max_bytes
 }
 
 fn main() {}

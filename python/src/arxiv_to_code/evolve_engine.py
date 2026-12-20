@@ -1051,6 +1051,9 @@ def run_combined_shinka_openevolve(
     use_ollama_llm: bool = False,
     allow_unsandboxed: bool = False,
     container_runner: Optional[str] = None,
+    verify_formal_gate: bool = True,
+    run_formal_provers: bool = False,
+    formal_backends: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Executes `evolve_count` rounds of the combined ShinkaEvolve + OpenEvolve pipeline with
@@ -1287,7 +1290,49 @@ def run_combined_shinka_openevolve(
         key=lambda c: _candidate_lex_key(c.metrics),
         reverse=True,
     )
-    champion = sorted_all[0]
+    from .multi_prover_orchestrator import run_fast_formal_gate
+
+    rejected_formal_mutations: List[Dict[str, Any]] = []
+    formal_champion_gate: Dict[str, Any] = {"passed": True, "skipped": True, "status": "not_checked"}
+    champion = seed_candidate
+    if verify_formal_gate:
+        found_clean = False
+        for cand in sorted_all:
+            fg = run_fast_formal_gate(
+                cand.source_code,
+                arxiv_id,
+                enabled=True,
+                run_provers=run_formal_provers,
+                backends=formal_backends,
+                allow_unsandboxed=allow_unsandboxed,
+                container_runner=effective_runner,
+                timeout_sec=35.0,
+            )
+            if fg.get("passed", True):
+                champion = cand
+                formal_champion_gate = fg
+                found_clean = True
+                break
+            rejected_formal_mutations.append(
+                {
+                    "candidate_id": cand.candidate_id,
+                    "mutation_operator": cand.mutation_operator,
+                    "fitness": cand.metrics.total_fitness,
+                    "status": fg.get("status", "failed"),
+                    "counterexamples": list(fg.get("counterexamples") or [])[:6],
+                }
+            )
+        if not found_clean:
+            champion = seed_candidate
+            formal_champion_gate = {
+                "passed": False,
+                "fallback_to_seed": True,
+                "status": "all_candidates_formally_rejected_fallback_seed",
+                "rejected_count": len(rejected_formal_mutations),
+            }
+    else:
+        champion = sorted_all[0]
+
     champion_path = shared_elites_path.parent / f"champion_arxiv_{id_slug}.py"
     champion_path.parent.mkdir(parents=True, exist_ok=True)
     champion_path.write_text(champion.source_code, encoding="utf-8")
@@ -1303,6 +1348,10 @@ def run_combined_shinka_openevolve(
         "evolve_block_convention_verified": True,
         "shared_elites_directory": str(shared_elites_path),
         "champion_file_path": str(champion_path),
+        "rejected_formal_mutations": rejected_formal_mutations,
+        "formal_champion_gate": {
+            k: v for k, v in formal_champion_gate.items() if k != "multi_prover_report"
+        },
         "compute_budget_split": {
             "hardware_tier": dynarot_decision.hardware_tier,
             "shinka_heavy_reasoning_models": heavy_models,

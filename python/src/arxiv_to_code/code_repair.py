@@ -30,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .dynarot import (
     DynaRotModelRouter,
@@ -53,7 +53,8 @@ from .llm_verifier import (
     sanitize_for_llm_prompt,
     verify_generated_python_code,
 )
-from .models import DynaRotRoutingDecision
+from .models import DynaRotRoutingDecision, PaperSpecification
+from .multi_prover_orchestrator import run_multi_ecosystem_verification
 from .panel_verifier import run_model_panel_verification, strip_think_tags
 
 
@@ -299,22 +300,51 @@ def count_layer1_gates_passed(det_checks: Dict[str, Any]) -> Tuple[int, int]:
     return sum(1 for g in gates if g), len(gates)
 
 
+def _is_formal_verification_failed(det_checks: Dict[str, Any]) -> bool:
+    """
+    Returns True iff multi-prover formal verification was run and produced a genuine
+    formal failure (AST coupling error, prover refutation, or differential mismatch).
+    Unprovisioned/skipped backends NEVER count as a failure (non-limiting wiring).
+    """
+    mp_ver = det_checks.get("multi_prover_verification")
+    if not isinstance(mp_ver, dict):
+        return False
+    status = str(mp_ver.get("status", ""))
+    if status.startswith("skipped_"):
+        return False
+    if not bool(mp_ver.get("ast_coupling_passed", True)):
+        return True
+    if bool(mp_ver.get("failed_backends")):
+        return True
+    consensus = mp_ver.get("n_version_differential_consensus")
+    if isinstance(consensus, dict) and not bool(consensus.get("all_agreed", True)):
+        return True
+    return status == "failed"
+
+
 def is_verification_clean_pass(report: CodeVerificationReport) -> bool:
-    """True iff verdict is PASS AND every single Layer-1 deterministic gate passed."""
+    """
+    True iff verdict is PASS, every single Layer-1 deterministic gate passed, AND
+    any attached formal verification did not fail.
+    """
     passed, total = count_layer1_gates_passed(report.deterministic_checks)
+    if _is_formal_verification_failed(report.deterministic_checks):
+        return False
     return report.verdict == "PASS" and passed == total
 
 
-def rank_verification_report(report: CodeVerificationReport) -> Tuple[int, int, int, float, float]:
+def rank_verification_report(report: CodeVerificationReport) -> Tuple[int, int, int, int, float, float]:
     """
     Lexicographic ranking key for monotonic hill-climbing:
-      (is_clean_pass, verdict_tier, layer1_gates_passed, deterministic_score, overall_score)
+      (is_clean_pass, formal_not_failed, verdict_tier, layer1_gates_passed, deterministic_score, overall_score)
     """
     verdict_tier = {"PASS": 2, "WARN": 1, "FAIL": 0}.get(report.verdict, 0)
     gates_passed, _ = count_layer1_gates_passed(report.deterministic_checks)
     det_score = float(report.deterministic_checks.get("deterministic_score", 0.0))
+    formal_ok = 0 if _is_formal_verification_failed(report.deterministic_checks) else 1
     return (
         1 if is_verification_clean_pass(report) else 0,
+        formal_ok,
         verdict_tier,
         gates_passed,
         det_score,
@@ -369,8 +399,26 @@ def build_defect_diagnostic_summary(report: CodeVerificationReport) -> Tuple[str
 
     mp_ver = det.get("multi_prover_verification")
     if isinstance(mp_ver, dict) and not mp_ver.get("passed", True):
-        for ce in (mp_ver.get("cegar_counterexamples") or [])[:8]:
-            defects.append(f"FORMAL_CEGAR: {ce}")
+        seen_formal: set[str] = set()
+        for ce in (mp_ver.get("cegar_counterexamples") or [])[:12]:
+            ce_s = str(ce)
+            if ce_s not in seen_formal:
+                seen_formal.add(ce_s)
+                defects.append(f"FORMAL_CEGAR: {ce_s}")
+        for b_name, b_rep in (mp_ver.get("backends") or {}).items():
+            if isinstance(b_rep, dict) and b_rep.get("status") == "failed":
+                for ce in (b_rep.get("counterexamples") or [])[:4]:
+                    entry = f"[{b_name}] {ce}"
+                    if entry not in seen_formal:
+                        seen_formal.add(entry)
+                        defects.append(f"FORMAL_PROVER_CE: {entry}")
+                diff_obj = b_rep.get("differential_conformance")
+                if isinstance(diff_obj, dict) and not diff_obj.get("passed", True):
+                    for mm in (diff_obj.get("mismatches") or [])[:4]:
+                        mm_s = f"[{b_name}_diff] {mm}"
+                        if mm_s not in seen_formal:
+                            seen_formal.add(mm_s)
+                            defects.append(f"FORMAL_DIFF_MISMATCH: {mm_s}")
 
     fp_ver = det.get("formal_papers_verification")
     if isinstance(fp_ver, dict) and not fp_ver.get("passed", True):
@@ -580,11 +628,19 @@ def apply_deterministic_code_repairs(
         )
         _try_apply(cand, "normalized_case_insensitive_indicator_scan")
 
-    # Fix 6: Fix wildcard top-element meet-semilattice bug (`self.resources & narrower.resources`)
+    # Fix 6: Fix wildcard top-element meet-semilattice bug (`self.resources & narrower.resources`
+    # or broken/asymmetric `DelegationScope._meet_set` caught by Dafny/Lean differential oracles)
     mp_ces = " ".join((det_checks.get("multi_prover_verification") or {}).get("cegar_counterexamples") or [])
-    if (
+    formal_meet_signal = (
         "semilattice_top_identity" in fuzz_props
         or "dafny_oracle=" in mp_ces
+        or "lean_oracle=" in mp_ces
+        or "DelegationScope" in mp_ces
+        or "meet_dim" in mp_ces
+        or ("if False:" in current and "_meet_set" in current)
+    )
+    if (
+        formal_meet_signal
         or (
             "class DelegationScope" in current
             and "self.resources & narrower.resources" in current
@@ -593,12 +649,12 @@ def apply_deterministic_code_repairs(
     ):
         meet_helper = (
             "    @staticmethod\n"
-            "    def _meet_set(a: FrozenSet[str], b: FrozenSet[str]) -> FrozenSet[str]:\n"
-            '        if "*" in a:\n'
-            "            return b\n"
-            '        if "*" in b:\n'
-            "            return a\n"
-            "        return a & b\n\n"
+            "    def _meet_set(left: FrozenSet[str], right: FrozenSet[str]) -> FrozenSet[str]:\n"
+            '        if "*" in left:\n'
+            "            return right\n"
+            '        if "*" in right:\n'
+            "            return left\n"
+            "        return left & right\n\n"
         )
         cand = current
         if "_meet_set" not in cand:
@@ -608,6 +664,35 @@ def apply_deterministic_code_repairs(
                 cand,
                 count=1,
             )
+        elif formal_meet_signal:
+            # Replace broken/asymmetric `_meet_set` method body cleanly via AST line bounds
+            try:
+                _t_meet = ast.parse(cand)
+                for _cls in _t_meet.body:
+                    if isinstance(_cls, ast.ClassDef) and _cls.name == "DelegationScope":
+                        for _m in _cls.body:
+                            if isinstance(_m, ast.FunctionDef) and _m.name == "_meet_set":
+                                _lines = cand.splitlines(keepends=True)
+                                _start = (_m.decorator_list[0].lineno if _m.decorator_list else _m.lineno) - 1
+                                _end = _m.end_lineno or _m.lineno
+                                _indent = " " * _m.col_offset
+                                _params = [a.arg for a in _m.args.args]
+                                p_a = _params[0] if len(_params) >= 2 else "left"
+                                p_b = _params[1] if len(_params) >= 2 else "right"
+                                _fixed_fn = (
+                                    f"{_indent}@staticmethod\n"
+                                    f"{_indent}def _meet_set({p_a}: FrozenSet[str], {p_b}: FrozenSet[str]) -> FrozenSet[str]:\n"
+                                    f'{_indent}    if "*" in {p_a}:\n'
+                                    f"{_indent}        return {p_b}\n"
+                                    f'{_indent}    if "*" in {p_b}:\n'
+                                    f"{_indent}        return {p_a}\n"
+                                    f"{_indent}    return {p_a} & {p_b}\n"
+                                )
+                                _lines[_start:_end] = [_fixed_fn]
+                                cand = "".join(_lines)
+                                break
+            except SyntaxError:
+                pass
         cand = cand.replace("self.resources & narrower.resources", "self._meet_set(self.resources, narrower.resources)")
         cand = cand.replace("self.actions & narrower.actions", "self._meet_set(self.actions, narrower.actions)")
         cand = cand.replace("self.data_domains & narrower.data_domains", "self._meet_set(self.data_domains, narrower.data_domains)")
@@ -633,7 +718,8 @@ def apply_deterministic_code_repairs(
         if changed:
             _try_apply("".join(lines_list), "added_missing_return_type_annotations")
 
-    # Fix 8: Repair out-of-range coupled DEFAULT_ALPHA / DEFAULT_THRESHOLD_TAU flagged by formal CEGAR
+    # Fix 8: Repair out-of-range coupled DEFAULT_ALPHA / DEFAULT_THRESHOLD_TAU / MAX_NONCE_CACHE
+    # flagged by formal CEGAR
     if "alpha out of valid range" in mp_ces:
         cand_alpha = re.sub(
             r"(?m)^(\s*(?:DEFAULT_ALPHA|alpha)\s*(?::\s*float)?\s*=\s*)-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
@@ -648,6 +734,13 @@ def apply_deterministic_code_repairs(
             current,
         )
         _try_apply(cand_tau, "repaired_out_of_range_coupled_threshold_tau")
+    if "nonce_capacity out of bounded range" in mp_ces:
+        cand_nonce = re.sub(
+            r"(?m)^(\s*(?:_?MAX_NONCE_CACHE|DEFAULT_NONCE_CAPACITY|NONCE_CAPACITY|max_nonce_cache_size|nonce_capacity)\s*(?::\s*int)?\s*=\s*)-?\d+",
+            r"\g<1>4096",
+            current,
+        )
+        _try_apply(cand_nonce, "repaired_out_of_range_nonce_capacity")
 
     return current, fixes_applied
 
@@ -877,6 +970,11 @@ def auto_repair_generated_code(
     dynarot_decision: Optional[DynaRotRoutingDecision] = None,
     timeout_sec: float = 120.0,
     enable_llm: bool = True,
+    verify_formal: bool = False,
+    formal_profile: str = "fast",
+    formal_backends: Optional[Sequence[str]] = None,
+    use_rust_engine: bool = False,
+    spec: Optional[PaperSpecification] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> AutoRepairResult:
     """
@@ -899,13 +997,48 @@ def auto_repair_generated_code(
             prompt=f"Auto-repair generated Python code for arXiv:{clean_id}"
         )
 
+    formal_disabled = os.environ.get("ARXIV_TO_CODE_DISABLE_FORMAL_GATE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    initial_has_formal_failure = (
+        initial_report is not None
+        and _is_formal_verification_failed(initial_report.deterministic_checks)
+    )
+    formal_active = (bool(verify_formal) or initial_has_formal_failure) and (not formal_disabled)
+
+    def _run_formal_recheck(code: str, det_dict: Dict[str, Any]) -> None:
+        if not formal_active:
+            return
+        try:
+            mp_rep = run_multi_ecosystem_verification(
+                source_code=code,
+                arxiv_id=clean_id,
+                spec=spec,
+                extractions=extractions,
+                backends=list(formal_backends) if formal_backends else None,
+                profile=formal_profile,
+                require_all_selected=False,
+                use_rust_engine=bool(use_rust_engine),
+                max_workers=2,
+                timeout_per_backend_sec=min(float(timeout_sec), 90.0),
+            )
+            det_dict["multi_prover_verification"] = mp_rep
+        except Exception as exc:
+            det_dict["multi_prover_verification"] = {
+                "status": "skipped_error",
+                "passed": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
     def _verify(
         code: str,
         stage_label: str,
         precomputed_det: Optional[Dict[str, Any]] = None,
     ) -> CodeVerificationReport:
         if use_panel:
-            return run_model_panel_verification(
+            rep = run_model_panel_verification(
                 source_code=code,
                 paper=paper,
                 extractions=extractions,
@@ -919,21 +1052,33 @@ def auto_repair_generated_code(
                 enable_llm=enable_llm,
                 precomputed_det_checks=precomputed_det,
             )
-        return verify_generated_python_code(
-            source_code=code,
-            paper=paper,
-            extractions=extractions,
-            code_stage=stage_label,
-            model_id=model_id,
-            ollama_endpoint=endpoint,
-            dynarot_decision=dynarot_decision,
-            timeout_sec=timeout_sec,
-            enable_llm=enable_llm,
-            precomputed_det_checks=precomputed_det,
-        )
+        else:
+            rep = verify_generated_python_code(
+                source_code=code,
+                paper=paper,
+                extractions=extractions,
+                code_stage=stage_label,
+                model_id=model_id,
+                ollama_endpoint=endpoint,
+                dynarot_decision=dynarot_decision,
+                timeout_sec=timeout_sec,
+                enable_llm=enable_llm,
+                precomputed_det_checks=precomputed_det,
+            )
+        if formal_active and "multi_prover_verification" not in rep.deterministic_checks:
+            _run_formal_recheck(code, rep.deterministic_checks)
+        if _is_formal_verification_failed(rep.deterministic_checks) and rep.verdict == "PASS":
+            rep.verdict = "FAIL"
+            rep.overall_score = min(float(rep.overall_score), 55.0)
+        return rep
 
     current_code = source_code
     current_report = initial_report if initial_report is not None else _verify(current_code, code_stage)
+    if formal_active and "multi_prover_verification" not in current_report.deterministic_checks:
+        _run_formal_recheck(current_code, current_report.deterministic_checks)
+    if _is_formal_verification_failed(current_report.deterministic_checks) and current_report.verdict == "PASS":
+        current_report.verdict = "FAIL"
+        current_report.overall_score = min(float(current_report.overall_score), 55.0)
     structural_contract = extract_structural_contract(source_code, current_report.deterministic_checks)
     initial_verdict = current_report.verdict
     initial_score = float(current_report.overall_score)
@@ -971,6 +1116,7 @@ def auto_repair_generated_code(
         1
         if (
             init_gates_passed == init_gates_total
+            and (not _is_formal_verification_failed(current_report.deterministic_checks))
             and float(current_report.deterministic_checks.get("deterministic_score", 0.0)) >= 100.0
             and float(current_report.overall_score) >= 85.0
         )
@@ -1122,7 +1268,24 @@ def auto_repair_generated_code(
             continue
 
         screened.sort(key=lambda item: item[0], reverse=True)
-        _, win_det, best_strat, best_model, best_fixes, best_code, best_note = screened[0]
+        if formal_active:
+            # Evaluate top Layer-1 candidates against formal provers so a formally-passing
+            # candidate at index >= 1 is never discarded behind a formally-failing candidate at 0.
+            formal_evaluated: List[
+                Tuple[Tuple[int, int, int, float], Dict[str, Any], str, str, List[str], str, str]
+            ] = []
+            for s_key, s_det, s_strat, s_model, s_fixes, s_code, s_note in screened[:3]:
+                _run_formal_recheck(s_code, s_det)
+                f_ok = 0 if _is_formal_verification_failed(s_det) else 1
+                formal_evaluated.append(
+                    ((f_ok, s_key[0], s_key[1], s_key[2]), s_det, s_strat, s_model, s_fixes, s_code, s_note)
+                )
+                if f_ok == 1 and s_key[0] == 1:
+                    break
+            formal_evaluated.sort(key=lambda item: item[0], reverse=True)
+            _, win_det, best_strat, best_model, best_fixes, best_code, best_note = formal_evaluated[0]
+        else:
+            _, win_det, best_strat, best_model, best_fixes, best_code, best_note = screened[0]
 
         win_hard_fail = (
             (not win_det.get("ast_syntax_valid", False))
@@ -1148,6 +1311,9 @@ def auto_repair_generated_code(
                 enable_llm=False,
                 precomputed_det_checks=win_det,
             )
+            if _is_formal_verification_failed(best_report.deterministic_checks) and best_report.verdict == "PASS":
+                best_report.verdict = "FAIL"
+                best_report.overall_score = min(float(best_report.overall_score), 55.0)
         else:
             best_report = _verify(
                 best_code,

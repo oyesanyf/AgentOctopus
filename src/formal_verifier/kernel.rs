@@ -1,90 +1,29 @@
 #![forbid(unsafe_code)]
-//! Verified, `#![forbid(unsafe_code)]` Rust defense kernel implementing:
+//! Verified, `#![forbid(unsafe_code)]` Rust defense kernel delegating directly to
+//! `crate::formal_verifier::verified_core` (the exact production decision code checked by
+//! Kani CBMC, Verus SMT, and Charon + Aeneas -> Lean 4):
 //! - Asymmetric meet-semilattice delegation narrowing (`DimMask64`, `ScopeMask64`)
+//! - 6D monotonic delegation budget & 6-gate APC admissibility (`check_and_advance_budget_6d`, `evaluate_apc_six_gates`)
+//! - Multi-hop delegation chain depth + intersection (`validate_chain_depth_and_intersection`)
+//! - Split-conformal p-value & `Persist-m` streak checking (`conformal_p_value_micro`, `persist_streak_step`)
 //! - Bounded-capacity anti-replay nonce ledger (`BoundedNonceStore`)
 //! - Overflow-free fixed-point risk accumulation (`saturating_risk_add`)
 //! - Two-point taint lattice non-declassification (`combine_taint`, `propagate_taint`)
 //! - Constant-time byte-slice equality (`constant_time_eq`, HACL*/Low* mask discipline)
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DimMask64 {
-    Wildcard,
-    Bits(u64),
-}
+pub use super::verified_core::{
+    allows_dim, check_and_advance_budget_6d, check_egress_policy, combine_taint,
+    conformal_p_value_micro, constant_time_eq_bytes, evaluate_apc_six_gates,
+    evaluate_apc_six_gates_bool, meet_dim, meet_scope, persist_streak_step,
+    persist_streak_triggered, propagate_taint, saturating_risk_add, scope_allows,
+    validate_chain_depth_and_intersection, ApcGateFailure, ApcGateInputs, BudgetDelta6D,
+    BudgetErrorCode, BudgetLimits6D, BudgetUsage6D, DelegationChainError, DimMask64, ScopeMask64,
+};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ScopeMask64 {
-    pub resources: DimMask64,
-    pub actions: DimMask64,
-    pub domains: DimMask64,
-    pub prohibitions: u64,
-    pub sequences: u64,
-}
-
+/// Constant-time byte-slice comparison delegating directly to `verified_core::constant_time_eq_bytes`.
 #[inline]
-pub fn allows_dim(mask: DimMask64, bit: u32) -> bool {
-    if bit >= 64 {
-        return false;
-    }
-    match mask {
-        DimMask64::Wildcard => true,
-        DimMask64::Bits(b) => ((b >> bit) & 1u64) == 1u64,
-    }
-}
-
-#[inline]
-pub fn meet_dim(a: DimMask64, b: DimMask64) -> DimMask64 {
-    match (a, b) {
-        (DimMask64::Wildcard, y) => y,
-        (DimMask64::Bits(x), DimMask64::Wildcard) => DimMask64::Bits(x),
-        (DimMask64::Bits(x), DimMask64::Bits(y)) => DimMask64::Bits(x & y),
-    }
-}
-
-#[inline]
-pub fn scope_allows(s: ScopeMask64, r_bit: u32, a_bit: u32, d_bit: u32) -> bool {
-    allows_dim(s.resources, r_bit) && allows_dim(s.actions, a_bit) && allows_dim(s.domains, d_bit)
-}
-
-#[inline]
-pub fn meet_scope(parent: ScopeMask64, child: ScopeMask64) -> ScopeMask64 {
-    ScopeMask64 {
-        resources: meet_dim(parent.resources, child.resources),
-        actions: meet_dim(parent.actions, child.actions),
-        domains: meet_dim(parent.domains, child.domains),
-        prohibitions: parent.prohibitions | child.prohibitions,
-        sequences: parent.sequences | child.sequences,
-    }
-}
-
-#[inline]
-pub fn saturating_risk_add(cur_micro: u32, delta_micro: u32) -> u32 {
-    let cur = cur_micro.min(1_000_000);
-    let delta = delta_micro.min(1_000_000);
-    cur.saturating_add(delta).min(1_000_000)
-}
-
-#[inline]
-pub fn combine_taint(a: bool, b: bool) -> bool {
-    a || b
-}
-
-#[inline]
-pub fn propagate_taint(tainted: bool, authorized_declassify: bool) -> bool {
-    tainted && !authorized_declassify
-}
-
-/// Constant-time byte-slice comparison using XOR accumulator (HACL*/Low* discipline).
-/// Length mismatch returns `false` without leaking prefix byte matches.
 pub fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
-    if expected.len() != actual.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in expected.iter().zip(actual.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    constant_time_eq_bytes(expected, actual)
 }
 
 /// Bounded-capacity anti-replay nonce store preserving history and rejecting replays/overflow.
@@ -271,6 +210,139 @@ pub fn run_kernel_conformance_suite(nonce_capacity: usize) -> KernelConformanceR
         || constant_time_eq(b"seal-v1", b"seal")
     {
         failures.push("constant_time_eq invariant failed".to_string());
+    }
+
+    // 5. Verified production core: APC 6-gate exhaustive 64-case truth table
+    for mask in 0u8..64u8 {
+        cases += 1;
+        let inp = ApcGateInputs {
+            c1_identity_ok: (mask & 1) != 0,
+            c2_scope_comp_budget_ok: (mask & 2) != 0,
+            c3_context_ok: (mask & 4) != 0,
+            c4_approval_ok: (mask & 8) != 0,
+            c5_evidence_ok: (mask & 16) != 0,
+            c6_intent_ok: (mask & 32) != 0,
+        };
+        let expected = mask == 63;
+        if evaluate_apc_six_gates(inp).is_ok() != expected
+            || evaluate_apc_six_gates_bool(inp) != expected
+        {
+            failures.push(format!("evaluate_apc_six_gates failed for bitmask {mask}"));
+        }
+    }
+
+    // 6. Verified production core: 6D monotonic delegation budget & overflow rejection
+    let lim = BudgetLimits6D {
+        max_blast_radius: 10,
+        max_irreversible_actions: 2,
+        max_delegation_depth: 3,
+        max_sensitivity_tier: 3,
+        allow_cross_domain: false,
+        max_cumulative_cost_micro: 5_000_000,
+    };
+    let cur = BudgetUsage6D {
+        cumulative_blast_radius: 4,
+        cumulative_irreversible: 1,
+        current_delegation_depth: 1,
+        peak_sensitivity: 2,
+        cross_domain_used: false,
+        cumulative_cost_micro: 2_000_000,
+    };
+    cases += 1;
+    match check_and_advance_budget_6d(
+        lim,
+        cur,
+        BudgetDelta6D {
+            blast_delta: 3,
+            is_irreversible: true,
+            delegation_depth: 2,
+            sensitivity_tier: 3,
+            is_cross_domain: false,
+            cost_delta_micro: 1_500_000,
+        },
+    ) {
+        Ok(nxt) => {
+            if nxt.cumulative_blast_radius != 7
+                || nxt.cumulative_irreversible != 2
+                || nxt.peak_sensitivity != 3
+                || nxt.cumulative_cost_micro != 3_500_000
+            {
+                failures.push("check_and_advance_budget_6d valid advance mismatch".to_string());
+            }
+        }
+        Err(e) => failures.push(format!(
+            "check_and_advance_budget_6d unexpectedly rejected: {e:?}"
+        )),
+    }
+    cases += 1;
+    if check_and_advance_budget_6d(
+        lim,
+        cur,
+        BudgetDelta6D {
+            blast_delta: u64::MAX,
+            is_irreversible: false,
+            delegation_depth: 1,
+            sensitivity_tier: 1,
+            is_cross_domain: false,
+            cost_delta_micro: 0,
+        },
+    ) != Err(BudgetErrorCode::BlastRadiusExceeded)
+    {
+        failures.push(
+            "check_and_advance_budget_6d failed to reject u64::MAX blast overflow".to_string(),
+        );
+    }
+    cases += 1;
+    if check_and_advance_budget_6d(
+        lim,
+        cur,
+        BudgetDelta6D {
+            blast_delta: 1,
+            is_irreversible: false,
+            delegation_depth: 1,
+            sensitivity_tier: 1,
+            is_cross_domain: true,
+            cost_delta_micro: 0,
+        },
+    ) != Err(BudgetErrorCode::CrossDomainForbidden)
+    {
+        failures.push(
+            "check_and_advance_budget_6d failed to reject forbidden cross-domain".to_string(),
+        );
+    }
+
+    // 7. Verified production core: delegation chain depth & intersection + conformal p-value + Persist-3
+    cases += 1;
+    if validate_chain_depth_and_intersection(2, 0b111, &[0b011, 0b010], 0b110, 0b010).is_err() {
+        failures.push("validate_chain_depth_and_intersection rejected valid chain".to_string());
+    }
+    cases += 1;
+    if validate_chain_depth_and_intersection(2, 0b001, &[0b111], 0b111, 0b010)
+        != Err(DelegationChainError::OriginatorLacksCapability)
+    {
+        failures.push(
+            "validate_chain_depth_and_intersection failed to block privilege laundering"
+                .to_string(),
+        );
+    }
+    for &(cnt, n_cal) in &[(0u32, 10u32), (5, 10), (10, 10), (99, 10), (0, 0)] {
+        cases += 1;
+        let p = conformal_p_value_micro(cnt, n_cal);
+        let lo = (1_000_000u64 / ((n_cal as u64) + 1)) as u32;
+        if p < lo || p > 1_000_000 {
+            failures.push(format!(
+                "conformal_p_value_micro({cnt}, {n_cal}) = {p} out of [{lo}, 1000000]"
+            ));
+        }
+    }
+    cases += 1;
+    if persist_streak_step(false, 5, 2, 3) != (false, 0)
+        || persist_streak_step(true, 3, 2, 3) != (true, 3)
+        || persist_streak_triggered(50_000, 100_000, 2, 3) != (true, 3)
+        || check_egress_policy(true, true, true, false, 100, 1000)
+        || check_egress_policy(true, true, false, true, 100, 1000)
+    {
+        failures.push("persist_streak or check_egress_policy invariant failed".to_string());
     }
 
     KernelConformanceReport {

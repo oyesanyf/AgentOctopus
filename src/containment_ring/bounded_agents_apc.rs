@@ -59,16 +59,9 @@ fn compute_hmac_sha256_hex(key: &[u8], payload: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
-/// Constant-time string comparison using bitwise XOR accumulation.
+/// Constant-time string comparison delegating directly to the formally verified production core.
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::formal_verifier::verified_core::constant_time_eq_bytes(a.as_bytes(), b.as_bytes())
 }
 
 /// Action classification categories for composition checking (Paper §4.3).
@@ -309,38 +302,96 @@ impl BudgetState {
         is_cross_domain: bool,
         cost_delta: f64,
     ) -> Result<(), String> {
-        let next_blast = self.cumulative_blast_radius.saturating_add(blast_delta);
-        if next_blast > spec.max_blast_radius {
-            return Err(format!(
-                "C2_BUDGET_BLAST_RADIUS_EXCEEDED: {} > {}",
-                next_blast, spec.max_blast_radius
-            ));
-        }
-        let next_irrev = self.cumulative_irreversible + usize::from(is_irreversible);
-        if next_irrev > spec.max_irreversible_actions {
-            return Err(format!(
-                "C2_BUDGET_IRREVERSIBLE_EXCEEDED: {} > {}",
-                next_irrev, spec.max_irreversible_actions
-            ));
-        }
-        if delegation_depth > spec.max_delegation_depth {
-            return Err(format!(
-                "C2_BUDGET_DEPTH_EXCEEDED: {} > {}",
-                delegation_depth, spec.max_delegation_depth
-            ));
-        }
-        let next_sens = self.peak_sensitivity.max(sensitivity_tier);
-        if next_sens > spec.max_sensitivity_tier {
-            return Err(format!(
-                "C2_BUDGET_SENSITIVITY_EXCEEDED: {} > {}",
-                next_sens, spec.max_sensitivity_tier
-            ));
-        }
-        let next_cross = self.cross_domain_used || is_cross_domain;
-        if next_cross && !spec.allow_cross_domain {
-            return Err("C2_BUDGET_CROSS_DOMAIN_FORBIDDEN".to_string());
-        }
+        use crate::formal_verifier::verified_core::{
+            check_and_advance_budget_6d, BudgetDelta6D, BudgetErrorCode, BudgetLimits6D,
+            BudgetUsage6D,
+        };
+
         let next_cost = self.cumulative_cost + cost_delta;
+        if !cost_delta.is_finite() || cost_delta < 0.0 || !next_cost.is_finite() {
+            return Err(format!(
+                "C2_BUDGET_COST_EXCEEDED: {:.4} > {:.4}",
+                next_cost, spec.max_cumulative_cost
+            ));
+        }
+        let max_cost_micro = if spec.max_cumulative_cost.is_infinite()
+            && spec.max_cumulative_cost.is_sign_positive()
+        {
+            u64::MAX
+        } else if spec.max_cumulative_cost.is_finite() && spec.max_cumulative_cost >= 0.0 {
+            (spec.max_cumulative_cost * 1_000_000.0).ceil() as u64
+        } else {
+            0
+        };
+        let cur_cost_micro = (self.cumulative_cost.max(0.0) * 1_000_000.0).floor() as u64;
+        let delta_cost_micro = (cost_delta * 1_000_000.0).floor() as u64;
+
+        let limits = BudgetLimits6D {
+            max_blast_radius: spec.max_blast_radius as u64,
+            max_irreversible_actions: spec.max_irreversible_actions as u64,
+            max_delegation_depth: spec.max_delegation_depth as u64,
+            max_sensitivity_tier: spec.max_sensitivity_tier,
+            allow_cross_domain: spec.allow_cross_domain,
+            max_cumulative_cost_micro: max_cost_micro,
+        };
+        let cur_usage = BudgetUsage6D {
+            cumulative_blast_radius: self.cumulative_blast_radius as u64,
+            cumulative_irreversible: self.cumulative_irreversible as u64,
+            current_delegation_depth: self.current_delegation_depth as u64,
+            peak_sensitivity: self.peak_sensitivity,
+            cross_domain_used: self.cross_domain_used,
+            cumulative_cost_micro: cur_cost_micro,
+        };
+        let delta = BudgetDelta6D {
+            blast_delta: blast_delta as u64,
+            is_irreversible,
+            delegation_depth: delegation_depth as u64,
+            sensitivity_tier,
+            is_cross_domain,
+            cost_delta_micro: delta_cost_micro,
+        };
+
+        let next_usage = match check_and_advance_budget_6d(limits, cur_usage, delta) {
+            Ok(nxt) => nxt,
+            Err(BudgetErrorCode::BlastRadiusExceeded) => {
+                return Err(format!(
+                    "C2_BUDGET_BLAST_RADIUS_EXCEEDED: {} > {}",
+                    self.cumulative_blast_radius.saturating_add(blast_delta),
+                    spec.max_blast_radius
+                ));
+            }
+            Err(BudgetErrorCode::IrreversibleExceeded) => {
+                return Err(format!(
+                    "C2_BUDGET_IRREVERSIBLE_EXCEEDED: {} > {}",
+                    self.cumulative_irreversible
+                        .saturating_add(usize::from(is_irreversible)),
+                    spec.max_irreversible_actions
+                ));
+            }
+            Err(BudgetErrorCode::DepthExceeded) => {
+                return Err(format!(
+                    "C2_BUDGET_DEPTH_EXCEEDED: {} > {}",
+                    delegation_depth, spec.max_delegation_depth
+                ));
+            }
+            Err(BudgetErrorCode::SensitivityExceeded) => {
+                return Err(format!(
+                    "C2_BUDGET_SENSITIVITY_EXCEEDED: {} > {}",
+                    self.peak_sensitivity.max(sensitivity_tier),
+                    spec.max_sensitivity_tier
+                ));
+            }
+            Err(BudgetErrorCode::CrossDomainForbidden) => {
+                return Err("C2_BUDGET_CROSS_DOMAIN_FORBIDDEN".to_string());
+            }
+            Err(BudgetErrorCode::CostExceeded) => {
+                return Err(format!(
+                    "C2_BUDGET_COST_EXCEEDED: {:.4} > {:.4}",
+                    next_cost, spec.max_cumulative_cost
+                ));
+            }
+        };
+        // Guard sub-micro float edge cases identically to original floating-point bound
         if next_cost > spec.max_cumulative_cost {
             return Err(format!(
                 "C2_BUDGET_COST_EXCEEDED: {:.4} > {:.4}",
@@ -348,11 +399,11 @@ impl BudgetState {
             ));
         }
 
-        self.cumulative_blast_radius = next_blast;
-        self.cumulative_irreversible = next_irrev;
-        self.current_delegation_depth = self.current_delegation_depth.max(delegation_depth);
-        self.peak_sensitivity = next_sens;
-        self.cross_domain_used = next_cross;
+        self.cumulative_blast_radius = next_usage.cumulative_blast_radius as usize;
+        self.cumulative_irreversible = next_usage.cumulative_irreversible as usize;
+        self.current_delegation_depth = next_usage.current_delegation_depth as usize;
+        self.peak_sensitivity = next_usage.peak_sensitivity;
+        self.cross_domain_used = next_usage.cross_domain_used;
         self.cumulative_cost = next_cost;
         Ok(())
     }
@@ -1194,6 +1245,30 @@ impl ApcPolicyDecisionPoint {
         };
         satisfied.push("C5_EVIDENCE".to_string());
 
+        // Final formally verified 6-gate conjunctive admissibility check (zero score override)
+        let six_gate_ok = crate::formal_verifier::verified_core::evaluate_apc_six_gates(
+            crate::formal_verifier::verified_core::ApcGateInputs {
+                c1_identity_ok: satisfied.iter().any(|s| s == "C1_IDENTITY"),
+                c2_scope_comp_budget_ok: satisfied
+                    .iter()
+                    .any(|s| s == "C2_SCOPE_COMPOSITION_BUDGET"),
+                c3_context_ok: satisfied.iter().any(|s| s == "C3_CONTEXT"),
+                c4_approval_ok: satisfied.iter().any(|s| s == "C4_APPROVAL"),
+                c5_evidence_ok: satisfied.iter().any(|s| s == "C5_EVIDENCE"),
+                c6_intent_ok: satisfied.iter().any(|s| s == "C6_INTENT"),
+            },
+        )
+        .is_ok();
+        if !six_gate_ok {
+            return self.deny(
+                envelope,
+                req,
+                satisfied,
+                "APC_CONJUNCTION_INVARIANT",
+                "Verified core 6-gate conjunction check failed",
+            );
+        }
+
         self.composition_checker.commit_event(candidate_event);
 
         ApcDecision {
@@ -1537,5 +1612,35 @@ mod tests {
         assert!(policies.contains("arxiv-2608-15888-apc-c1-c3-envelope-seal-and-context"));
         assert!(policies.contains("arxiv-2608-15888-apc-c2-pairwise-and-ktuple-exfiltration-guard"));
         assert!(policies.contains("arxiv-2608-15888-apc-c4-c5-c6-approval-evidence-intent"));
+    }
+
+    #[test]
+    fn test_budget_6d_unbounded_infinity_and_submicro_boundary_non_limiting() {
+        // 1. f64::INFINITY cost budget must remain unbounded (non-limiting)
+        let inf_spec = DelegationBudgetSpec {
+            max_cumulative_cost: f64::INFINITY,
+            ..DelegationBudgetSpec::default()
+        };
+        let mut st_inf = BudgetState::default();
+        assert!(st_inf
+            .check_and_record(&inf_spec, 1, false, 1, 1, false, 123.45)
+            .is_ok());
+
+        // 2. Exact boundary sum where naive .round() on both addends would falsely exceed max
+        let tight_spec = DelegationBudgetSpec {
+            max_cumulative_cost: 0.999_999_1,
+            ..DelegationBudgetSpec::default()
+        };
+        let mut st_tight = BudgetState {
+            cumulative_cost: 0.499_999_5,
+            ..BudgetState::default()
+        };
+        assert!(st_tight
+            .check_and_record(&tight_spec, 1, false, 1, 1, false, 0.499_999_6)
+            .is_ok());
+        // True excess must still be rejected fail-closed
+        assert!(st_tight
+            .check_and_record(&tight_spec, 1, false, 1, 1, false, 0.000_001)
+            .is_err());
     }
 }

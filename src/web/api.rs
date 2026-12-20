@@ -139,6 +139,8 @@ pub struct WebState {
     pub egress_budget_override:
         Option<Arc<crate::security::persistence_watchdog::MultiDayEgressBudgetTracker>>,
     pub listen_socket_watchdog: Arc<crate::security::active_sockets::ListenSocketWatchdog>,
+    pub file_lineage: Arc<crate::security::file_lineage::FileLineageTracker>,
+    pub os_event_orchestrator: Arc<crate::security::os_event_orchestrator::OsEventOrchestrator>,
     pub counter_swarm: Arc<crate::swarm::counter_swarm::DefensiveCounterSwarm>,
     pub abibo_evolution_archive:
         Arc<tokio::sync::RwLock<Option<Arc<crate::security::abibo_evolution::AbiboSqliteArchive>>>>,
@@ -149,6 +151,10 @@ pub struct WebState {
     pub recursive_defense:
         Arc<std::sync::Mutex<crate::security::recursive_self_defense::RecursiveSelfDefenseEngine>>,
     pub dwm_last_report: Arc<tokio::sync::RwLock<Option<crate::security::dwm_analyzer::DwmReport>>>,
+    pub formal_attestation: Arc<crate::security::formal_attestation::FormalGateAttestation>,
+    pub proof_promotion_gate: Arc<crate::security::proof_gated_promotion::ProofGatedPromotion>,
+    pub stride_loop: Arc<crate::security::stride_formal_loop::StrideFormalLoopEngine>,
+    pub arxiv_continuous: Arc<crate::security::arxiv_continuous::ArxivContinuousEngine>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -200,7 +206,7 @@ impl Default for WebState {
         let policy_fingerprint = "cedar_v4_13_octopus_v1";
         let logs_dir = std::path::PathBuf::from("logs");
         let _ = std::fs::create_dir_all(&logs_dir);
-        let audit_log = Arc::new(SecurityAuditLog::with_disk_persistence(
+        let audit_log = Arc::new(SecurityAuditLog::with_disk_persistence_or_rotate_legacy(
             logs_dir.join("audit.log"),
         ));
         let durable_temporal_path = logs_dir.join("temporal_events.jsonl");
@@ -327,29 +333,69 @@ impl Default for WebState {
             Arc::clone(&arm_rings),
         ));
 
+        let exe_path = std::env::current_exe().ok();
+        let formal_root =
+            crate::security::formal_verification_signals::resolve_formal_root_with_exe(
+                &workspace_root,
+                exe_path.as_deref(),
+            );
+        let formal_attestation = Arc::new(
+            crate::security::formal_attestation::FormalGateAttestation::new_from_initial_verify(
+                &formal_root,
+            ),
+        );
+        let proof_promotion_gate = Arc::new(
+            crate::security::proof_gated_promotion::ProofGatedPromotion::with_formal_attestation(
+                Arc::clone(&formal_attestation),
+            )
+            .with_workspace_root(workspace_root.clone())
+            .with_audit_log(Arc::clone(&audit_log)),
+        );
+        gateway
+            .engine()
+            .set_promotion_gate(Arc::clone(&proof_promotion_gate));
+
         let evolution_arm = Arc::new(
-            crate::security::evolution::EvolutionaryOptimizerArm::with_registry(&arm_rings),
+            crate::security::evolution::EvolutionaryOptimizerArm::with_registry_and_promotion_gate(
+                &arm_rings,
+                workspace_root.clone(),
+                Arc::clone(&proof_promotion_gate),
+            ),
         );
 
-        let dream_rsi_arm =
-            Arc::new(crate::security::dream_rsi::DreamRsiOptimizerArm::with_registry(&arm_rings));
+        let dream_rsi_arm = Arc::new(
+            crate::security::dream_rsi::DreamRsiOptimizerArm::with_registry_and_promotion_gate(
+                &arm_rings,
+                workspace_root.clone(),
+                Arc::clone(&proof_promotion_gate),
+            ),
+        );
 
         let harness2_arm = Arc::new(
             crate::security::harness2::RecursiveHarnessOptimizerArm::with_registry(&arm_rings),
         );
 
-        let cage_engine = Arc::new(CageGovernanceEngine::with_default_policy(
+        let cage_substrate = Arc::new(
+            crate::security::cage_substrate::CageSubstrateState::default()
+                .with_formal_attestation(Arc::clone(&formal_attestation)),
+        );
+        let cage_engine = Arc::new(CageGovernanceEngine::with_default_policy_ed25519(
             Arc::clone(&audit_log),
-            &secret_seed,
+            (*cage_substrate.signing_key).clone(),
+            cage_substrate.ed25519_kid.clone(),
+            Some(&secret_seed),
+            Some(Arc::clone(&formal_attestation)),
+            Some(Arc::clone(&proof_promotion_gate)),
+            None,
         ));
-        let cage_substrate =
-            Arc::new(crate::security::cage_substrate::CageSubstrateState::default());
+        arm_rings.attach_cage_engine_sync(Arc::clone(&cage_engine));
 
         let agentmesh_killswitch = Arc::new(crate::core::circuit_breaker::KillSwitch::new());
         let agentmesh_engine = Arc::new(
-            crate::security::agentmesh::AgentMeshEngine::new_unstarted(
+            crate::security::agentmesh::AgentMeshEngine::new_unstarted_with_cage_engine(
                 crate::security::agentmesh::AgentMeshConfig::default(),
                 agentmesh_killswitch,
+                Arc::clone(&cage_engine),
             )
             .expect("Failed to initialize AgentMeshEngine"),
         );
@@ -368,14 +414,81 @@ impl Default for WebState {
             Arc::new(crate::security::persistence_watchdog::PersistenceWatchdog::default());
         let listen_socket_watchdog =
             Arc::new(crate::security::active_sockets::ListenSocketWatchdog::default());
+        let file_lineage = Arc::new(crate::security::file_lineage::FileLineageTracker::default());
+        crate::security::siquery::wire_default_lineage_hooks(
+            Arc::clone(&file_lineage),
+            Arc::clone(&dlp_lineage),
+            Arc::clone(&persistence_watchdog),
+        );
+        let os_event_orchestrator =
+            Arc::new(crate::security::os_event_orchestrator::OsEventOrchestrator::default());
         let counter_swarm = Arc::new(crate::swarm::counter_swarm::DefensiveCounterSwarm::new());
         let abibo_evolution_archive = Arc::new(tokio::sync::RwLock::new(None));
         let abibo_evolution_latest = Arc::new(tokio::sync::RwLock::new(None));
+        let stride_state_dir = {
+            let probe_dir = workspace_root.join("logs");
+            let writable = std::fs::create_dir_all(&probe_dir)
+                .and_then(|_| {
+                    let probe = probe_dir.join(format!(".ao_stride_probe_{}", std::process::id()));
+                    let r = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&probe);
+                    let _ = std::fs::remove_file(&probe);
+                    r
+                })
+                .is_ok();
+            if writable {
+                workspace_root.clone()
+            } else {
+                std::env::var_os("XDG_STATE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| std::path::PathBuf::from(p).join("agent-octopus"))
+                    .or_else(|| {
+                        std::env::var_os("LOCALAPPDATA")
+                            .filter(|v| !v.is_empty())
+                            .map(|p| std::path::PathBuf::from(p).join("AgentOctopus"))
+                    })
+                    .unwrap_or_else(|| std::env::temp_dir().join("agent_octopus_state"))
+            }
+        };
+        let stride_loop = Arc::new(
+            crate::security::stride_formal_loop::StrideFormalLoopEngine::new_with_promotion_gate(
+                workspace_root.clone(),
+                stride_state_dir,
+                Arc::clone(&proof_promotion_gate),
+            ),
+        );
+        let arxiv_cedar = Arc::new(
+            crate::security::cedar_arm::CedarPolicyEngine::new_with_promotion_gate(Arc::clone(
+                &proof_promotion_gate,
+            ))
+            .unwrap_or_else(|_| {
+                crate::security::cedar_arm::CedarPolicyEngine::default()
+                    .with_promotion_gate(Arc::clone(&proof_promotion_gate))
+            }),
+        );
+        let arxiv_continuous = Arc::new(
+            crate::security::arxiv_continuous::ArxivContinuousEngine::new_with_promotion_gate(
+                workspace_root.clone(),
+                Arc::clone(&proof_promotion_gate),
+            )
+            .with_cedar_engine(arxiv_cedar),
+        );
+
         let adaptive_coordinator = Arc::new(std::sync::Mutex::new(
             crate::security::adaptive_engine::AdaptiveDefenseCoordinator::empty(),
         ));
+        if let Ok(mut coord) = adaptive_coordinator.lock() {
+            coord
+                .bus_mut()
+                .attach_formal_attestation(Arc::clone(&formal_attestation));
+        }
         let recursive_defense = Arc::new(std::sync::Mutex::new(
-            crate::security::recursive_self_defense::RecursiveSelfDefenseEngine::new(),
+            crate::security::recursive_self_defense::RecursiveSelfDefenseEngine::new_with_promotion_gate(
+                Arc::clone(&proof_promotion_gate),
+            ),
         ));
         let dwm_last_report = Arc::new(tokio::sync::RwLock::new(None));
 
@@ -423,12 +536,18 @@ impl Default for WebState {
             persistence_watchdog,
             egress_budget_override: None,
             listen_socket_watchdog,
+            file_lineage,
+            os_event_orchestrator,
             counter_swarm,
             abibo_evolution_archive,
             abibo_evolution_latest,
             adaptive_coordinator,
             recursive_defense,
             dwm_last_report,
+            formal_attestation,
+            proof_promotion_gate,
+            stride_loop,
+            arxiv_continuous,
         }
     }
 }
@@ -438,6 +557,66 @@ impl WebState {
     pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
         self.osv_scanner_arm =
             Arc::new(crate::security::osv_scanner_arm::ContinuousOsvScannerArm::new(&root));
+        let exe_path = std::env::current_exe().ok();
+        let formal_root =
+            crate::security::formal_verification_signals::resolve_formal_root_with_exe(
+                &root,
+                exe_path.as_deref(),
+            );
+        let formal_attestation = Arc::new(
+            crate::security::formal_attestation::FormalGateAttestation::new_from_initial_verify(
+                &formal_root,
+            ),
+        );
+        let proof_promotion_gate = Arc::new(
+            crate::security::proof_gated_promotion::ProofGatedPromotion::with_formal_attestation(
+                Arc::clone(&formal_attestation),
+            )
+            .with_workspace_root(root.clone())
+            .with_audit_log(Arc::clone(&self.audit_log)),
+        );
+        self.gateway
+            .engine()
+            .set_promotion_gate(Arc::clone(&proof_promotion_gate));
+        self.evolution_arm = Arc::new(
+            crate::security::evolution::EvolutionaryOptimizerArm::with_registry(&self.arm_rings)
+                .with_workspace(root.clone())
+                .with_promotion_gate(Arc::clone(&proof_promotion_gate)),
+        );
+        self.dream_rsi_arm = Arc::new(
+            crate::security::dream_rsi::DreamRsiOptimizerArm::with_registry(&self.arm_rings)
+                .with_workspace(root.clone())
+                .with_promotion_gate(Arc::clone(&proof_promotion_gate)),
+        );
+        if let Ok(mut rsd) = self.recursive_defense.lock() {
+            *rsd = crate::security::recursive_self_defense::RecursiveSelfDefenseEngine::new()
+                .with_promotion_gate(Arc::clone(&proof_promotion_gate));
+        }
+        let stride_loop = Arc::new(
+            crate::security::stride_formal_loop::StrideFormalLoopEngine::new(
+                root.clone(),
+                root.clone(),
+            )
+            .with_promotion_gate(Arc::clone(&proof_promotion_gate)),
+        );
+        let arxiv_cedar = Arc::new(
+            crate::security::cedar_arm::CedarPolicyEngine::default()
+                .with_promotion_gate(Arc::clone(&proof_promotion_gate)),
+        );
+        let arxiv_continuous = Arc::new(
+            crate::security::arxiv_continuous::ArxivContinuousEngine::new(root.clone())
+                .with_promotion_gate(Arc::clone(&proof_promotion_gate))
+                .with_cedar_engine(arxiv_cedar),
+        );
+        if let Ok(mut coord) = self.adaptive_coordinator.lock() {
+            coord
+                .bus_mut()
+                .attach_formal_attestation(Arc::clone(&formal_attestation));
+        }
+        self.formal_attestation = formal_attestation;
+        self.proof_promotion_gate = proof_promotion_gate;
+        self.stride_loop = stride_loop;
+        self.arxiv_continuous = arxiv_continuous;
         self.workspace_root = root;
         self
     }
@@ -570,6 +749,21 @@ impl WebState {
             None => crate::security::persistence_watchdog::global_egress_budget_tracker(),
         }
     }
+
+    /// Builds `OsEventOrchestratorDeps` honoring `lateral_blocker_override` and `exec_guard_override`.
+    pub fn orchestrator_deps(
+        &self,
+    ) -> crate::security::os_event_orchestrator::OsEventOrchestratorDeps {
+        crate::security::os_event_orchestrator::OsEventOrchestratorDeps {
+            adaptive_coordinator: Arc::clone(&self.adaptive_coordinator),
+            allowed_domains: Arc::clone(&self.allowed_domains),
+            listen_socket_watchdog: Arc::clone(&self.listen_socket_watchdog),
+            persistence_watchdog: Arc::clone(&self.persistence_watchdog),
+            lateral_blocker: self.lateral_blocker_override.clone(),
+            exec_guard: self.exec_guard_override.clone(),
+            sentinel: Arc::clone(&self.sentinel),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,6 +799,8 @@ pub struct EvaluateCedarResponse {
 }
 
 pub fn handle_status(state: &WebState) -> String {
+    use crate::security::enforcement_posture::EnforcementTierStatus;
+
     let policy_count = state.gateway.engine().policy_count();
     let audit_count = state.audit_log.record_count();
     let is_valid = state.audit_log.verify_integrity();
@@ -617,6 +813,59 @@ pub fn handle_status(state: &WebState) -> String {
         .behavioral
         .verify_harness_integrity();
 
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let guard_readback = crate::security::guard_service::probe_guard_service_readback();
+    let is_elevated = crate::security::host_network_isolation::is_current_process_elevated();
+    let attestation_snap = state.formal_attestation.snapshot();
+
+    let job_tier = if kernel_stats.tier2_connected {
+        EnforcementTierStatus::EnforcedOs
+    } else if kernel_stats.tier1_active {
+        EnforcementTierStatus::EnforcedInProcess
+    } else {
+        EnforcementTierStatus::StandbyNeedsElevation
+    };
+    let job_objects_label = match job_tier {
+        EnforcementTierStatus::EnforcedOs => {
+            "ENFORCED_OS (Ring-0 + Job Object 64MB clamp, max_processes <= 1)"
+        }
+        EnforcementTierStatus::EnforcedInProcess => {
+            "ENFORCED_IN_PROCESS (Windows NT Job Object 64MB clamp; OsoosiDriver not attached)"
+        }
+        EnforcementTierStatus::StandbyNeedsElevation => {
+            "STANDBY_NEEDS_ELEVATION (Job Object substrate unverified)"
+        }
+    };
+
+    let appcontainer_tier = if is_elevated || guard_readback.appcontainer_loopback_ready {
+        EnforcementTierStatus::EnforcedOs
+    } else {
+        EnforcementTierStatus::StandbyNeedsElevation
+    };
+    let appcontainer_label = match appcontainer_tier {
+        EnforcementTierStatus::EnforcedOs => {
+            "ENFORCED_OS (AppContainer S-1-15-2 loopback substrate ready)"
+        }
+        _ => "STANDBY_NEEDS_ELEVATION (0 OS AppContainer loopback exemptions; install/connect octopus-guard-svc or elevate)",
+    };
+
+    let overall_os_tier = if vpatch_snapshot.tier.is_enforced_os() || kernel_stats.tier2_connected {
+        EnforcementTierStatus::EnforcedOs
+    } else if kernel_stats.tier1_active {
+        EnforcementTierStatus::EnforcedInProcess
+    } else {
+        EnforcementTierStatus::StandbyNeedsElevation
+    };
+
+    let kernel_status_str = if kernel_stats.tier2_connected {
+        "ENFORCED_OS (Ring-0 Driver Connected)"
+    } else if kernel_stats.tier1_active {
+        "ENFORCED_IN_PROCESS (Job Substrate Verified; OsoosiDriver Not Attached)"
+    } else {
+        "STANDBY_NEEDS_ELEVATION (Job Substrate Unverified; OsoosiDriver Not Attached)"
+    };
+
     let json_val = json!({
         "status": "ONLINE",
         "version": "0.1.0",
@@ -625,13 +874,26 @@ pub fn handle_status(state: &WebState) -> String {
         "audit_records": audit_count,
         "audit_chain_valid": is_valid,
         "egress_allowed": state.allowed_domains.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        "formal_attestation": attestation_snap,
         "os_isolation": {
-            "job_objects": "Active (64MB clamp, max_processes <= 1)",
-            "app_container": "Active (S-1-15-2-...) sandbox",
-            "wasmtime_fuel": "Active"
+            "overall_tier": overall_os_tier.as_label(),
+            "is_elevated": is_elevated,
+            "vpatch_wfp": vpatch_snapshot,
+            "guard_service": guard_readback,
+            "job_objects": job_objects_label,
+            "job_objects_tier": job_tier.as_label(),
+            "app_container": appcontainer_label,
+            "app_container_tier": appcontainer_tier.as_label(),
+            "wasmtime_fuel": "ENFORCED_IN_PROCESS (Wasmtime deterministic fuel & memory caps)",
+            "wasmtime_fuel_tier": EnforcementTierStatus::EnforcedInProcess.as_label(),
         },
         "tarpit_defense": {
-            "status": "Active",
+            "status": if attestation_snap.healthy {
+                "ENFORCED_IN_PROCESS"
+            } else {
+                "QUARANTINE_FAIL_CLOSED"
+            },
+            "enforcement_tier": EnforcementTierStatus::EnforcedInProcess.as_label(),
             "role": "TarpitDecoyDefense",
             "trapped_callers": tarpit_stats.trapped_callers,
             "tokens_burned": tarpit_stats.total_tokens_burned,
@@ -640,7 +902,8 @@ pub fn handle_status(state: &WebState) -> String {
             "base_delay_ms": tarpit_stats.base_delay_ms
         },
         "kernel_protection": {
-            "status": if kernel_stats.tier2_connected { "Ring-0 Active" } else { "Tier 1 Native Job Active" },
+            "status": kernel_status_str,
+            "enforcement_tier": job_tier.as_label(),
             "role": "KernelLevelSentinel",
             "tier1_job_substrate": {
                 "active": kernel_stats.tier1_active,
@@ -685,11 +948,16 @@ pub fn handle_status(state: &WebState) -> String {
             "epsilon_min": resilience.epsilon_min
         },
         "breakout_guards": {
-            "technical": "Active (Ephemeral sandbox + Docker socket guard)",
-            "operational": "Active (Dynamic STS token brokering + env leak filter)",
-            "behavioral": if harness_clean { "Aligned" } else { "Tampering Detected" },
+            "enforcement_tier": vpatch_snapshot.tier.as_label(),
+            "technical": if vpatch_snapshot.tier.is_enforced_os() {
+                "ENFORCED_OS (OS Perimeter + Ephemeral Sandbox)"
+            } else {
+                "ENFORCED_IN_PROCESS (Ephemeral Sandbox + Docker Socket Guard; 0 live OS WFP filters)"
+            },
+            "operational": "ENFORCED_IN_PROCESS (Dynamic STS token brokering + env leak filter)",
+            "behavioral": if harness_clean { "ENFORCED_IN_PROCESS (Aligned)" } else { "TAMPERING_DETECTED" },
             "tampered_files": tampered_files,
-            "data": "Active (Cross-agent memory & scratchpad isolation)"
+            "data": "ENFORCED_IN_PROCESS (Cross-agent memory & scratchpad isolation)"
         },
         "rt_asp": state.rasp_engine.status_summary()
     });
@@ -1653,34 +1921,57 @@ pub fn handle_resilience_metrics(state: &WebState) -> String {
 }
 
 pub fn handle_breakout_guards_status(state: &WebState) -> String {
+    use crate::security::enforcement_posture::EnforcementTierStatus;
+
     let (harness_clean, tampered) = state
         .breakout_coordinator
         .behavioral
         .verify_harness_integrity();
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let guard_readback = crate::security::guard_service::probe_guard_service_readback();
+    let kernel_stats = state.kernel_sentinel.stats();
+
+    let overall_tier = if vpatch_snapshot.tier.is_enforced_os() || kernel_stats.tier2_connected {
+        EnforcementTierStatus::EnforcedOs
+    } else {
+        EnforcementTierStatus::EnforcedInProcess
+    };
+
     json!({
-        "status": "ONLINE",
+        "status": overall_tier.as_label(),
+        "enforcement_tier": overall_tier.as_label(),
+        "boundary_enforcement": vpatch_snapshot,
+        "guard_service": guard_readback,
         "technical_guard": {
-            "status": "Active",
-            "ephemeral_virtualization": "Hardware-isolated (Read-only root + Copy-on-Write overlay)",
-            "socket_protection": "Unmasked Docker / containerd daemon socket blocker active",
-            "wasm_bounds": "Wasmtime fuel limit & memory grow clamps active"
+            "status": if vpatch_snapshot.tier.is_enforced_os() {
+                EnforcementTierStatus::EnforcedOs.as_label()
+            } else {
+                EnforcementTierStatus::EnforcedInProcess.as_label()
+            },
+            "os_perimeter_filter_count": vpatch_snapshot.verified_live_filter_count,
+            "guard_service_connected": guard_readback.pipe_connected,
+            "driver_attached": kernel_stats.tier2_connected,
+            "ephemeral_virtualization": "ENFORCED_IN_PROCESS (Read-only rootfs / Micro-VM fallback ladder)",
+            "socket_protection": "ENFORCED_IN_PROCESS (Docker / containerd socket blocker)",
+            "wasm_bounds": "ENFORCED_IN_PROCESS (Wasmtime fuel limit & memory grow clamps)"
         },
         "operational_guard": {
-            "status": "Active",
-            "sts_token_brokering": "Active (Minute-level TTL, cryptographic signing)",
-            "env_leak_scrubber": "Active (Scans for cloud API tokens across contexts)",
-            "ephemeral_disk_sanitizer": "Active"
+            "status": EnforcementTierStatus::EnforcedInProcess.as_label(),
+            "sts_token_brokering": "ENFORCED_IN_PROCESS (Minute-level TTL, cryptographic signing)",
+            "env_leak_scrubber": "ENFORCED_IN_PROCESS (Scans for cloud API tokens across contexts)",
+            "ephemeral_disk_sanitizer": "ENFORCED_IN_PROCESS"
         },
         "behavioral_guard": {
-            "status": if harness_clean { "Aligned" } else { "Tampering Detected" },
+            "status": if harness_clean { "ENFORCED_IN_PROCESS (Aligned)" } else { "TAMPERING_DETECTED" },
             "harness_integrity_verified": harness_clean,
             "tampered_files": tampered,
-            "network_evasion_filter": "Active (route table / DNS tunnel / hosts file clamps)"
+            "network_evasion_filter": format!("{} ({})", vpatch_snapshot.tier.as_label(), vpatch_snapshot.detail)
         },
         "data_guard": {
-            "status": "Active",
-            "cross_agent_isolation": "Role-Based Scratchpad & Message Broker Isolation Active",
-            "memory_dump_blocker": "Active (Blocks /proc, procdump, strings)"
+            "status": EnforcementTierStatus::EnforcedInProcess.as_label(),
+            "cross_agent_isolation": "ENFORCED_IN_PROCESS (Role-Based Scratchpad & Message Broker Isolation)",
+            "memory_dump_blocker": "ENFORCED_IN_PROCESS (Blocks /proc, procdump, strings)"
         }
     }).to_string()
 }
@@ -3025,7 +3316,147 @@ pub fn handle_runtime_activity_stream(state: &WebState) -> String {
         }));
     }
 
-    // Sort descending by timestamp
+    // 5. Native Siquery Live OS Event Rings & OsEventOrchestrator Reports
+    for ev in crate::security::siquery::snapshot_live_dns_events(40) {
+        let verdict = if ev.is_dga_suspect || ev.is_non_allowlisted {
+            "ALERT"
+        } else {
+            "ALLOW"
+        };
+        events.push(json!({
+            "id": format!("dns_{}", ev.osquery_id),
+            "timestamp_secs": ev.timestamp_unix.max(0) as u64,
+            "subsystem": "Siquery-DNS",
+            "osquery_id": ev.osquery_id,
+            "osquery_table": "dns_events",
+            "event_type": ev.action,
+            "actor": ev.record_type,
+            "target": format!("{} -> {}", ev.domain, ev.resolved_data),
+            "verdict": verdict,
+            "metric": format!("TTL={} | H={:.2}", ev.ttl, ev.shannon_entropy),
+            "hash_or_trace": ev.osquery_id,
+            "ghostjacking_protected": true,
+            "raw": ev
+        }));
+    }
+
+    for ev in crate::security::siquery::snapshot_live_process_events(40) {
+        let ts_secs = (ev.timestamp_ns.max(0) as u64) / 1_000_000_000;
+        events.push(json!({
+            "id": format!("proc_{}", ev.osquery_id),
+            "timestamp_secs": ts_secs,
+            "subsystem": "Siquery-Process",
+            "osquery_id": ev.osquery_id,
+            "osquery_table": "process_events",
+            "event_type": format!("Process:{}", ev.action),
+            "actor": format!("{} (pid={})", ev.name, ev.pid),
+            "target": if ev.cmdline.is_empty() { ev.path.clone() } else { ev.cmdline.clone() },
+            "verdict": "OK",
+            "metric": format!("ppid={}", ev.ppid),
+            "hash_or_trace": ev.osquery_id,
+            "ghostjacking_protected": true,
+            "raw": ev
+        }));
+    }
+
+    for ev in crate::security::siquery::snapshot_live_socket_events(40) {
+        let verdict = if ev.action == "LATERAL_BLOCKED" || !ev.alert_reason.is_empty() {
+            "BLOCKED"
+        } else {
+            "ALLOW"
+        };
+        events.push(json!({
+            "id": format!("sock_{}", ev.osquery_id),
+            "timestamp_secs": ev.timestamp_unix.max(0) as u64,
+            "subsystem": "Siquery-Socket",
+            "osquery_id": ev.osquery_id,
+            "osquery_table": "socket_events",
+            "event_type": ev.action,
+            "actor": format!("{} (pid={})", ev.process_name, ev.pid),
+            "target": format!(":{} -> {}:{}", ev.local_port, ev.remote_address, ev.remote_port),
+            "verdict": verdict,
+            "metric": format!("{} ({})", ev.direction, ev.state),
+            "hash_or_trace": ev.osquery_id,
+            "ghostjacking_protected": true,
+            "raw": ev
+        }));
+    }
+
+    for ev in crate::security::siquery::snapshot_live_file_events(40) {
+        let act_upper = ev.action.to_ascii_uppercase();
+        let verdict = if act_upper.contains("CANARY")
+            || act_upper.contains("BLOCKED")
+            || act_upper.contains("POISON")
+            || act_upper.contains("PERSISTENCE")
+        {
+            "ALERT"
+        } else {
+            "OK"
+        };
+        events.push(json!({
+            "id": format!("file_{}", ev.osquery_id),
+            "timestamp_secs": ev.time.max(0) as u64,
+            "subsystem": "Siquery-File",
+            "osquery_id": ev.osquery_id,
+            "osquery_table": "file_events",
+            "event_type": ev.action,
+            "actor": format!("{} (pid={})", ev.process_name, ev.pid),
+            "target": ev.target_path,
+            "verdict": verdict,
+            "metric": if ev.sha256.is_empty() { "no-sha256".to_string() } else { format!("sha256:{}", &ev.sha256[..12.min(ev.sha256.len())]) },
+            "hash_or_trace": ev.osquery_id,
+            "ghostjacking_protected": true,
+            "raw": ev
+        }));
+    }
+
+    let orch_status = state.os_event_orchestrator.status();
+    for rep in orch_status.recent_reports.iter().rev().take(25) {
+        let osquery_id = rep
+            .recent_watched_osquery_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("osq_orchestrator_tick_{}", rep.tick_id));
+        let osquery_table = rep
+            .watched_tables
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "collector_health".to_string());
+        let verdict = if rep.clock_regressed || !rep.degraded_collectors.is_empty() {
+            "ALERT"
+        } else if !rep.subjects_escalated.is_empty() {
+            "CONTAINED"
+        } else {
+            "OK"
+        };
+        events.push(json!({
+            "id": format!("orch_tick_{}", rep.tick_id),
+            "timestamp_secs": rep.timestamp_unix,
+            "subsystem": "OsEventOrchestrator",
+            "osquery_id": osquery_id,
+            "osquery_table": osquery_table,
+            "event_type": format!("OrchestratorTick#{}", rep.tick_id),
+            "actor": "OsEventOrchestrator",
+            "target": format!(
+                "watched={} ({} new) | proc={} sock={} dns={} file={} pers={} byovd={}",
+                rep.events_watched_this_tick,
+                rep.new_osquery_ids_watched,
+                rep.process_deltas,
+                rep.socket_deltas,
+                rep.dns_deltas,
+                rep.file_events_forwarded,
+                rep.persistence_deltas,
+                rep.byovd_hits
+            ),
+            "verdict": verdict,
+            "metric": format!("{}ms | sigs={}", rep.duration_ms, rep.signals_emitted),
+            "hash_or_trace": osquery_id,
+            "ghostjacking_protected": true,
+            "raw": rep
+        }));
+    }
+
+    // Sort descending by timestamp and bound to 200 consolidated events
     events.sort_by(|a, b| {
         let ts_b = b
             .get("timestamp_secs")
@@ -3037,10 +3468,23 @@ pub fn handle_runtime_activity_stream(state: &WebState) -> String {
             .unwrap_or(0);
         ts_b.cmp(&ts_a)
     });
+    events.truncate(200);
+
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let ghostjacking_label = if !state.formal_attestation.is_healthy() {
+        "QUARANTINE_FAIL_CLOSED"
+    } else if vpatch_snapshot.tier.is_enforced_os() {
+        "ENFORCED_OS"
+    } else {
+        "ENFORCED_IN_PROCESS"
+    };
 
     json!({
         "total_events": events.len(),
-        "ghostjacking_defense": "ACTIVE",
+        "ghostjacking_defense": ghostjacking_label,
+        "enforcement_tier": vpatch_snapshot.tier.as_label(),
+        "boundary_enforcement": vpatch_snapshot,
         "defanging_policy": "STRICT_SANITIZATION_ECHODEFANG_UNICODE_STRIP",
         "timestamp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
         "events": events
@@ -3053,6 +3497,31 @@ pub async fn handle_containment_rings(state: &WebState) -> String {
     let severed_count = arms.iter().filter(|a| a.is_severed).count();
     let active_count = total_arms - severed_count;
     let sentinel_snap = state.sentinel.snapshot().await;
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let kernel_stats = state.kernel_sentinel.stats();
+    let attestation_healthy = state.formal_attestation.is_healthy();
+    let global_ring_status = if !attestation_healthy {
+        "QUARANTINE_FAIL_CLOSED"
+    } else if vpatch_snapshot.tier.is_enforced_os() {
+        "ENFORCED_OS"
+    } else if kernel_stats.tier1_active {
+        "ENFORCED_IN_PROCESS"
+    } else {
+        "STANDBY_NEEDS_ELEVATION"
+    };
+    let mesh_ring_status = if attestation_healthy {
+        "ENFORCED_IN_PROCESS"
+    } else {
+        "QUARANTINE_FAIL_CLOSED"
+    };
+    let os_isolation_primitive = if kernel_stats.tier2_connected {
+        "ENFORCED_OS (Ring-0 + Windows NT Job Object + AppContainer)"
+    } else if kernel_stats.tier1_active {
+        "ENFORCED_IN_PROCESS (Windows NT Job Object 64MB clamp; AppContainer standby if unprivileged)"
+    } else {
+        "STANDBY_NEEDS_ELEVATION (Job Object substrate unverified)"
+    };
 
     json!({
         "error": false,
@@ -3081,7 +3550,9 @@ pub async fn handle_containment_rings(state: &WebState) -> String {
             "level_3_global": {
                 "name": "Global Containment Ring (OCR)",
                 "scope": "Host Protection & External Egress Boundary",
-                "status": "ACTIVE_ENFORCING",
+                "status": global_ring_status,
+                "enforcement_tier": vpatch_snapshot.tier.as_label(),
+                "boundary_enforcement": vpatch_snapshot,
                 "egress_allowed_domains": state.allowed_domains.read().map(|g| g.clone()).unwrap_or_default(),
                 "egress_google_invariant_enforced": true,
                 "os_kernel_job_substrate": "AgentOctopus.KernelJob",
@@ -3092,7 +3563,7 @@ pub async fn handle_containment_rings(state: &WebState) -> String {
             "level_2_mesh": {
                 "name": "Neural Mesh Security Ring (NMR)",
                 "scope": "Inter-Arm Communications & Delegation Boundary",
-                "status": "ACTIVE_ENFORCING",
+                "status": mesh_ring_status,
                 "ipc_authentication": "HMAC-SHA256 Epoch-Tagged Nonces",
                 "ambient_authority": "ZERO (Strict Principal Isolation)",
                 "lateral_movement_filter": "UntrustedDocIngest -> AccountingLedgerWrite FORBIDDEN",
@@ -3107,7 +3578,7 @@ pub async fn handle_containment_rings(state: &WebState) -> String {
                 "default_memory_clamp_mb": 64,
                 "default_step_limit": 10,
                 "crypto_epoch_key_derivation": "HMAC-SHA256(MasterSeed, EpochKey)",
-                "os_isolation_primitive": "Windows NT Job Object + AppContainer SID"
+                "os_isolation_primitive": os_isolation_primitive
             }
         },
         "sentinel_snapshot": sentinel_snap,
@@ -4502,15 +4973,36 @@ pub async fn handle_oshoosiclaw_containment_status(state: &WebState) -> String {
     .is_ok();
 
     let hidden_spawns = crate::security::hidden_process_ledger::list_hidden_spawns();
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let attestation_healthy = state.formal_attestation.is_healthy();
+    let law3_status = if attestation_healthy {
+        "ENFORCED_IN_PROCESS (Atomic Single-Use Capability Tickets)"
+    } else {
+        "QUARANTINE_FAIL_CLOSED"
+    };
+    let law5_status = if non_elevated_ok && win_gate_ok {
+        "ENFORCED_IN_PROCESS (VirtualProtect PAGE_READONLY)"
+    } else {
+        "STANDBY_NEEDS_ELEVATION"
+    };
 
     serde_json::json!({
-        "status": if harness_clean && non_elevated_ok { "ONLINE" } else { "DEGRADED" },
+        "status": if harness_clean && non_elevated_ok && attestation_healthy {
+            "ENFORCED_IN_PROCESS"
+        } else if !attestation_healthy {
+            "QUARANTINE_FAIL_CLOSED"
+        } else {
+            "DEGRADED"
+        },
+        "enforcement_tier": vpatch_snapshot.tier.as_label(),
+        "boundary_enforcement": vpatch_snapshot,
         "adapted_from": "OshoosiClaw AgentOctopus Containment Suite",
         "laws": {
             "law_1_homological_boundary": homological_report,
             "law_2_vanishing_polynomial_trace": trace_proof,
-            "law_3_dirac_delta_capability_tickets": "ACTIVE_ATOMIC_SINGLE_USE",
-            "law_5_zero_copy_immutable_page_lock": "ACTIVE_VIRTUALPROTECT_PAGE_READONLY",
+            "law_3_dirac_delta_capability_tickets": law3_status,
+            "law_5_zero_copy_immutable_page_lock": law5_status,
             "law_8_zero_mutual_information_projector": sample_projection,
         },
         "orthogonal_3layer_trust_gate": {
@@ -4914,31 +5406,117 @@ pub fn handle_cage_validate_action_with_version(
 /// Returns 200 OK on successful consumption, 409 Conflict if already consumed (replay),
 /// or 403 Forbidden if expired or tampered signature.
 pub fn handle_cage_consume_seal(state: &WebState, body: &str) -> (&'static str, String) {
-    let seal_json = match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(val) => {
-            if val.get("seal").is_some() {
-                val["seal"].to_string()
-            } else {
-                body.to_string()
-            }
-        }
-        Err(e) => {
-            return (
-                "400 Bad Request",
-                json_error_payload(
-                    "INVALID_REQUEST_PAYLOAD",
-                    &format!("Failed to parse seal payload: {}", e),
-                ),
-            );
-        }
-    };
+    if let Err(e) = serde_json::from_str::<serde_json::Value>(body) {
+        return (
+            "400 Bad Request",
+            json_error_payload(
+                "INVALID_REQUEST_PAYLOAD",
+                &format!("Failed to parse seal payload: {}", e),
+            ),
+        );
+    }
 
-    match state.cage_engine.verify_and_consume_seal_direct(&seal_json) {
+    match state.cage_engine.verify_and_consume_seal_direct(body) {
         Ok(resp) => {
             let json_body = serde_json::to_string(&resp).unwrap_or_default();
             ("200 OK", json_body)
         }
         Err(err) => cage_error_payload(&err),
+    }
+}
+
+/// Lists pending operator HITL approval holds (`GET /api/cage/approvals/pending`).
+pub fn handle_cage_approvals_pending(state: &WebState) -> (&'static str, String) {
+    let pending = state.cage_engine.hitl_queue().list_pending();
+    (
+        "200 OK",
+        serde_json::json!({
+            "pending_count": pending.len(),
+            "approvals": pending,
+        })
+        .to_string(),
+    )
+}
+
+/// Operator approves a pending HITL hold (`POST /api/cage/approvals/{id}/approve`).
+pub fn handle_cage_approval_approve(
+    state: &WebState,
+    approval_id: &str,
+    body: &str,
+) -> (&'static str, String) {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
+    let operator_id = parsed
+        .get("operator_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("operator");
+    let note = parsed
+        .get("note")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    match state
+        .cage_engine
+        .hitl_queue()
+        .approve(approval_id, operator_id, note)
+    {
+        Ok(rec) => {
+            state.audit_log.record_event(
+                "CAGE_HITL_APPROVED",
+                operator_id,
+                &format!("approval_id={} action={}", rec.approval_id, rec.action_name),
+                "ALLOW",
+            );
+            (
+                "200 OK",
+                serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        Err(err) => (
+            "409 Conflict",
+            json_error_payload("HITL_APPROVAL_FAILED", &err),
+        ),
+    }
+}
+
+/// Operator rejects a pending HITL hold (`POST /api/cage/approvals/{id}/reject`).
+pub fn handle_cage_approval_reject(
+    state: &WebState,
+    approval_id: &str,
+    body: &str,
+) -> (&'static str, String) {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
+    let operator_id = parsed
+        .get("operator_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("operator");
+    let note = parsed
+        .get("note")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    match state
+        .cage_engine
+        .hitl_queue()
+        .reject(approval_id, operator_id, note)
+    {
+        Ok(rec) => {
+            state.audit_log.record_event(
+                "CAGE_HITL_REJECTED",
+                operator_id,
+                &format!("approval_id={} action={}", rec.approval_id, rec.action_name),
+                "DENY",
+            );
+            (
+                "200 OK",
+                serde_json::to_string(&rec).unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        Err(err) => (
+            "409 Conflict",
+            json_error_payload("HITL_REJECTION_FAILED", &err),
+        ),
     }
 }
 
@@ -5288,7 +5866,7 @@ pub fn verify_control_plane_peer_pid(
     Ok(0)
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 pub struct SiqueryApiRequest {
     pub query: Option<String>,
     pub sql: Option<String>,
@@ -5344,14 +5922,19 @@ pub fn handle_siquery_query(
     };
 
     let engine = crate::security::siquery::SiqueryEngine::new();
-    match engine.execute_query_formatted(&sql, output_format) {
-        Ok(res) => {
-            let result_val: serde_json::Value =
-                if output_format == crate::security::siquery::SiqueryOutputFormat::Json {
-                    serde_json::from_str(&res).unwrap_or_else(|_| serde_json::Value::String(res))
-                } else {
-                    serde_json::Value::String(res)
-                };
+    match engine.execute_query_with_status(&sql) {
+        Ok(query_res) => {
+            let result_val: serde_json::Value = match output_format {
+                crate::security::siquery::SiqueryOutputFormat::Json => {
+                    serde_json::Value::Array(query_res.rows)
+                }
+                crate::security::siquery::SiqueryOutputFormat::Csv => {
+                    serde_json::Value::String(format_siquery_rows_csv(&query_res.rows))
+                }
+                crate::security::siquery::SiqueryOutputFormat::Pretty => {
+                    serde_json::Value::String(format_siquery_rows_pretty(&query_res.rows))
+                }
+            };
             (
                 "200 OK",
                 serde_json::json!({
@@ -5359,6 +5942,9 @@ pub fn handle_siquery_query(
                     "query": sql,
                     "format": format_str,
                     "result": result_val,
+                    "collector_statuses": query_res.collector_statuses,
+                    "degraded_collectors": query_res.degraded_collectors,
+                    "any_degraded": query_res.any_degraded,
                 })
                 .to_string(),
             )
@@ -5368,6 +5954,105 @@ pub fn handle_siquery_query(
             json_error_payload("QUERY_EXECUTION_ERROR", &e),
         ),
     }
+}
+
+fn format_siquery_rows_csv(rows: &[serde_json::Value]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let keys: Vec<String> = if let Some(first) = rows.first().and_then(|r| r.as_object()) {
+        first.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    out.push_str(&keys.join(","));
+    out.push('\n');
+    for r in rows {
+        if let Some(obj) = r.as_object() {
+            let line: Vec<String> = keys
+                .iter()
+                .map(|k| match obj.get(k) {
+                    Some(serde_json::Value::String(s)) => {
+                        format!("\"{}\"", s.replace('"', "\"\""))
+                    }
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                })
+                .collect();
+            out.push_str(&line.join(","));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn format_siquery_rows_pretty(rows: &[serde_json::Value]) -> String {
+    if rows.is_empty() {
+        return "0 rows returned.".to_string();
+    }
+    let keys: Vec<String> = if let Some(first) = rows.first().and_then(|r| r.as_object()) {
+        first.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let mut col_widths: Vec<usize> = keys.iter().map(|k| k.len().max(8)).collect();
+    for r in rows {
+        if let Some(obj) = r.as_object() {
+            for (i, k) in keys.iter().enumerate() {
+                let len = obj.get(k).map(|v| v.to_string().len()).unwrap_or(0);
+                if len > col_widths[i] {
+                    col_widths[i] = len.min(60);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let header = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| format!("{:width$}", k, width = col_widths[i]))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let sep = col_widths
+        .iter()
+        .map(|w| "-".repeat(*w))
+        .collect::<Vec<_>>()
+        .join("-+-");
+    out.push_str(&header);
+    out.push('\n');
+    out.push_str(&sep);
+    out.push('\n');
+    for r in rows {
+        if let Some(obj) = r.as_object() {
+            let row_line = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let s = obj
+                        .get(k)
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let s_trunc = if s.len() > col_widths[i] {
+                        let safe_end = col_widths[i].saturating_sub(3);
+                        let clipped: String = s.chars().take(safe_end).collect();
+                        format!("{}...", clipped)
+                    } else {
+                        s
+                    };
+                    format!("{:width$}", s_trunc, width = col_widths[i])
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            out.push_str(&row_line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!("({} rows)", rows.len()));
+    out
 }
 
 pub fn handle_siquery_tables(
@@ -5381,27 +6066,224 @@ pub fn handle_siquery_tables(
     }
 
     let tables = crate::security::siquery::SiqueryEngine::list_tables();
+    let collector_statuses = crate::security::siquery::snapshot_collector_statuses();
     (
         "200 OK",
         serde_json::json!({
             "status": "success",
             "count": tables.len(),
             "tables": tables,
+            "collector_statuses": collector_statuses,
         })
         .to_string(),
     )
 }
 
-pub fn handle_siquery_edr_status(
-    _state: &WebState,
-    _peer_addr: Option<std::net::SocketAddr>,
-    _local_port: u16,
+/// Authenticated `GET /api/siquery/collectors`: returns collector health & degraded counts.
+pub fn handle_siquery_collectors(
+    state: &WebState,
+    peer_addr: Option<std::net::SocketAddr>,
+    local_port: u16,
 ) -> (&'static str, String) {
-    let report = crate::security::siquery::get_last_siquery_telemetry();
+    if let Err(rejection) = verify_control_plane_peer_pid(state, peer_addr, local_port, None, None)
+    {
+        return rejection;
+    }
+
+    let collectors = crate::security::siquery::snapshot_collector_statuses();
+    let degraded_count = collectors
+        .iter()
+        .filter(|c| c.status == crate::security::siquery::CollectorStatus::Degraded)
+        .count();
+    let unprivileged_count = collectors
+        .iter()
+        .filter(|c| c.status == crate::security::siquery::CollectorStatus::Unprivileged)
+        .count();
+
     (
         "200 OK",
         serde_json::json!({
             "status": "success",
+            "collectors": collectors,
+            "degraded_count": degraded_count,
+            "unprivileged_count": unprivileged_count,
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `GET /api/siquery/events`: snapshots bounded OS & EDR event ring buffers.
+pub fn handle_siquery_events(
+    state: &WebState,
+    query: &str,
+    peer_addr: Option<std::net::SocketAddr>,
+    local_port: u16,
+) -> (&'static str, String) {
+    if let Err(rejection) = verify_control_plane_peer_pid(state, peer_addr, local_port, None, None)
+    {
+        return rejection;
+    }
+
+    let mut stream = "all".to_string();
+    let mut limit: usize = 100;
+    for param in query.split('&') {
+        if let Some((k, v)) = param.split_once('=') {
+            match k {
+                "stream" => {
+                    let norm = v.trim().to_ascii_lowercase();
+                    if matches!(
+                        norm.as_str(),
+                        "all" | "dns" | "process" | "socket" | "file" | "edr_threats"
+                    ) {
+                        stream = norm;
+                    }
+                }
+                "limit" => {
+                    if let Ok(parsed) = v.trim().parse::<usize>() {
+                        limit = parsed.clamp(1, 500);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let include_all = stream == "all";
+    let dns_events = if include_all || stream == "dns" {
+        crate::security::siquery::snapshot_live_dns_events(limit)
+    } else {
+        Vec::new()
+    };
+    let process_events = if include_all || stream == "process" {
+        crate::security::siquery::snapshot_live_process_events(limit)
+    } else {
+        Vec::new()
+    };
+    let socket_events = if include_all || stream == "socket" {
+        crate::security::siquery::snapshot_live_socket_events(limit)
+    } else {
+        Vec::new()
+    };
+    let file_events = if include_all || stream == "file" {
+        crate::security::siquery::snapshot_live_file_events(limit)
+    } else {
+        Vec::new()
+    };
+    let edr_threats = if include_all || stream == "edr_threats" {
+        crate::security::siquery::snapshot_live_edr_threats(limit)
+    } else {
+        Vec::new()
+    };
+
+    (
+        "200 OK",
+        serde_json::json!({
+            "status": "success",
+            "stream": stream,
+            "limit": limit,
+            "dns_events": dns_events,
+            "process_events": process_events,
+            "socket_events": socket_events,
+            "file_events": file_events,
+            "edr_threats": edr_threats,
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `GET /api/orchestrator/status`: returns `OsEventOrchestratorStatus`.
+pub fn handle_orchestrator_status(
+    state: &WebState,
+    peer_addr: Option<std::net::SocketAddr>,
+    local_port: u16,
+) -> (&'static str, String) {
+    if let Err(rejection) = verify_control_plane_peer_pid(state, peer_addr, local_port, None, None)
+    {
+        return rejection;
+    }
+
+    let status = state.os_event_orchestrator.status();
+    (
+        "200 OK",
+        serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
+/// Authenticated `POST /api/orchestrator/tick`: executes one bounded `tick_once` in `spawn_blocking`.
+pub async fn handle_orchestrator_tick(
+    state: &Arc<WebState>,
+    body: &str,
+    peer_addr: Option<std::net::SocketAddr>,
+    local_port: u16,
+) -> (&'static str, String) {
+    let parsed = if body.trim().is_empty() {
+        SiqueryApiRequest::default()
+    } else {
+        match serde_json::from_str::<SiqueryApiRequest>(body) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON payload for /api/orchestrator/tick: {}", e),
+                    ),
+                );
+            }
+        }
+    };
+    let (caller_pid, operator) = (parsed.caller_pid, parsed.operator.as_deref());
+
+    if let Err(rejection) =
+        verify_control_plane_peer_pid(state, peer_addr, local_port, caller_pid, operator)
+    {
+        return rejection;
+    }
+
+    let state_bg = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        let deps = state_bg.orchestrator_deps();
+        state_bg.os_event_orchestrator.tick_once(&deps)
+    })
+    .await
+    {
+        Ok(report) => (
+            "200 OK",
+            serde_json::json!({
+                "status": "success",
+                "report": report,
+            })
+            .to_string(),
+        ),
+        Err(join_err) => (
+            "500 Internal Server Error",
+            json_error_payload(
+                "ORCHESTRATOR_TICK_FAILED",
+                &format!("Orchestrator tick task failed: {}", join_err),
+            ),
+        ),
+    }
+}
+
+pub fn handle_siquery_edr_status(
+    state: &WebState,
+    _peer_addr: Option<std::net::SocketAddr>,
+    _local_port: u16,
+) -> (&'static str, String) {
+    let report = crate::security::siquery::get_last_siquery_telemetry();
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let guard_readback = crate::security::guard_service::probe_guard_service_readback();
+    let kernel_stats = state.kernel_sentinel.stats();
+    (
+        "200 OK",
+        serde_json::json!({
+            "status": "success",
+            "enforcement_tier": vpatch_snapshot.tier.as_label(),
+            "boundary_enforcement": vpatch_snapshot,
+            "guard_service": guard_readback,
+            "driver_attached": kernel_stats.tier2_connected,
+            "driver_status_label": kernel_stats.driver_status_label,
             "telemetry": report,
         })
         .to_string(),
@@ -5414,11 +6296,23 @@ pub fn handle_siquery_protect_sweep(
     peer_addr: Option<std::net::SocketAddr>,
     local_port: u16,
 ) -> (&'static str, String) {
-    let parsed: Option<SiqueryApiRequest> = serde_json::from_str(body).ok();
-    let (caller_pid, operator) = match parsed {
-        Some(ref p) => (p.caller_pid, p.operator.as_deref()),
-        None => (None, None),
+    let parsed = if body.trim().is_empty() {
+        SiqueryApiRequest::default()
+    } else {
+        match serde_json::from_str::<SiqueryApiRequest>(body) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON payload for /api/siquery/protect-sweep: {}", e),
+                    ),
+                );
+            }
+        }
     };
+    let (caller_pid, operator) = (parsed.caller_pid, parsed.operator.as_deref());
 
     if let Err(rejection) =
         verify_control_plane_peer_pid(state, peer_addr, local_port, caller_pid, operator)
@@ -6080,31 +6974,32 @@ pub async fn handle_kernel_patcher_status(state: &WebState) -> String {
     let shield_state = state.kernel_shield().state();
     let global_posture = crate::security::virtual_patch_shield::current_shield_posture();
     let sentinel = Arc::clone(&state.kernel_sentinel);
-    let (available_patch_plan, active_vpatch_filters, byovd_driver_audit) =
+    let (available_patch_plan, vpatch_snapshot, guard_readback, byovd_driver_audit) =
         tokio::task::spawn_blocking(move || {
             let plan = crate::security::kernel_patcher::resolve_host_patch_plan_preview(true);
-            let vpatch_cnt =
-                crate::security::host_network_isolation::active_vpatch_wfp_filter_count();
+            let snap =
+                crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+            let guard = crate::security::guard_service::probe_guard_service_readback();
             let byovd = sentinel.audit_live_loaded_kernel_drivers();
-            (plan, vpatch_cnt, byovd)
+            (plan, snap, guard, byovd)
         })
         .await
         .unwrap_or_else(|_| {
             (
                 None,
-                0,
+                crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot(),
+                crate::security::guard_service::probe_guard_service_readback(),
                 state.kernel_sentinel.audit_live_loaded_kernel_drivers(),
             )
         });
 
-    let perimeter_os_enforcement_applied = last_perimeter_receipt
-        .as_ref()
-        .map(|r| r.os_enforcement_applied)
-        .unwrap_or(active_vpatch_filters > 0);
-    let perimeter_readback_verified = last_perimeter_receipt
-        .as_ref()
-        .map(|r| r.readback_verified)
-        .unwrap_or(active_vpatch_filters > 0);
+    let active_vpatch_filters = vpatch_snapshot.verified_live_filter_count;
+    let perimeter_os_enforcement_applied =
+        active_vpatch_filters > 0 && vpatch_snapshot.tier.is_enforced_os();
+    let perimeter_readback_verified = active_vpatch_filters > 0
+        && last_perimeter_receipt
+            .as_ref()
+            .is_none_or(|r| r.readback_verified);
 
     match latest_scan {
         Some(summary) => {
@@ -6123,11 +7018,17 @@ pub async fn handle_kernel_patcher_status(state: &WebState) -> String {
                 .unwrap_or_else(|| vps_state.merkle_root.clone());
             let shield_locked =
                 summary.shield_locked_until_reboot || vps_state.shield_locked_until_reboot;
-            let shield_active = vps_state.active || global_posture.is_shield_active();
+            let shield_active = (vps_state.active || global_posture.is_shield_active())
+                && (active_vpatch_filters > 0 || vps_state.read_back_verified);
 
             json!({
                 "enabled": !disabled,
                 "status": status_str,
+                "enforcement_tier": vpatch_snapshot.tier.as_label(),
+                "boundary_enforcement": vpatch_snapshot,
+                "guard_service": guard_readback,
+                "verified_live_filter_count": active_vpatch_filters,
+                "persisted_plan_filter_count": vpatch_snapshot.persisted_plan_filter_count,
                 "initial_delay_secs": initial_delay_secs,
                 "interval_secs": interval_secs,
                 "nvd_api_key_configured": nvd_api_key_configured,
@@ -6172,10 +7073,17 @@ pub async fn handle_kernel_patcher_status(state: &WebState) -> String {
                 || reboot_pending
                     .as_ref()
                     .is_some_and(|r| r.shield_locked_until_reboot);
+            let shield_active = (shield_state.active || global_posture.is_shield_active())
+                && (active_vpatch_filters > 0 || shield_state.read_back_verified);
 
             json!({
                 "enabled": !disabled,
                 "status": if disabled { "disabled" } else { "pending" },
+                "enforcement_tier": vpatch_snapshot.tier.as_label(),
+                "boundary_enforcement": vpatch_snapshot,
+                "guard_service": guard_readback,
+                "verified_live_filter_count": active_vpatch_filters,
+                "persisted_plan_filter_count": vpatch_snapshot.persisted_plan_filter_count,
                 "initial_delay_secs": initial_delay_secs,
                 "interval_secs": interval_secs,
                 "nvd_api_key_configured": nvd_api_key_configured,
@@ -6190,7 +7098,7 @@ pub async fn handle_kernel_patcher_status(state: &WebState) -> String {
                 "shield_locked_until_reboot": shield_locked,
                 "security_posture": security_posture,
                 "virtual_patch_shield": shield_state,
-                "shield_active": shield_state.active || global_posture.is_shield_active(),
+                "shield_active": shield_active,
                 "merkle_root": shield_state.merkle_root,
                 "merkle_root_hex": shield_state.merkle_root,
                 "available_patch_plan": available_patch_plan,
@@ -8055,15 +8963,34 @@ pub fn handle_anti_replicator_status(state: &WebState) -> String {
     use crate::security::bend_proof_gate::{
         resolve_bend_gate_root, BendProofGate, BEND_EXPECTED_LAWS,
     };
+    use crate::security::enforcement_posture::EnforcementTierStatus;
     use crate::security::microvm_runner::{probe_microvm_capabilities, MicroVmSpec};
 
     let bend_root = resolve_bend_gate_root(&state.workspace_root);
     let bend_report = BendProofGate::inspect_workspace(&bend_root);
     let microvm_caps = probe_microvm_capabilities();
     let default_vm = MicroVmSpec::default();
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let guard_readback = crate::security::guard_service::probe_guard_service_readback();
+
+    let overall_tier = if vpatch_snapshot.tier.is_enforced_os() {
+        EnforcementTierStatus::EnforcedOs
+    } else {
+        EnforcementTierStatus::EnforcedInProcess
+    };
+    let microvm_tier = if microvm_caps.any_live_backend_available {
+        EnforcementTierStatus::EnforcedOs
+    } else {
+        EnforcementTierStatus::StandbyNeedsElevation
+    };
 
     json!({
-        "status": "ACTIVE",
+        "status": overall_tier.as_label(),
+        "enforcement_tier": overall_tier.as_label(),
+        "boundary_enforcement": vpatch_snapshot,
+        "guard_service": guard_readback,
+        "formal_attestation": state.formal_attestation.snapshot(),
         "upgrades_installed": 5,
         "upgrade1_lateral_blocker": state.lateral_blocker().status_snapshot(),
         "upgrade2_weight_and_exec_guard": {
@@ -8095,6 +9022,7 @@ pub fn handle_anti_replicator_status(state: &WebState) -> String {
             ],
         },
         "upgrade5_microvm_tier": {
+            "enforcement_tier": microvm_tier.as_label(),
             "capabilities": microvm_caps,
             "default_invariants": {
                 "read_only_rootfs": default_vm.read_only_rootfs,
@@ -8548,9 +9476,18 @@ pub fn handle_counter_swarm_status(state: &WebState) -> String {
         .iter()
         .map(|b| b.as_str())
         .collect();
+    let vpatch_snapshot =
+        crate::security::host_network_isolation::vpatch_boundary_enforcement_snapshot();
+    let swarm_status = if !state.formal_attestation.is_healthy() {
+        "QUARANTINE_FAIL_CLOSED"
+    } else {
+        "ENFORCED_IN_PROCESS"
+    };
 
     json!({
-        "status": "ACTIVE",
+        "status": swarm_status,
+        "enforcement_tier": vpatch_snapshot.tier.as_label(),
+        "boundary_enforcement": vpatch_snapshot,
         "boundaries": boundaries,
         "roles": roles,
         "stats": stats,
@@ -8739,6 +9676,7 @@ fn parse_signal_source_web(raw: &str) -> crate::security::observation_bus::Signa
         "dwm_analyzer" => SignalSource::DwmAnalyzer,
         "reverse_llm_advisor" => SignalSource::ReverseLlmAdvisor,
         "tarpit_decoy" => SignalSource::TarpitDecoy,
+        "os_event_orchestrator" => SignalSource::OsEventOrchestrator,
         _ => SignalSource::WebApi,
     }
 }
@@ -8899,8 +9837,20 @@ pub fn handle_adaptive_status(state: &WebState) -> String {
         .ok()
         .and_then(|g| g.as_ref().map(|r| r.summary.clone()));
 
+    let orch_status = state.os_event_orchestrator.status();
+    let attestation_snap = state.formal_attestation.snapshot();
+    let stride_status = state.stride_loop.status();
+    let adaptive_status_label = if !attestation_snap.healthy || mutual_watch.quarantine_required {
+        "QUARANTINE_FAIL_CLOSED"
+    } else {
+        "ENFORCED_IN_PROCESS"
+    };
+
     json!({
-        "status": "ACTIVE",
+        "status": adaptive_status_label,
+        "enforcement_tier": crate::security::enforcement_posture::EnforcementTierStatus::EnforcedInProcess.as_label(),
+        "formal_attestation": attestation_snap,
+        "stride_loop": stride_status,
         "observation_bus": bus_snapshot,
         "mutual_watch": mutual_watch,
         "scoped_killswitch": {
@@ -8918,6 +9868,19 @@ pub fn handle_adaptive_status(state: &WebState) -> String {
         "dwm_graph": dwm_graph_summary,
         "dwm_last_report_summary": last_report_summary,
         "recursive_self_defense": recursive_status,
+        "os_event_orchestrator": {
+            "running": orch_status.running,
+            "tick_count": orch_status.tick_count,
+            "last_tick_unix": orch_status.last_tick_unix,
+            "last_duration_ms": orch_status.last_duration_ms,
+            "total_signals_emitted": orch_status.total_signals_emitted,
+            "degraded_collector_count": orch_status.degraded_collectors.len(),
+            "watched_osquery_ids_count": orch_status.watched_osquery_ids_count,
+            "total_events_watched": orch_status.total_events_watched,
+            "watched_tables": orch_status.watched_tables,
+            "global_host_killswitch_untouched": orch_status.global_host_killswitch_untouched
+                && !crate::security::global_host_killswitch().status().isolated,
+        },
     })
     .to_string()
 }
@@ -9683,6 +10646,486 @@ pub async fn handle_adaptive_download_dwm_report(
     }
 }
 
+/// Hard fail-closed payload ceiling for `POST /api/formal-signals/verify` (64 KiB).
+pub const FORMAL_SIGNALS_MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Fast in-process `GET /api/formal-signals/status` (offline SHA-256 manifest + static escape
+/// hygiene + STRIDE archive summary + `mathlib_ext` isolation status + `FormalGateAttestation`).
+pub fn handle_formal_signals_status(state: &WebState) -> String {
+    use crate::security::formal_verification_signals::{
+        probe_mathlib_ext_signal, resolve_formal_root, verify_formal_signals, VerifySignalsRequest,
+    };
+
+    let req = VerifySignalsRequest {
+        live: false,
+        provers: None,
+        include_stride: true,
+        timeout_secs: None,
+        workspace_root: Some(state.workspace_root.clone()),
+    };
+    let report = verify_formal_signals(&req);
+    let formal_root = resolve_formal_root(&state.workspace_root);
+    let mathlib_ext = probe_mathlib_ext_signal(
+        &formal_root,
+        false,
+        None,
+        std::time::Duration::from_secs(15),
+    );
+    let attestation = state.formal_attestation.snapshot();
+    let stride_loop = state.stride_loop.status();
+    let promotion_receipts = state.proof_promotion_gate.list_recent_receipts();
+
+    match serde_json::to_value(&report) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "mathlib_ext".to_string(),
+                    serde_json::to_value(&mathlib_ext).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "formal_attestation".to_string(),
+                    serde_json::to_value(&attestation).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "stride_loop".to_string(),
+                    serde_json::to_value(&stride_loop).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "promotion_receipt_count".to_string(),
+                    serde_json::json!(promotion_receipts.len()),
+                );
+            }
+            val.to_string()
+        }
+        Err(e) => json_error_payload(
+            "SERIALIZATION_ERROR",
+            &format!("Failed to serialize FormalVerificationSignalsReport: {e}"),
+        ),
+    }
+}
+
+/// Authenticated `POST /api/formal-signals/verify`:
+/// enforces max body size (`64 KiB`), validates JSON schema (`live`, `provers`, `include_stride`),
+/// offloads verification via `tokio::task::spawn_blocking`, updates `FormalGateAttestation`,
+/// pushes an `ObservationSignal` into `ObservationBus` via `emit_formal_signals_to_bus`,
+/// and returns `200 OK` JSON.
+pub async fn handle_formal_signals_verify(state: &WebState, body: &str) -> (&'static str, String) {
+    use crate::security::formal_verification_signals::{
+        emit_formal_signals_to_bus, probe_mathlib_ext_signal, resolve_formal_root,
+        verify_formal_signals, OverallSignalStatus, ProverId, VerifySignalsRequest,
+    };
+
+    if body.len() > FORMAL_SIGNALS_MAX_BODY_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "PAYLOAD_TOO_LARGE",
+                &format!(
+                    "Formal signals verify body exceeds 64 KiB ({} > {} bytes)",
+                    body.len(),
+                    FORMAL_SIGNALS_MAX_BODY_BYTES
+                ),
+            ),
+        );
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct FormalSignalsVerifyApiReq {
+        #[serde(default)]
+        live: bool,
+        #[serde(default)]
+        provers: Option<Vec<String>>,
+        #[serde(default = "default_formal_include_stride")]
+        include_stride: bool,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    }
+
+    fn default_formal_include_stride() -> bool {
+        true
+    }
+
+    let parsed: FormalSignalsVerifyApiReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload(
+                    "INVALID_JSON",
+                    &format!("Invalid JSON payload for /api/formal-signals/verify: {e}"),
+                ),
+            );
+        }
+    };
+
+    let provers = if let Some(ref raw_list) = parsed.provers {
+        let mut list = Vec::with_capacity(raw_list.len());
+        for raw in raw_list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match ProverId::parse_str(trimmed) {
+                Some(pid) => {
+                    if !list.contains(&pid) {
+                        list.push(pid);
+                    }
+                }
+                None => {
+                    return (
+                        "400 Bad Request",
+                        json_error_payload(
+                            "INVALID_PROVER_ID",
+                            &format!("Unknown prover identifier '{trimmed}'"),
+                        ),
+                    );
+                }
+            }
+        }
+        if list.is_empty() {
+            None
+        } else {
+            Some(list)
+        }
+    } else {
+        None
+    };
+
+    let req = VerifySignalsRequest {
+        live: parsed.live,
+        provers,
+        include_stride: parsed.include_stride,
+        timeout_secs: parsed.timeout_secs,
+        workspace_root: Some(state.workspace_root.clone()),
+    };
+    let ws_for_mext = state.workspace_root.clone();
+    let live_flag = parsed.live;
+
+    let (report, mathlib_ext) = match tokio::task::spawn_blocking(move || {
+        let rep = verify_formal_signals(&req);
+        let formal_root = resolve_formal_root(&ws_for_mext);
+        let mext = probe_mathlib_ext_signal(
+            &formal_root,
+            live_flag,
+            None,
+            std::time::Duration::from_secs(15),
+        );
+        (rep, mext)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "500 Internal Server Error",
+                json_error_payload(
+                    "VERIFICATION_TASK_FAULT",
+                    &format!("Formal verification worker task failed: {e}"),
+                ),
+            );
+        }
+    };
+
+    let now_secs = current_unix_secs_web();
+    state
+        .formal_attestation
+        .record_verify_outcome(&report, now_secs);
+    {
+        let mut coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _sig = emit_formal_signals_to_bus(&report, coord.bus_mut(), now_secs);
+    }
+
+    let outcome_tag = if report.overall_status == OverallSignalStatus::FailedTampered {
+        "TAMPERED"
+    } else {
+        "VERIFIED"
+    };
+    state.audit_log.record_event(
+        "FORMAL_SIGNALS_VERIFY",
+        "web_operator",
+        &format!(
+            "overall={} live={} manifest_verified={} zero_escapes={} provers={}",
+            report.overall_status.as_str(),
+            parsed.live,
+            report.manifest_verified,
+            report.zero_escapes,
+            report.provers.len()
+        ),
+        outcome_tag,
+    );
+
+    let attestation = state.formal_attestation.snapshot();
+    match serde_json::to_value(&report) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "mathlib_ext".to_string(),
+                    serde_json::to_value(&mathlib_ext).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "formal_attestation".to_string(),
+                    serde_json::to_value(&attestation).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            ("200 OK", val.to_string())
+        }
+        Err(e) => (
+            "500 Internal Server Error",
+            json_error_payload(
+                "SERIALIZATION_ERROR",
+                &format!("Failed to serialize FormalVerificationSignalsReport: {e}"),
+            ),
+        ),
+    }
+}
+
+/// Authenticated `GET /api/arxiv-continuous/status`: returns current-UTC-year & break-in/break-out
+/// continuous Arxiv-to-Code status, active rules, recent decisions, and `ProofGatedPromotion` receipts.
+pub fn handle_arxiv_continuous_status(state: &WebState) -> String {
+    serde_json::to_string(&state.arxiv_continuous.status()).unwrap_or_else(|e| {
+        json_error_payload(
+            "SERIALIZATION_ERROR",
+            &format!("Failed to serialize ArxivContinuousStatusSnapshot: {e}"),
+        )
+    })
+}
+
+/// Authenticated `POST /api/arxiv-continuous/toggle`: pauses or resumes the continuous Arxiv-to-Code loop.
+pub fn handle_arxiv_continuous_toggle(state: &WebState, body: &str) -> (&'static str, String) {
+    #[derive(Debug, Deserialize)]
+    struct ToggleReq {
+        #[serde(default)]
+        paused: Option<bool>,
+    }
+
+    let next_paused = if body.trim().is_empty() {
+        !state.arxiv_continuous.is_paused()
+    } else {
+        match serde_json::from_str::<ToggleReq>(body) {
+            Ok(req) => req
+                .paused
+                .unwrap_or_else(|| !state.arxiv_continuous.is_paused()),
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON for /api/arxiv-continuous/toggle: {e}"),
+                    ),
+                );
+            }
+        }
+    };
+
+    state.arxiv_continuous.set_paused(next_paused);
+    state.audit_log.record_event(
+        "ARXIV_CONTINUOUS_TOGGLE",
+        "web_operator",
+        &format!("paused={next_paused}"),
+        if next_paused { "PAUSED" } else { "RESUMED" },
+    );
+
+    (
+        "200 OK",
+        serde_json::to_string(&state.arxiv_continuous.status())
+            .unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
+/// Authenticated `POST /api/arxiv-continuous/run`: executes one bounded current-year break-in/out
+/// Arxiv-to-Code evaluation & `ProofGatedPromotion` cycle.
+pub async fn handle_arxiv_continuous_run(state: &WebState, body: &str) -> (&'static str, String) {
+    #[derive(Debug, Default, Deserialize)]
+    struct RunReq {
+        #[serde(default)]
+        candidates: Vec<crate::security::arxiv_continuous::ArxivPaperCandidate>,
+        #[serde(default)]
+        max_items: Option<usize>,
+    }
+
+    if body.len() > FORMAL_SIGNALS_MAX_BODY_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "PAYLOAD_TOO_LARGE",
+                "Arxiv continuous run payload exceeds 64 KiB limit",
+            ),
+        );
+    }
+
+    let req: RunReq = if body.trim().is_empty() {
+        RunReq::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON for /api/arxiv-continuous/run: {e}"),
+                    ),
+                );
+            }
+        }
+    };
+
+    let engine = Arc::clone(&state.arxiv_continuous);
+    let max_items = req
+        .max_items
+        .unwrap_or(crate::security::arxiv_continuous::MAX_ARXIV_CYCLE_ITEMS);
+    let candidates = req.candidates;
+    let report =
+        match tokio::task::spawn_blocking(move || engine.run_bounded_cycle(&candidates, max_items))
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    "500 Internal Server Error",
+                    json_error_payload(
+                        "ARXIV_CYCLE_FAULT",
+                        &format!("Arxiv continuous cycle failed: {e}"),
+                    ),
+                );
+            }
+        };
+
+    state.audit_log.record_event(
+        "ARXIV_CONTINUOUS_CYCLE",
+        "web_operator",
+        &format!(
+            "evaluated={} promoted={} rejected_year={} rejected_scope={} rejected_gate={}",
+            report.candidates_evaluated,
+            report.promoted_count,
+            report.rejected_year_count,
+            report.rejected_scope_count,
+            report.rejected_proof_gate_count
+        ),
+        if report.promoted_count > 0 {
+            "PROMOTED"
+        } else {
+            "EVALUATED"
+        },
+    );
+
+    (
+        "200 OK",
+        serde_json::json!({
+            "report": report,
+            "status": state.arxiv_continuous.status(),
+        })
+        .to_string(),
+    )
+}
+
+/// Authenticated `GET /api/promotion-gate/receipts`: returns `FormalGateAttestation` latch
+/// state and tamper-evident `ProofGatedPromotion` receipts.
+pub fn handle_promotion_gate_receipts(state: &WebState) -> String {
+    let receipts = state.proof_promotion_gate.list_recent_receipts();
+    let attestation = state.formal_attestation.snapshot();
+    serde_json::json!({
+        "attestation": attestation,
+        "receipt_count": receipts.len(),
+        "receipts": receipts,
+    })
+    .to_string()
+}
+
+/// Authenticated `GET /api/stride-loop/status`: returns closed-loop pure-Rust STRIDE status.
+pub fn handle_stride_loop_status(state: &WebState) -> String {
+    serde_json::to_string(&state.stride_loop.status()).unwrap_or_else(|e| {
+        json_error_payload(
+            "SERIALIZATION_ERROR",
+            &format!("Failed to serialize StrideLoopStatusSnapshot: {e}"),
+        )
+    })
+}
+
+/// Authenticated `POST /api/stride-loop/run`: runs one closed-loop STRIDE & dynamic anomaly
+/// verification cycle against `ObservationBus` + `DwmGraph` via `ProofGatedPromotion`.
+pub async fn handle_stride_loop_run(state: &WebState, body: &str) -> (&'static str, String) {
+    #[derive(Debug, Default, Deserialize)]
+    struct StrideRunReq {
+        #[serde(default)]
+        run_live_provers: bool,
+    }
+
+    let req: StrideRunReq = if body.trim().is_empty() {
+        StrideRunReq::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON for /api/stride-loop/run: {e}"),
+                    ),
+                );
+            }
+        }
+    };
+
+    let (bus_clone, dwm_clone) = {
+        let coord = state
+            .adaptive_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (coord.bus().clone(), coord.dwm_graph().clone())
+    };
+    let engine = Arc::clone(&state.stride_loop);
+    let run_live = req.run_live_provers;
+    let report = match tokio::task::spawn_blocking(move || {
+        engine.run_cycle(Some(&bus_clone), Some(&dwm_clone), run_live)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "500 Internal Server Error",
+                json_error_payload(
+                    "STRIDE_LOOP_FAULT",
+                    &format!("STRIDE formal loop task failed: {e}"),
+                ),
+            );
+        }
+    };
+
+    state.audit_log.record_event(
+        "STRIDE_FORMAL_LOOP_RUN",
+        "web_operator",
+        &format!(
+            "cycle={} baseline={} dynamic={} proven={} gaps={} fail_closed={}",
+            report.cycle_number,
+            report.baseline_threats_evaluated,
+            report.dynamic_anomalies_ingested,
+            report.proven_count,
+            report.unproven_gaps.len(),
+            report.fail_closed_triggered
+        ),
+        if report.fail_closed_triggered {
+            "FAIL_CLOSED"
+        } else {
+            "VERIFIED"
+        },
+    );
+
+    (
+        "200 OK",
+        serde_json::json!({
+            "report": report,
+            "status": state.stride_loop.status(),
+        })
+        .to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10236,5 +11679,71 @@ mod tests {
             verify_adaptive_approval_token(dash, None, None, "   "),
             Err("OPERATOR_APPROVAL_TOKEN_MISCONFIGURED")
         );
+    }
+
+    #[tokio::test]
+    async fn test_handle_formal_signals_status_and_verify_validation_and_bus() {
+        use crate::security::formal_verification_signals::{
+            FormalVerificationSignalsReport, OverallSignalStatus,
+        };
+        use crate::security::observation_bus::{SignalKind, SignalSource};
+
+        let state = WebState::default()
+            .with_workspace_root(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+
+        // 1. GET /api/formal-signals/status returns valid manifest-verified report
+        let status_raw = handle_formal_signals_status(&state);
+        let status_report: FormalVerificationSignalsReport =
+            serde_json::from_str(&status_raw).expect("valid status report JSON");
+        assert!(status_report.passed);
+        assert!(status_report.manifest_verified);
+        assert!(status_report.zero_escapes);
+        assert_eq!(status_report.provers.len(), 9);
+        assert_ne!(
+            status_report.overall_status,
+            OverallSignalStatus::FailedTampered
+        );
+
+        // 2. Malformed JSON returns 400 INVALID_JSON
+        let (st_bad, body_bad) = handle_formal_signals_verify(&state, "{not_valid_json").await;
+        assert_eq!(st_bad, "400 Bad Request");
+        assert!(body_bad.contains("INVALID_JSON"));
+
+        // 3. Oversized body (> 64 KiB) returns 413 Payload Too Large
+        let big_body = " ".repeat(FORMAL_SIGNALS_MAX_BODY_BYTES + 128);
+        let (st_big, body_big) = handle_formal_signals_verify(&state, &big_body).await;
+        assert_eq!(st_big, "413 Payload Too Large");
+        assert!(body_big.contains("PAYLOAD_TOO_LARGE"));
+
+        // 4. Unknown prover returns 400 INVALID_PROVER_ID
+        let (st_unk, body_unk) =
+            handle_formal_signals_verify(&state, r#"{"live":false,"provers":["nonexistent"]}"#)
+                .await;
+        assert_eq!(st_unk, "400 Bad Request");
+        assert!(body_unk.contains("INVALID_PROVER_ID"));
+
+        // 5. Valid POST emits ObservationSignal to ObservationBus and returns 200 OK
+        let (st_ok, body_ok) = handle_formal_signals_verify(
+            &state,
+            r#"{"live":false,"provers":["lean4","bend2"],"include_stride":true}"#,
+        )
+        .await;
+        assert_eq!(st_ok, "200 OK");
+        let rep_ok: FormalVerificationSignalsReport =
+            serde_json::from_str(&body_ok).expect("valid verify report JSON");
+        assert!(rep_ok.passed);
+        assert_eq!(rep_ok.provers.len(), 2);
+        {
+            let coord = state.adaptive_coordinator.lock().unwrap();
+            let last_sig = coord
+                .bus()
+                .events()
+                .iter()
+                .rev()
+                .take(8)
+                .find(|s| s.source == SignalSource::FormalVerifier)
+                .expect("FormalVerifier signal emitted onto ObservationBus");
+            assert_eq!(last_sig.kind, SignalKind::WatcherHeartbeat);
+        }
     }
 }

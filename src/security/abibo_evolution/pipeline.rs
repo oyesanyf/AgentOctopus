@@ -3,7 +3,10 @@
 use super::archive::{AbiboSqliteArchive, ArchiveCandidateEntry};
 use super::eve_router::EveRouter;
 use super::migration_ring::{execute_migration_ring_pass, MigrationStepSummary};
-use super::pareto_lean_gate::{run_two_stage_pareto_and_lean_gate, GateSelectionResult};
+use super::pareto_lean_gate::{
+    compile_genome_to_cedar_forbid, run_two_stage_pareto_and_lean_gate_with_gate,
+    GateSelectionResult,
+};
 use super::resource_scaler::{
     AdaptiveResourceGovernor, AdaptiveRigorBudget, NodeResourceSnapshot, ResourceAdaptationMode,
 };
@@ -20,10 +23,11 @@ use super::types::{
 };
 use super::wasm_evaluator::{compile_genome_to_wat, CandidateEvalResult, WasmPolicyEvaluator};
 use crate::harness::HarnessTelemetrySignals;
+use crate::security::proof_gated_promotion::{ProofGatedPromotion, TightenProposal};
 use crate::security::wasm_tier1::{WasmSandboxLimits, WasmTier1Executor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Configuration governing one ABIBO evolutionary ensemble run.
@@ -91,10 +95,22 @@ pub struct AbiboEvolvedPolicyGuard {
 }
 
 impl AbiboEvolvedPolicyGuard {
-    /// Compiles a certified winner genome into an isolated Tier-1 Wasm runtime guard.
+    /// Compiles a certified winner genome into an isolated Tier-1 Wasm runtime guard after
+    /// unconditionally passing [`ProofGatedPromotion`].
     pub fn from_certified_genome(
         genome: AbiboPolicyGenome,
         budget: &AdaptiveRigorBudget,
+    ) -> Result<Self, AbiboEnsembleError> {
+        let gate = ProofGatedPromotion::new_default();
+        Self::from_certified_genome_with_gate(genome, budget, &gate)
+    }
+
+    /// Compiles a certified winner genome into an isolated Tier-1 Wasm runtime guard after
+    /// unconditionally verifying it against the supplied [`ProofGatedPromotion`] gate.
+    pub fn from_certified_genome_with_gate(
+        genome: AbiboPolicyGenome,
+        budget: &AdaptiveRigorBudget,
+        promotion_gate: &ProofGatedPromotion,
     ) -> Result<Self, AbiboEnsembleError> {
         if !genome.monotonically_tighten_only {
             return Err(AbiboEnsembleError::NoCertifiedWinner(
@@ -102,13 +118,38 @@ impl AbiboEvolvedPolicyGuard {
             ));
         }
         let wat_module = compile_genome_to_wat(&genome)?;
+        let max_guest_mem = budget.per_guest_memory_bytes.max(131_072);
+        let cedar_policy = compile_genome_to_cedar_forbid(&genome);
+        let proposal = TightenProposal::AbiboGenomeCandidate {
+            genome_id: genome.genome_id.clone(),
+            content_hash: genome.content_hash.clone(),
+            generation: genome.generation,
+            monotonically_tighten_only: genome.monotonically_tighten_only,
+            weighted_threshold_milli: genome.weighted_threshold_milli,
+            false_positive_rate_bps: 0,
+            max_allowed_fpr_bps: 0,
+            regressions_evaluated: 0,
+            regressions_blocked: 0,
+            wat_module: wat_module.clone(),
+            peak_memory_bytes: max_guest_mem,
+            max_guest_memory_bytes: max_guest_mem,
+            cedar_companion_policy: cedar_policy,
+        };
+        promotion_gate
+            .evaluate_and_promote(&proposal)
+            .map_err(|e| {
+                AbiboEnsembleError::NoCertifiedWinner(format!(
+                    "ProofGatedPromotion rejected ABIBO runtime guard: {e}"
+                ))
+            })?;
+
         let executor = Arc::new(
             WasmTier1Executor::try_new()
                 .map_err(|e| AbiboEnsembleError::WasmError(e.to_string()))?,
         );
         let mut limits = WasmSandboxLimits::default();
         limits.fuel_budget = budget.per_guest_fuel_budget.max(1_000);
-        limits.max_linear_memory_bytes = budget.per_guest_memory_bytes.max(131_072);
+        limits.max_linear_memory_bytes = max_guest_mem;
         limits.max_table_elements = 128;
         limits.max_output_bytes = 256;
         limits.allow_scratch_write = false;
@@ -152,6 +193,30 @@ impl AbiboEvolvedPolicyGuard {
 pub fn run_abibo_evolution_ensemble(
     config: AbiboEnsembleConfig,
     custom_backends: &[&dyn LlmModelBackend],
+) -> Result<
+    (
+        AbiboEnsembleReport,
+        Option<AbiboEvolvedPolicyGuard>,
+        Arc<AbiboSqliteArchive>,
+    ),
+    AbiboEnsembleError,
+> {
+    let workspace_root = config
+        .formal_dir
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let gate = ProofGatedPromotion::new(workspace_root);
+    run_abibo_evolution_ensemble_with_gate(config, custom_backends, &gate)
+}
+
+/// Runs the Unified ABIBO Evolutionary Ensemble using an explicit [`ProofGatedPromotion`] gate.
+pub fn run_abibo_evolution_ensemble_with_gate(
+    config: AbiboEnsembleConfig,
+    custom_backends: &[&dyn LlmModelBackend],
+    promotion_gate: &ProofGatedPromotion,
 ) -> Result<
     (
         AbiboEnsembleReport,
@@ -407,22 +472,25 @@ pub fn run_abibo_evolution_ensemble(
         migration_steps_accepted += mig_summary.accepted;
     }
 
-    // Two-stage final winner selection: Pareto frontier filter + Lean 4 formal coupling gate
+    // Two-stage final winner selection: Pareto frontier filter + unconditional ProofGatedPromotion
     let all_archived = archive.list_candidates(active_budget.archive_working_set_cap)?;
-    let gate_res: GateSelectionResult = run_two_stage_pareto_and_lean_gate(
+    let gate_res: GateSelectionResult = run_two_stage_pareto_and_lean_gate_with_gate(
         &archive,
         &all_archived,
         &active_budget,
         config.max_allowed_fpr_bps,
         config.formal_dir.as_deref(),
+        promotion_gate,
     );
 
-    // Never promote an uncertified policy if search aborted due to critical RAM unless strictly verified
+    // Unconditional ProofGatedPromotion — ignore any bypass flags and always certify winner
     let guard = match gate_res.winner.as_ref() {
-        Some(win) if active_budget.enforce_pareto_lean_gate => Some(
-            AbiboEvolvedPolicyGuard::from_certified_genome(win.genome.clone(), &active_budget)?,
-        ),
-        _ => None,
+        Some(win) => Some(AbiboEvolvedPolicyGuard::from_certified_genome_with_gate(
+            win.genome.clone(),
+            &active_budget,
+            promotion_gate,
+        )?),
+        None => None,
     };
 
     let benign_count = probes.iter().filter(|p| !p.expected_block).count();

@@ -12,6 +12,7 @@
 //! - Ambiguous HTTP request-target rejection (`400` / `405`) and `Host`/SNI verification (`421`).
 
 use crate::containment_ring::egress_proxy::is_restricted_rebinding_ip;
+use agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6, IpClass};
 use parking_lot::RwLock;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -303,25 +304,8 @@ pub fn local_host_interface_ips() -> Vec<IpAddr> {
 #[inline]
 fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            (o[0] == 169 && o[1] == 254)
-                || o == [100, 100, 100, 200]
-                || o == [168, 63, 129, 16]
-                || o == [192, 0, 0, 192]
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            // AWS fd00:ec2::/32, OpenStack/cloud fd20:ce::254, GCP/Alibaba fd00:c1::a9fe:a9fe, fd00:42::42, link-local fe80::/10
-            (s[0] == 0xfd00 && s[1] == 0x0ec2)
-                || (s == [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254])
-                || (s == [0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe])
-                || (s == [0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042])
-                || (s[0] & 0xffc0) == 0xfe80
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_cloud_metadata_ip(IpAddr::V4(v4)))
-        }
+        IpAddr::V4(v4) => classify_ipv4(v4.octets()) == IpClass::CloudMetadataOrLinkLocal,
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()) == IpClass::CloudMetadataOrLinkLocal,
     }
 }
 
@@ -329,13 +313,7 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
 fn is_nat64_or_6to4_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(_) => false,
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            let nat64_wk = s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0];
-            let nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1;
-            let is_6to4 = s[0] == 0x2002;
-            nat64_wk || nat64_local || is_6to4
-        }
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()) == IpClass::Nat64Or6to4,
     }
 }
 
@@ -351,10 +329,14 @@ pub fn is_denied_resolved_ip_with_local(
     extra_denied_cidrs: &[IpCidr],
     local_interface_ips: &[IpAddr],
 ) -> Option<&'static str> {
-    if is_cloud_metadata_ip(ip) {
+    let class = match ip {
+        IpAddr::V4(v4) => classify_ipv4(v4.octets()),
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()),
+    };
+    if class == IpClass::CloudMetadataOrLinkLocal || is_cloud_metadata_ip(ip) {
         return Some("cloud_metadata");
     }
-    if is_nat64_or_6to4_ip(ip) {
+    if class == IpClass::Nat64Or6to4 || is_nat64_or_6to4_ip(ip) {
         return Some("nat64_or_6to4");
     }
     if local_interface_ips.contains(&ip) {
@@ -363,7 +345,7 @@ pub fn is_denied_resolved_ip_with_local(
     if extra_denied_cidrs.iter().any(|cidr| cidr.contains(ip)) {
         return Some("denied_cidr");
     }
-    if is_restricted_rebinding_ip(&ip) {
+    if class != IpClass::PublicUnicast || is_restricted_rebinding_ip(&ip) {
         return Some("restricted_ip");
     }
     None

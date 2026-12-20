@@ -864,7 +864,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   </div>
   <div class="status-badge" id="engine-status-badge" style="border: 2px solid #10b981; background: rgba(6, 78, 59, 0.45); padding: 0.45rem 1rem;">
     <div class="status-dot" id="engine-status-dot"></div>
-    <span id="engine-status-text" style="font-weight: 800; letter-spacing: 0.5px; color: #34d399;">🛡️ RUNTIME PROTECTION IS RUNNING (24/7 ACTIVE)</span>
+    <span id="engine-status-text" style="font-weight: 800; letter-spacing: 0.5px; color: #34d399;">🛡️ RUNTIME PROTECTION (CHECKING READ-BACK...)</span>
   </div>
 </header>
 
@@ -873,12 +873,12 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
     <div class="pulse-beacon"></div>
     <div>
       <div style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
-        <span style="font-size: 1.15rem; font-weight: 800; color: #34d399; letter-spacing: 0.5px;">⚡ RUNTIME PROTECTION IS RUNNING</span>
-        <span class="badge" style="background: rgba(16, 185, 129, 0.25); color: #10b981; border: 1px solid #10b981; font-weight: 800; font-size: 0.72rem; padding: 0.2rem 0.55rem;">24/7 ACTIVE ENFORCEMENT</span>
-        <span class="badge" style="background: rgba(6, 182, 212, 0.2); color: #38bdf8; border: 1px solid #0891b2; font-weight: 700; font-size: 0.72rem; padding: 0.2rem 0.55rem;">RING-0 KERNEL CLAMPED</span>
+        <span style="font-size: 1.15rem; font-weight: 800; color: #34d399; letter-spacing: 0.5px;">⚡ RUNTIME PROTECTION TELEMETRY</span>
+        <span id="banner-enforcement-tier-badge" class="badge badge-info" style="font-weight: 800; font-size: 0.72rem; padding: 0.2rem 0.55rem;">CHECKING READ-BACK</span>
+        <span id="banner-kernel-tier-badge" class="badge badge-running" style="font-weight: 700; font-size: 0.72rem; padding: 0.2rem 0.55rem;">PROBING KERNEL / WFP</span>
       </div>
-      <div style="font-size: 0.76rem; color: #cbd5e1; margin-top: 0.15rem;">
-        Real-Time ASP (RT-ASP) Prompt &amp; Tool Interceptor active &bull; Windows Job Object 64MB memory boundary enforced &bull; Cedar Zero-Trust evaluating all agent directives
+      <div id="banner-enforcement-detail" style="font-size: 0.76rem; color: #cbd5e1; margin-top: 0.15rem;">
+        Querying live OS boundary read-back, Job Object clamps, FormalGateAttestation latch, and Cedar Zero-Trust status...
       </div>
     </div>
   </div>
@@ -926,6 +926,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="nav-tab" onclick="switchTab('dream-rsi-view')">💭 Open Dream-RSI (Arm 110)</div>
   <div class="nav-tab" onclick="switchTab('harness2-view')">🕸️ Harness² (Arm 111)</div>
   <div class="nav-tab" onclick="switchTab('agentmesh-runtime')">🌐 AgentMesh &amp; Wasm Sandbox</div>
+  <div class="nav-tab" onclick="switchTab('arxiv-continuous-view')">📚 Arxiv-to-Code (Continuous)</div>
   <div class="nav-tab" onclick="switchTab('siquery-console')">📊 Siquery SQL Console</div>
   <div class="nav-tab" onclick="switchTab('user-guide')">📖 Docs &amp; Integration Guide</div>
 </nav>
@@ -1160,6 +1161,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
             <option value="rogue_ai_bench_smoke" style="color: #fbbf24; font-weight: 700;">ROGUE-AI Bench Smoke Check (20 Checks — 1 Incident + 1 Control × All 10 Suites)</option>
             <option value="lean_formal_coupling_tests" style="color: #22d3ee; font-weight: 700;">Lean 4 Formal Verification &amp; 1-to-1 Rust Coupling (15 Modules / 78 Theorems)</option>
             <option value="bend_proof_gate_tests" style="color: #a78bfa; font-weight: 700;">Bend 2 Formal Containment &amp; AI Perplexity Proof Gate (50 Laws / ReplicationOp / 10 ROGUE-AI Suites)</option>
+            <option value="formal_verification_signals_tests" style="color: #34d399; font-weight: 700;">Formal Verification Signals (Multi-Prover SHA-256 + Escape Hygiene + STRIDE · 10 checks)</option>
             <option value="anti_replicator_hardening_tests" style="color: #f43f5e; font-weight: 700;">Anti-Replicator, Prompt-Worm &amp; Digital Slime-Mold Hardening (All 5 Upgrades + Micro-VM)</option>
             <option value="dwm_adaptive_defense_tests" style="color: #22d3ee; font-weight: 700;">DWM &amp; Adaptive Mutual-Watch / Recursive Self-Defense (Min-Cut + Graduated KillSwitch + Reverse-LLM · 8 checks)</option>
             <option value="oshoosiclaw_adapted_containment_tests" style="color: #34d399; font-weight: 700;">OshoosiClaw Adapted Containment, Mathematical Laws &amp; Physics (28 tests)</option>
@@ -1423,6 +1425,77 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
           <pre id="bend-eval-json" class="code-block" style="max-height: 220px; overflow: auto; margin: 0; font-size: 0.78rem;"></pre>
         </div>
       </div>
+    </div>
+
+    <!-- FORMAL VERIFICATION SIGNALS (MULTI-PROVER + STRIDE) CARD -->
+    <div class="card" id="formal-signals-panel" style="margin-top: 1.25rem; border-color: var(--card-border);">
+      <div class="card-header">
+        <div>
+          <h2>🔬 Formal Verification Signals (Multi-Prover + STRIDE)</h2>
+          <span id="formal-signals-meta" style="font-size: 0.8rem; color: var(--text-muted);">Loading multi-prover SHA-256 manifest, static escape hygiene, and STRIDE archive status...</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+          <span id="formal-signals-status-badge" class="badge badge-running">CHECKING</span>
+          <button type="button" id="fs-btn-verify-manifest" class="btn btn-secondary" style="font-size: 0.8rem;" onclick="verifyFormalSignals(false)">✅ Verify Manifest</button>
+          <button type="button" id="fs-btn-run-live" class="btn" style="font-size: 0.8rem;" onclick="verifyFormalSignals(true)">⚡ Run Live Provers</button>
+          <button type="button" class="btn btn-secondary" style="font-size: 0.8rem;" onclick="runSuite('formal_verification_signals_tests')">▶ Run Signal Tests</button>
+          <button type="button" class="btn btn-secondary" style="font-size: 0.8rem;" onclick="loadFormalSignalsStatus()">🔄 Refresh</button>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; margin-bottom: 1rem;">
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Manifest &amp; Hygiene</div>
+          <div id="fs-kpi-manifest" style="font-size: 1.05rem; font-weight: 700; color: #34d399;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Provers Status (9 Ecosystems)</div>
+          <div id="fs-kpi-provers" style="font-size: 1.05rem; font-weight: 700; color: var(--accent-cyan);">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">STRIDE Threat Coverage</div>
+          <div id="fs-kpi-stride" style="font-size: 1.05rem; font-weight: 700; color: #a78bfa;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Kill-Level Floor</div>
+          <div id="fs-kpi-killfloor" style="font-size: 1.05rem; font-weight: 700; color: #34d399;">--</div>
+        </div>
+      </div>
+
+      <div id="formal-signals-provers-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.65rem; margin-bottom: 0.9rem;">
+        <div style="color: var(--text-muted); font-size: 0.82rem;">Loading per-prover verification signals...</div>
+      </div>
+
+      <div id="formal-signals-stride-detail" style="font-size: 0.8rem; color: var(--text-muted); padding: 0.6rem 0.75rem; background: rgba(15, 23, 42, 0.45); border: 1px solid var(--card-border); border-radius: 6px;">
+        STRIDE threat-model archive summary loading...
+      </div>
+
+      <div style="margin-top: 0.85rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0.75rem;">
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem;">
+            <span style="font-size: 0.76rem; font-weight: 700; color: #38bdf8; text-transform: uppercase;">FormalGateAttestation Latch &amp; MathlibExt</span>
+            <span id="fs-attestation-badge" class="badge badge-running" style="font-size: 0.68rem;">CHECKING</span>
+          </div>
+          <div id="fs-attestation-detail" style="font-size: 0.78rem; color: var(--text-main);">Loading atomic attestation latch &amp; mathlib_ext status...</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; margin-bottom: 0.35rem;">
+            <span style="font-size: 0.76rem; font-weight: 700; color: #a78bfa; text-transform: uppercase;">Closed-Loop STRIDE Formal Loop</span>
+            <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.55rem;" onclick="runStrideLoopCycle()">▶ Run STRIDE Loop</button>
+          </div>
+          <div id="fs-stride-loop-detail" style="font-size: 0.78rem; color: var(--text-main);">Loading live STRIDE gap status...</div>
+        </div>
+      </div>
+
+      <div style="margin-top: 0.85rem; background: rgba(15, 23, 42, 0.45); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.45rem;">
+          <span style="font-size: 0.78rem; font-weight: 700; color: #34d399;">🔐 ProofGatedPromotion Receipts (Unbypassable Chained Receipts)</span>
+          <button type="button" class="btn btn-secondary" style="font-size: 0.72rem; padding: 0.2rem 0.55rem;" onclick="loadPromotionReceipts()">🔄 Refresh Receipts</button>
+        </div>
+        <div id="fs-promotion-receipts" style="font-size: 0.76rem; font-family: monospace; color: var(--text-muted); max-height: 180px; overflow-y: auto;">Loading promotion gate receipts...</div>
+      </div>
+
+      <div id="formal-signals-failures" style="display: none; margin-top: 0.75rem; padding: 0.65rem 0.8rem; border-radius: 6px; border: 1px solid rgba(248, 113, 113, 0.45); background: rgba(127, 29, 29, 0.25); color: #fecaca; font-size: 0.8rem; font-family: monospace;"></div>
     </div>
   </div>
 
@@ -3376,6 +3449,11 @@ with urllib.request.urlopen(req) as resp:
             <option value="RL-ActiveDefense">🧠 Optional Advisory Scorer (D3QN)</option>
             <option value="OpenTelemetry">🔭 OpenTelemetry Spans</option>
             <option value="Swarm-Runner">🐙 Swarm &amp; Live Tests</option>
+            <option value="Siquery-DNS">🌐 Siquery DNS Events</option>
+            <option value="Siquery-Process">⚙️ Siquery Process Events</option>
+            <option value="Siquery-Socket">🔌 Siquery Socket Events</option>
+            <option value="Siquery-File">📁 Siquery File &amp; Lineage Events</option>
+            <option value="OsEventOrchestrator">🎯 OS Event Orchestrator</option>
           </select>
         </div>
 
@@ -4958,7 +5036,7 @@ with urllib.request.urlopen(req) as resp:
         <span class="breadcrumb-current"><span>📊</span> Siquery SQL Console</span>
       </div>
       <div class="breadcrumb-meta">
-        <span class="breadcrumb-badge">🛡️ 41 Relational Tables</span>
+        <span class="breadcrumb-badge">🛡️ 54 Relational Tables</span>
         <span class="breadcrumb-badge purple">⚡ 12-Sweep Active EDR</span>
         <span class="breadcrumb-badge green">🔒 Quadruple Read-Only Enforced</span>
       </div>
@@ -4969,7 +5047,15 @@ with urllib.request.urlopen(req) as resp:
         <h2>📊 In-Process Siquery Relational SQL Engine</h2>
       </div>
       <div style="font-size: 0.85rem; color: #94a3b8; margin-bottom: 1rem;">
-        Zero-external-CLI in-process relational SQL engine backed by bundled SQLite with quadruple read-only enforcement (string prefix, SQLite authorizer, <code>PRAGMA query_only = ON;</code>, VDBE <code>stmt.readonly()</code>) and 15s execution timeout. Exposes 35 OS host tables and 6 security telemetry tables.
+        Zero-external-CLI in-process relational SQL engine backed by bundled SQLite with quadruple read-only enforcement (string prefix, SQLite authorizer, <code>PRAGMA query_only = ON;</code>, VDBE <code>stmt.readonly()</code>) and 15s execution timeout. Exposes 41 native OS host tables and 13 security telemetry tables.
+      </div>
+
+      <div style="margin-bottom: 1rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem;">
+          <label style="font-size: 0.82rem; font-weight: 600; color: #7dd3fc; margin: 0;">Native Collector Health (Fail-Closed Status):</label>
+          <button type="button" class="btn btn-secondary" onclick="fetchSiqueryCollectors(); fetchSiqueryLiveEvents();" style="padding: 0.2rem 0.55rem; font-size: 0.74rem;">🔄 Refresh Collectors &amp; Events</button>
+        </div>
+        <div id="siquery-collector-health-bar" style="display: flex; flex-wrap: wrap; gap: 0.35rem; padding: 0.5rem; background: #090d16; border: 1px solid #1e293b; border-radius: 6px; min-height: 34px; font-size: 0.75rem; color: #94a3b8;"></div>
       </div>
 
       <div style="margin-bottom: 1rem;">
@@ -4999,6 +5085,21 @@ with urllib.request.urlopen(req) as resp:
         <div id="siquery-results-container" style="min-height: 120px;">
           <div style="color: #64748b; font-size: 0.82rem; font-style: italic; padding: 1rem; text-align: center; background: #090d16; border: 1px solid #1e293b; border-radius: 6px;">Execute an SQL query or run the 12-Sweep EDR Audit to view live relational host telemetry.</div>
         </div>
+      </div>
+
+      <div style="margin-top: 1.25rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem; gap: 0.5rem; flex-wrap: wrap;">
+          <label style="font-size: 0.82rem; font-weight: 600; color: #7dd3fc; margin: 0;">Live OS &amp; Siquery Event Rings (<code>osquery_id</code> Watched):</label>
+          <select id="siquery-events-stream-select" onchange="fetchSiqueryLiveEvents()" style="background: #0f172a; color: #f3f4f6; border: 1px solid #1f293d; border-radius: 4px; padding: 0.25rem 0.5rem; font-size: 0.76rem;">
+            <option value="all">All Event Streams</option>
+            <option value="dns">DNS Events</option>
+            <option value="process">Process Events</option>
+            <option value="socket">Socket Events</option>
+            <option value="file">File &amp; Lineage Events</option>
+            <option value="edr_threats">EDR Threats</option>
+          </select>
+        </div>
+        <div id="siquery-live-events-panel" style="min-height: 90px; max-height: 280px; overflow-y: auto; padding: 0.65rem; background: #090d16; border: 1px solid #1e293b; border-radius: 6px; font-family: monospace; font-size: 0.76rem; color: #cbd5e1;"></div>
       </div>
     </div>
   </div>
@@ -5194,6 +5295,7 @@ with urllib.request.urlopen(req) as resp:
       </div>
       <div class="breadcrumb-actions" style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
         <button class="btn" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="switchTab('test-runner'); runSuite('dwm_adaptive_defense_tests')">▶ Run DWM &amp; Adaptive Suite</button>
+        <button id="btn-run-orchestrator-tick" type="button" class="btn" style="font-size: 0.78rem; padding: 0.35rem 0.75rem; background: rgba(6, 182, 212, 0.2); border: 1px solid #06b6d4; color: #67e8f9;" onclick="runOrchestratorTick()">⚡ Run OS Event Diff Tick</button>
         <button class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="fetchAdaptiveStatus(true)">🔄 Refresh Status</button>
         <button type="button" class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="downloadAuthenticatedFile('/api/adaptive/download-dwm-report', 'dwm_analysis_report.json', this)">📥 Download DWM JSON</button>
         <button type="button" class="btn btn-secondary" style="font-size: 0.78rem; padding: 0.35rem 0.75rem;" onclick="downloadAuthenticatedFile('/api/adaptive/download-dwm-report?format=markdown', 'dwm_analysis_report.md', this)">📄 Download DWM Markdown</button>
@@ -5224,6 +5326,10 @@ with urllib.request.urlopen(req) as resp:
         <div style="background: rgba(15,23,42,0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
           <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Recursive Hardening Gen</div>
           <div id="dwm-kpi-rsd" style="font-size: 1.05rem; font-weight: 700; color: #a78bfa;">--</div>
+        </div>
+        <div style="background: rgba(15,23,42,0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">OS Event Orchestrator (24/7)</div>
+          <div id="dwm-kpi-orchestrator" style="font-size: 0.9rem; font-weight: 700; color: #22d3ee;">--</div>
         </div>
       </div>
     </div>
@@ -5272,6 +5378,83 @@ with urllib.request.urlopen(req) as resp:
           <input id="adaptive-signal-summary" type="text" value="Detected unmodeled tool escalation probe in untrusted prompt" />
         </div>
         <pre id="adaptive-correlate-output" class="code-block" style="margin-top: 0.5rem; max-height: 220px; overflow: auto; font-size: 0.76rem;">Ready — click Correlate &amp; Harden to execute single-pass adaptive turn + fixed-point recursive hardening.</pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: CONTINUOUS ARXIV-TO-CODE (CURRENT UTC YEAR + BREAK-IN/OUT SCOPE) -->
+  <div id="arxiv-continuous-view" class="tab-content">
+    <nav class="breadcrumb-bar" aria-label="Breadcrumb">
+      <div class="breadcrumb-trail">
+        <a class="breadcrumb-link" href="javascript:void(0)" onclick="switchTab('test-runner')"><span>🏠</span> Dashboard</a>
+        <span class="breadcrumb-separator">›</span>
+        <span class="breadcrumb-link" style="cursor: default; pointer-events: none;">Autonomous Threat Research</span>
+        <span class="breadcrumb-separator">›</span>
+        <span class="breadcrumb-current"><span>📚</span> Arxiv-to-Code (Continuous)</span>
+      </div>
+      <div class="breadcrumb-meta">
+        <span id="arxiv-cont-year-badge" class="breadcrumb-badge green">UTC YEAR FILTER: CHECKING</span>
+        <span class="breadcrumb-badge purple">STRICT BREAK-IN / BREAK-OUT ONLY</span>
+      </div>
+    </nav>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>📚 Continuous Current-Year Break-In / Break-Out Arxiv-to-Code Loop</h2>
+          <span style="font-size: 0.82rem; color: var(--text-muted);">Strictly enforces current UTC year arXiv IDs and model break-in/break-out scope; every synthesized rule and Cedar <code>forbid</code> patch must pass <code>ProofGatedPromotion</code>.</span>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
+          <span id="arxiv-cont-state-badge" class="badge badge-info">CHECKING</span>
+          <button type="button" id="arxiv-cont-toggle-btn" class="btn btn-secondary" style="font-size: 0.8rem;" onclick="toggleArxivContinuous()">⏸ Pause / Resume</button>
+          <button type="button" id="arxiv-cont-run-btn" class="btn" style="font-size: 0.8rem;" onclick="runArxivContinuousCycle()">▶ Run Bounded Cycle</button>
+          <button type="button" class="btn btn-secondary" style="font-size: 0.8rem;" onclick="loadArxivContinuousStatus()">🔄 Refresh</button>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.75rem; margin-bottom: 1rem;">
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Current UTC Year Window</div>
+          <div id="arxiv-cont-kpi-year" style="font-size: 1.05rem; font-weight: 700; color: #34d399;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Promoted Active Rules</div>
+          <div id="arxiv-cont-kpi-promoted" style="font-size: 1.05rem; font-weight: 700; color: var(--accent-cyan);">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Rejected (Year / Scope)</div>
+          <div id="arxiv-cont-kpi-rejected" style="font-size: 1.05rem; font-weight: 700; color: #fbbf24;">--</div>
+        </div>
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.75rem;">
+          <div style="font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;">Rejected (Proof Gate)</div>
+          <div id="arxiv-cont-kpi-gate-denied" style="font-size: 1.05rem; font-weight: 700; color: #f87171;">--</div>
+        </div>
+      </div>
+
+      <div style="margin-bottom: 1rem;">
+        <h3 style="font-size: 0.9rem; margin-bottom: 0.45rem; color: #7dd3fc;">Verified Promotion Receipts &amp; Decisions</h3>
+        <div style="overflow-x: auto; border: 1px solid var(--card-border); border-radius: 8px;">
+          <table style="width: 100%; border-collapse: collapse; font-size: 0.78rem;">
+            <thead>
+              <tr style="background: rgba(15, 23, 42, 0.8); text-align: left; color: var(--text-muted);">
+                <th style="padding: 0.5rem;">arXiv ID</th>
+                <th style="padding: 0.5rem;">Title</th>
+                <th style="padding: 0.5rem;">Outcome</th>
+                <th style="padding: 0.5rem;">Scope</th>
+                <th style="padding: 0.5rem;">Receipt SHA-256</th>
+                <th style="padding: 0.5rem;">Reason</th>
+              </tr>
+            </thead>
+            <tbody id="arxiv-cont-decisions-body">
+              <tr><td colspan="6" style="padding: 0.75rem; color: var(--text-muted);">Loading continuous Arxiv-to-Code decisions...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div>
+        <h3 style="font-size: 0.9rem; margin-bottom: 0.45rem; color: #34d399;">PromotionProofReceipt Chain</h3>
+        <pre id="arxiv-cont-receipts-pre" class="code-block" style="max-height: 220px; overflow: auto; font-size: 0.75rem;">Loading verified ProofGatedPromotion receipts...</pre>
       </div>
     </div>
   </div>
@@ -5507,9 +5690,13 @@ with urllib.request.urlopen(req) as resp:
         fetchAntiReplicatorStatus(false);
       } else if (tabId === 'dwm-adaptive-view') {
         fetchAdaptiveStatus(false);
+      } else if (tabId === 'arxiv-continuous-view') {
+        loadArxivContinuousStatus();
       } else if (tabId === 'siquery-console') {
         listSiqueryTables();
         fetchSiqueryEdrStatus();
+        fetchSiqueryCollectors();
+        fetchSiqueryLiveEvents();
       }
     } catch (err) {
       showDiagnosticToast({
@@ -5633,13 +5820,49 @@ with urllib.request.urlopen(req) as resp:
         healthFailures = 0;
         wasBackendOffline = false;
         if (badge) badge.classList.remove('offline');
-        if (text) text.textContent = '🛡️ RUNTIME PROTECTION IS RUNNING (24/7 ACTIVE)';
         if (recovered) {
           clearOfflineTableNotice();
         }
         
         try {
           const data = await res.json();
+          const attHealthy = !data.formal_attestation || data.formal_attestation.healthy !== false;
+          const overallTier = (data.os_isolation && data.os_isolation.overall_tier) || 'ENFORCED_IN_PROCESS';
+          if (text) {
+            if (!attHealthy) {
+              text.textContent = '🚨 FORMAL ATTESTATION TAMPERED — QUARANTINE FAIL-CLOSED';
+              text.style.color = '#f87171';
+            } else {
+              text.textContent = `🛡️ RUNTIME PROTECTION (${overallTier})`;
+              text.style.color = '#34d399';
+            }
+          }
+          const tierBadge = document.getElementById('banner-enforcement-tier-badge');
+          if (tierBadge) {
+            tierBadge.textContent = overallTier;
+            tierBadge.className = overallTier === 'ENFORCED_OS'
+              ? 'badge badge-success'
+              : (overallTier === 'ENFORCED_IN_PROCESS' ? 'badge badge-info' : 'badge badge-running');
+          }
+          const bannerDetail = document.getElementById('banner-enforcement-detail');
+          const vpatch = data.os_isolation && data.os_isolation.vpatch_wfp;
+          if (bannerDetail && vpatch) {
+            bannerDetail.textContent = `WFP live filters: ${vpatch.verified_live_filter_count ?? 0} (${vpatch.tier || overallTier}) • ${vpatch.detail || ''}`;
+          }
+          const bannerKernelBadge = document.getElementById('banner-kernel-tier-badge');
+          if (bannerKernelBadge && data.kernel_protection) {
+            const kp = data.kernel_protection;
+            if (kp.tier2_ring0_driver && kp.tier2_ring0_driver.connected) {
+              bannerKernelBadge.textContent = 'ENFORCED_OS · RING-0 DRIVER';
+              bannerKernelBadge.className = 'badge badge-success';
+            } else if (kp.tier1_job_substrate && kp.tier1_job_substrate.active) {
+              bannerKernelBadge.textContent = 'ENFORCED_IN_PROCESS · JOB OBJECT (NO RING-0)';
+              bannerKernelBadge.className = 'badge badge-info';
+            } else {
+              bannerKernelBadge.textContent = 'STANDBY_NEEDS_ELEVATION';
+              bannerKernelBadge.className = 'badge badge-running';
+            }
+          }
           if (data.kernel_protection) {
             const kp = data.kernel_protection;
             const kStatus = document.getElementById('kernel-driver-status');
@@ -5661,11 +5884,14 @@ with urllib.request.urlopen(req) as resp:
             const kBadge = document.getElementById('kernel-bridge-badge');
             if (kBadge) {
               if (kp.tier2_ring0_driver && kp.tier2_ring0_driver.connected) {
-                kBadge.textContent = 'Ring-0 Active (Driver Connected)';
+                kBadge.textContent = 'ENFORCED_OS (Ring-0 Driver Connected)';
                 kBadge.className = 'badge badge-success';
+              } else if (kp.tier1_job_substrate && kp.tier1_job_substrate.active) {
+                kBadge.textContent = 'ENFORCED_IN_PROCESS (Job Substrate; OsoosiDriver Not Attached)';
+                kBadge.className = 'badge badge-info';
               } else {
-                kBadge.textContent = 'Tier 1 Active (Job Substrate)';
-                kBadge.className = 'badge badge-success';
+                kBadge.textContent = 'STANDBY_NEEDS_ELEVATION';
+                kBadge.className = 'badge badge-running';
               }
             }
           }
@@ -8349,16 +8575,28 @@ with urllib.request.urlopen(req) as resp:
     const filtered = events.filter(e => {
       if (subFilter !== 'ALL' && e.subsystem !== subFilter) return false;
       if (!query) return true;
-      const haystack = `${e.subsystem} ${e.event_type} ${e.actor} ${e.target} ${e.verdict} ${e.metric} ${e.hash_or_trace}`.toLowerCase();
+      const haystack = `${e.subsystem} ${e.event_type} ${e.actor} ${e.target} ${e.verdict} ${e.metric} ${e.hash_or_trace} ${e.osquery_id || ''} ${e.osquery_table || ''}`.toLowerCase();
       return haystack.includes(query);
     });
 
+    while (tbody.firstChild) {
+      tbody.removeChild(tbody.firstChild);
+    }
+
     if (filtered.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="9" style="padding: 1.5rem; text-align: center; color: var(--text-muted);">No runtime events match the active filter or query.</td></tr>`;
+      const emptyTr = document.createElement('tr');
+      const emptyTd = document.createElement('td');
+      emptyTd.colSpan = 9;
+      emptyTd.style.padding = '1.5rem';
+      emptyTd.style.textAlign = 'center';
+      emptyTd.style.color = 'var(--text-muted)';
+      emptyTd.textContent = 'No runtime events match the active filter or query.';
+      emptyTr.appendChild(emptyTd);
+      tbody.appendChild(emptyTr);
       return;
     }
 
-    tbody.innerHTML = filtered.map(e => {
+    for (const e of filtered) {
       const ts = e.timestamp_secs ? new Date(e.timestamp_secs * 1000).toLocaleTimeString() : 'now';
       const v = (e.verdict || '').toUpperCase();
       let vColor = '#38bdf8';
@@ -8377,24 +8615,113 @@ with urllib.request.urlopen(req) as resp:
       else if (e.subsystem === 'RL-ActiveDefense') subBadge = '#a855f7';
       else if (e.subsystem === 'OpenTelemetry') subBadge = '#3b82f6';
       else if (e.subsystem === 'Swarm-Runner') subBadge = '#10b981';
+      else if (e.subsystem === 'Siquery-DNS') subBadge = '#38bdf8';
+      else if (e.subsystem === 'Siquery-Process') subBadge = '#f59e0b';
+      else if (e.subsystem === 'Siquery-Socket') subBadge = '#ec4899';
+      else if (e.subsystem === 'Siquery-File') subBadge = '#14b8a6';
+      else if (e.subsystem === 'OsEventOrchestrator') subBadge = '#22d3ee';
 
       const shortHash = e.hash_or_trace ? (e.hash_or_trace.length > 14 ? e.hash_or_trace.substring(0, 12) + '...' : e.hash_or_trace) : '—';
-      const safeId = escapeHtml(e.id || '');
+      const osqSuffix = e.osquery_id
+        ? ` [${e.osquery_table || 'siquery'}: ${e.osquery_id}]`
+        : '';
+      const targetDisplay = (e.target || '—') + osqSuffix;
 
-      return `<tr style="border-bottom: 1px solid #1e293b;">
-        <td style="padding: 0.5rem; font-family: monospace; color: #94a3b8; font-size: 0.75rem;">${ts}</td>
-        <td style="padding: 0.5rem;"><span class="badge" style="background: rgba(255,255,255,0.06); color: ${subBadge}; border: 1px solid ${subBadge}; font-size: 0.7rem;">${escapeHtml(e.subsystem)}</span></td>
-        <td style="padding: 0.5rem; font-weight: 600; color: #f8fafc;">${escapeHtml(e.event_type)}</td>
-        <td style="padding: 0.5rem; color: #cbd5e1; font-family: monospace; font-size: 0.75rem;">${escapeHtml(e.actor || 'system')}</td>
-        <td style="padding: 0.5rem; color: #94a3b8; font-size: 0.75rem; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(e.target || '')}">${escapeHtml(e.target || '—')}</td>
-        <td style="padding: 0.5rem;"><span class="badge" style="background: ${vBg}; color: ${vColor}; border: 1px solid ${vColor}; font-weight: 700; font-size: 0.7rem;">${v}</span></td>
-        <td style="padding: 0.5rem; color: #cbd5e1; font-size: 0.75rem;">${escapeHtml(e.metric || '—')}</td>
-        <td style="padding: 0.5rem; font-family: monospace; color: #64748b; font-size: 0.75rem;" title="${escapeHtml(e.hash_or_trace || '')}">${escapeHtml(shortHash)}</td>
-        <td style="padding: 0.5rem; text-align: center;">
-          <button type="button" class="btn btn-secondary" style="font-size: 0.68rem; padding: 0.15rem 0.45rem;" onclick="inspectRuntimePayload('${safeId}')">Inspect</button>
-        </td>
-      </tr>`;
-    }).join('');
+      const tr = document.createElement('tr');
+      tr.style.borderBottom = '1px solid #1e293b';
+
+      const tdTime = document.createElement('td');
+      tdTime.style.padding = '0.5rem';
+      tdTime.style.fontFamily = 'monospace';
+      tdTime.style.color = '#94a3b8';
+      tdTime.style.fontSize = '0.75rem';
+      tdTime.textContent = ts;
+      tr.appendChild(tdTime);
+
+      const tdSub = document.createElement('td');
+      tdSub.style.padding = '0.5rem';
+      const subSpan = document.createElement('span');
+      subSpan.className = 'badge';
+      subSpan.style.background = 'rgba(255,255,255,0.06)';
+      subSpan.style.color = subBadge;
+      subSpan.style.border = '1px solid ' + subBadge;
+      subSpan.style.fontSize = '0.7rem';
+      subSpan.textContent = String(e.subsystem || '');
+      tdSub.appendChild(subSpan);
+      tr.appendChild(tdSub);
+
+      const tdType = document.createElement('td');
+      tdType.style.padding = '0.5rem';
+      tdType.style.fontWeight = '600';
+      tdType.style.color = '#f8fafc';
+      tdType.textContent = String(e.event_type || '');
+      tr.appendChild(tdType);
+
+      const tdActor = document.createElement('td');
+      tdActor.style.padding = '0.5rem';
+      tdActor.style.color = '#cbd5e1';
+      tdActor.style.fontFamily = 'monospace';
+      tdActor.style.fontSize = '0.75rem';
+      tdActor.textContent = String(e.actor || 'system');
+      tr.appendChild(tdActor);
+
+      const tdTarget = document.createElement('td');
+      tdTarget.style.padding = '0.5rem';
+      tdTarget.style.color = '#94a3b8';
+      tdTarget.style.fontSize = '0.75rem';
+      tdTarget.style.maxWidth = '240px';
+      tdTarget.style.overflow = 'hidden';
+      tdTarget.style.textOverflow = 'ellipsis';
+      tdTarget.style.whiteSpace = 'nowrap';
+      tdTarget.title = targetDisplay;
+      tdTarget.textContent = targetDisplay;
+      tr.appendChild(tdTarget);
+
+      const tdVerdict = document.createElement('td');
+      tdVerdict.style.padding = '0.5rem';
+      const vSpan = document.createElement('span');
+      vSpan.className = 'badge';
+      vSpan.style.background = vBg;
+      vSpan.style.color = vColor;
+      vSpan.style.border = '1px solid ' + vColor;
+      vSpan.style.fontWeight = '700';
+      vSpan.style.fontSize = '0.7rem';
+      vSpan.textContent = v;
+      tdVerdict.appendChild(vSpan);
+      tr.appendChild(tdVerdict);
+
+      const tdMetric = document.createElement('td');
+      tdMetric.style.padding = '0.5rem';
+      tdMetric.style.color = '#cbd5e1';
+      tdMetric.style.fontSize = '0.75rem';
+      tdMetric.textContent = String(e.metric || '—');
+      tr.appendChild(tdMetric);
+
+      const tdHash = document.createElement('td');
+      tdHash.style.padding = '0.5rem';
+      tdHash.style.fontFamily = 'monospace';
+      tdHash.style.color = '#64748b';
+      tdHash.style.fontSize = '0.75rem';
+      tdHash.title = String(e.hash_or_trace || '');
+      tdHash.textContent = shortHash;
+      tr.appendChild(tdHash);
+
+      const tdAct = document.createElement('td');
+      tdAct.style.padding = '0.5rem';
+      tdAct.style.textAlign = 'center';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary';
+      btn.style.fontSize = '0.68rem';
+      btn.style.padding = '0.15rem 0.45rem';
+      btn.textContent = 'Inspect';
+      const eventId = String(e.id || '');
+      btn.addEventListener('click', () => inspectRuntimePayload(eventId));
+      tdAct.appendChild(btn);
+      tr.appendChild(tdAct);
+
+      tbody.appendChild(tr);
+    }
   }
 
   function filterRuntimeActivityTable() {
@@ -10517,6 +10844,8 @@ def exfiltrate_credentials():
       resPre.style.whiteSpace = 'pre';
       resPre.textContent = typeof data.result === 'string' ? data.result : JSON.stringify(data.result, null, 2);
       resultContainer.appendChild(resPre);
+      fetchSiqueryCollectors();
+      fetchSiqueryLiveEvents();
     } catch (e) {
       if (statusEl) statusEl.textContent = '❌ Network error: ' + String(e);
     }
@@ -10585,6 +10914,7 @@ def exfiltrate_credentials():
       resPre.style.overflowX = 'auto';
       resPre.textContent = JSON.stringify(data.sweep_report || data, null, 2);
       resultContainer.appendChild(resPre);
+      fetchSiqueryCollectors();
     } catch (e) {
       if (statusEl) statusEl.textContent = '❌ Network error: ' + String(e);
     }
@@ -10598,6 +10928,134 @@ def exfiltrate_credentials():
       const kpiEl = document.getElementById('siquery-kpi-anomalies');
       if (kpiEl && data.telemetry) {
         kpiEl.textContent = String(data.telemetry.anomalies_detected ?? 0);
+      }
+    } catch (_) {}
+  }
+
+  async function fetchSiqueryCollectors() {
+    const bar = document.getElementById('siquery-collector-health-bar');
+    if (!bar) return;
+    try {
+      const resp = await fetch('/api/siquery/collectors');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      while (bar.firstChild) {
+        bar.removeChild(bar.firstChild);
+      }
+      const collectors = Array.isArray(data.collectors) ? data.collectors : [];
+      if (collectors.length === 0) {
+        const empty = document.createElement('span');
+        empty.textContent = 'No collector telemetry recorded yet — run any SQL query or OS diff tick.';
+        bar.appendChild(empty);
+        return;
+      }
+      for (const c of collectors) {
+        const pill = document.createElement('span');
+        pill.style.padding = '0.15rem 0.5rem';
+        pill.style.borderRadius = '4px';
+        pill.style.fontFamily = 'monospace';
+        pill.style.fontSize = '0.72rem';
+        const st = String(c.status || 'ok').toLowerCase();
+        if (st === 'ok') {
+          pill.style.background = 'rgba(16, 185, 129, 0.14)';
+          pill.style.border = '1px solid #10b981';
+          pill.style.color = '#6ee7b7';
+        } else if (st === 'unprivileged') {
+          pill.style.background = 'rgba(245, 158, 11, 0.14)';
+          pill.style.border = '1px solid #f59e0b';
+          pill.style.color = '#fcd34d';
+        } else {
+          pill.style.background = 'rgba(239, 68, 68, 0.16)';
+          pill.style.border = '1px solid #ef4444';
+          pill.style.color = '#fca5a5';
+        }
+        pill.title = String(c.reason || st);
+        pill.textContent = String(c.table_name || 'collector') + ': ' + st + ' (' + String(c.row_count ?? 0) + ')';
+        bar.appendChild(pill);
+      }
+    } catch (_) {}
+  }
+
+  async function fetchSiqueryLiveEvents() {
+    const panel = document.getElementById('siquery-live-events-panel');
+    if (!panel) return;
+    const streamSel = document.getElementById('siquery-events-stream-select');
+    const stream = streamSel ? streamSel.value : 'all';
+    try {
+      const resp = await fetch('/api/siquery/events?stream=' + encodeURIComponent(stream) + '&limit=50');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      while (panel.firstChild) {
+        panel.removeChild(panel.firstChild);
+      }
+      const rows = [];
+      for (const ev of (data.dns_events || [])) {
+        rows.push({
+          tbl: 'dns_events',
+          ts_secs: Number(ev.timestamp_unix || 0),
+          osquery_id: ev.osquery_id || '',
+          summary: String(ev.action || 'DNS') + ' ' + String(ev.domain || '') + ' -> ' + String(ev.resolved_data || '')
+        });
+      }
+      for (const ev of (data.process_events || [])) {
+        rows.push({
+          tbl: 'process_events',
+          ts_secs: Math.floor(Number(ev.timestamp_ns || 0) / 1000000000),
+          osquery_id: ev.osquery_id || '',
+          summary: String(ev.action || 'PROC') + ' pid=' + String(ev.pid ?? 0) + ' ' + String(ev.name || '')
+        });
+      }
+      for (const ev of (data.socket_events || [])) {
+        rows.push({
+          tbl: 'socket_events',
+          ts_secs: Number(ev.timestamp_unix || 0),
+          osquery_id: ev.osquery_id || '',
+          summary: String(ev.action || 'SOCK') + ' pid=' + String(ev.pid ?? 0) + ' :' + String(ev.local_port ?? 0) + ' -> ' + String(ev.remote_address || '') + ':' + String(ev.remote_port ?? 0)
+        });
+      }
+      for (const ev of (data.file_events || [])) {
+        rows.push({
+          tbl: 'file_events',
+          ts_secs: Number(ev.time || 0),
+          osquery_id: ev.osquery_id || '',
+          summary: String(ev.action || 'FILE') + ' ' + String(ev.target_path || '')
+        });
+      }
+      for (const ev of (data.edr_threats || [])) {
+        const parsedTs = typeof ev.timestamp === 'number'
+          ? ev.timestamp
+          : Math.floor((Date.parse(String(ev.timestamp || '')) || 0) / 1000);
+        rows.push({
+          tbl: 'edr_threats',
+          ts_secs: parsedTs,
+          osquery_id: ev.osquery_id || '',
+          summary: String(ev.severity || '') + ' ' + String(ev.name || '') + ' (' + String(ev.process_name || '') + ')'
+        });
+      }
+      rows.sort((a, b) => (b.ts_secs || 0) - (a.ts_secs || 0));
+      if (rows.length === 0) {
+        const empty = document.createElement('div');
+        empty.style.color = '#64748b';
+        empty.textContent = 'No live events captured in ring buffers yet.';
+        panel.appendChild(empty);
+        return;
+      }
+      for (const r of rows.slice(0, 60)) {
+        const line = document.createElement('div');
+        line.style.padding = '0.2rem 0';
+        line.style.borderBottom = '1px solid #1e293b';
+        const idSpan = document.createElement('span');
+        idSpan.style.color = '#38bdf8';
+        idSpan.textContent = '[' + r.osquery_id + '] ';
+        const tblSpan = document.createElement('span');
+        tblSpan.style.color = '#a78bfa';
+        tblSpan.textContent = r.tbl + ': ';
+        const msgSpan = document.createElement('span');
+        msgSpan.textContent = r.summary;
+        line.appendChild(idSpan);
+        line.appendChild(tblSpan);
+        line.appendChild(msgSpan);
+        panel.appendChild(line);
       }
     } catch (_) {}
   }
@@ -11943,6 +12401,336 @@ def exfiltrate_credentials():
     }
   }
 
+  function getOctopusTokenHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    const meta = document.querySelector('meta[name="octopus-token"]');
+    if (meta && meta.content) {
+      headers['X-Octopus-Token'] = meta.content;
+    }
+    return headers;
+  }
+
+  function proverStatusBadgeClass(status) {
+    if (status === 'PROVED_LIVE') return 'badge-success';
+    if (status === 'MANIFEST_VERIFIED') return 'badge-info';
+    if (status === 'PROVER_NOT_PROVISIONED') return 'badge-running';
+    return 'badge-danger';
+  }
+
+  function renderFormalSignalsReport(data) {
+    const badge = document.getElementById('formal-signals-status-badge');
+    const meta = document.getElementById('formal-signals-meta');
+    const kpiManifest = document.getElementById('fs-kpi-manifest');
+    const kpiProvers = document.getElementById('fs-kpi-provers');
+    const kpiStride = document.getElementById('fs-kpi-stride');
+    const kpiFloor = document.getElementById('fs-kpi-killfloor');
+    const grid = document.getElementById('formal-signals-provers-grid');
+    const strideDetail = document.getElementById('formal-signals-stride-detail');
+    const failuresEl = document.getElementById('formal-signals-failures');
+    if (!badge || !meta || !grid) return;
+
+    if (!data || data.error) {
+      badge.className = 'badge badge-danger';
+      badge.textContent = 'ERROR';
+      meta.textContent = (data && data.message) || 'Failed loading formal verification signals';
+      grid.innerHTML = `<div style="color: #f87171;">${escapeHtml(meta.textContent)}</div>`;
+      return;
+    }
+
+    const overall = data.overall_status || (data.passed ? 'MANIFEST_VERIFIED_PARTIAL' : 'FAILED_TAMPERED');
+    if (overall === 'VERIFIED_LIVE') {
+      badge.className = 'badge badge-success';
+    } else if (overall === 'MANIFEST_VERIFIED_PARTIAL') {
+      badge.className = 'badge badge-info';
+    } else {
+      badge.className = 'badge badge-danger';
+    }
+    badge.textContent = overall;
+
+    const shaShort = data.manifest_sha256 ? `${data.manifest_sha256.slice(0, 12)}...` : 'MISSING';
+    const artifactsCount = Array.isArray(data.artifacts) ? data.artifacts.length : 0;
+    meta.textContent = `Root: ${data.resolved_root || '?'} | Manifest SHA-256: ${shaShort} | Artifacts: ${artifactsCount}`;
+
+    if (kpiManifest) {
+      kpiManifest.textContent = `${data.manifest_verified ? 'PINNED' : 'TAMPERED'} · ${data.zero_escapes ? '0 Escapes' : 'ESCAPE FOUND'}`;
+      kpiManifest.style.color = (data.manifest_verified && data.zero_escapes) ? '#34d399' : '#f87171';
+    }
+
+    const provers = Array.isArray(data.provers) ? data.provers : [];
+    const liveCount = provers.filter(p => p.status === 'PROVED_LIVE').length;
+    const manCount = provers.filter(p => p.status === 'MANIFEST_VERIFIED').length;
+    const unprovCount = provers.filter(p => p.status === 'PROVER_NOT_PROVISIONED').length;
+    const failCount = provers.filter(p => p.status === 'FAILED_TAMPERED').length;
+    if (kpiProvers) {
+      kpiProvers.textContent = `${liveCount} Live · ${manCount} Manifest · ${unprovCount} Unprov · ${failCount} Fail`;
+      kpiProvers.style.color = failCount > 0 ? '#f87171' : (liveCount > 0 ? '#34d399' : 'var(--accent-cyan)');
+    }
+
+    const stride = data.stride_summary;
+    if (kpiStride) {
+      if (stride) {
+        const cats = Array.isArray(stride.categories_covered) ? stride.categories_covered.length : 0;
+        const gaps = Array.isArray(stride.unverified_gaps) ? stride.unverified_gaps.length : 0;
+        kpiStride.textContent = `${stride.threat_count || 0} Threats · ${cats}/6 STRIDE · ${gaps} Gaps`;
+        kpiStride.style.color = (stride.available && !stride.fail_closed_triggered && gaps === 0) ? '#34d399' : '#f87171';
+      } else {
+        kpiStride.textContent = 'Not Requested';
+        kpiStride.style.color = 'var(--text-muted)';
+      }
+    }
+
+    if (kpiFloor) {
+      const floor = data.kill_level_floor || (data.passed ? 'normal' : 'quarantine');
+      kpiFloor.textContent = String(floor).toUpperCase();
+      kpiFloor.style.color = data.passed ? '#34d399' : '#f87171';
+    }
+
+    grid.innerHTML = provers.map((p) => {
+      const cls = proverStatusBadgeClass(p.status);
+      const provLabel = String(p.prover || '').toUpperCase();
+      const tierLabel = p.tier || '';
+      const dur = typeof p.duration_ms === 'number' ? `${p.duration_ms}ms` : '';
+      return `
+        <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--card-border); border-radius: 8px; padding: 0.65rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; margin-bottom: 0.35rem;">
+            <span style="font-family: monospace; font-weight: 700; font-size: 0.85rem;">${escapeHtml(provLabel)}</span>
+            <span class="badge ${cls}" style="font-size: 0.68rem;">${escapeHtml(p.status || 'UNKNOWN')}</span>
+          </div>
+          <div style="font-size: 0.72rem; color: var(--text-muted); margin-bottom: 0.25rem;">${escapeHtml(tierLabel)} ${dur ? '· ' + escapeHtml(dur) : ''}</div>
+          <div style="font-size: 0.74rem; color: var(--text-main); word-break: break-word;">${escapeHtml(p.detail || '')}</div>
+        </div>
+      `;
+    }).join('');
+
+    if (strideDetail) {
+      if (stride) {
+        const catsList = Array.isArray(stride.categories_covered) ? stride.categories_covered.join(', ') : '';
+        strideDetail.textContent = `STRIDE Pipeline: ${stride.pipeline_status || 'UNKNOWN'} | Threats: ${stride.threat_count || 0} | Categories: ${catsList || 'none'} | ${stride.detail || ''}`;
+      } else {
+        strideDetail.textContent = 'STRIDE threat-model check omitted.';
+      }
+    }
+
+    if (failuresEl) {
+      const reasons = Array.isArray(data.failure_reasons) ? data.failure_reasons : [];
+      if (reasons.length > 0) {
+        failuresEl.style.display = 'block';
+        failuresEl.textContent = 'Fail-Closed Reasons: ' + reasons.join(' | ');
+      } else {
+        failuresEl.style.display = 'none';
+        failuresEl.textContent = '';
+      }
+    }
+
+    const attBadge = document.getElementById('fs-attestation-badge');
+    const attDetail = document.getElementById('fs-attestation-detail');
+    if (attBadge && attDetail) {
+      const att = data.formal_attestation;
+      const mext = data.mathlib_ext;
+      const attHealthy = att ? Boolean(att.healthy) : Boolean(data.passed);
+      attBadge.className = attHealthy ? 'badge badge-success' : 'badge badge-danger';
+      attBadge.textContent = attHealthy ? 'HEALTHY' : 'TAMPER_LATCHED';
+      const genText = att ? `gen=${att.generation}` : 'gen=?';
+      const mextText = mext ? `${mext.status || 'UNKNOWN'} (${mext.detail || ''})` : 'not queried';
+      attDetail.textContent = `Latch: ${attHealthy ? 'HEALTHY' : 'FAIL_CLOSED'} (${genText}) | mathlib_ext: ${mextText}`;
+    }
+
+    if (data.stride_loop) {
+      renderStrideLoopStatus(data.stride_loop);
+    }
+  }
+
+  function renderStrideLoopStatus(st) {
+    const el = document.getElementById('fs-stride-loop-detail');
+    if (!el || !st) return;
+    const gaps = Array.isArray(st.unproven_gaps) ? st.unproven_gaps.length : 0;
+    el.textContent = `Cycles: ${st.total_cycles ?? 0} | Proven: ${st.proven_count ?? 0}/${(st.baseline_threat_count ?? 0) + (st.dynamic_anomaly_count ?? 0)} | Gaps: ${gaps} | Lean Provisioned: ${Boolean(st.lean_provisioned)} | ${st.detail || ''}`;
+    el.style.color = (st.fail_closed_triggered || gaps > 0) ? '#f87171' : '#cbd5e1';
+  }
+
+  async function loadStrideLoopStatus() {
+    try {
+      const resp = await fetch('/api/stride-loop/status', {
+        method: 'GET',
+        headers: getOctopusTokenHeaders()
+      });
+      const data = await resp.json();
+      renderStrideLoopStatus(data);
+    } catch (_) {}
+  }
+
+  async function runStrideLoopCycle() {
+    const el = document.getElementById('fs-stride-loop-detail');
+    if (el) el.textContent = 'Running closed-loop STRIDE proof & ProofGatedPromotion cycle...';
+    try {
+      const resp = await fetch('/api/stride-loop/run', {
+        method: 'POST',
+        headers: getOctopusTokenHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ run_live_provers: false })
+      });
+      const data = await resp.json();
+      if (data && data.status) {
+        renderStrideLoopStatus(data.status);
+      }
+      loadPromotionReceipts();
+    } catch (err) {
+      if (el) el.textContent = 'STRIDE loop failed: ' + err.message;
+    }
+  }
+
+  async function loadPromotionReceipts() {
+    const box = document.getElementById('fs-promotion-receipts');
+    if (!box) return;
+    try {
+      const resp = await fetch('/api/promotion-gate/receipts', {
+        method: 'GET',
+        headers: getOctopusTokenHeaders()
+      });
+      const data = await resp.json();
+      const receipts = Array.isArray(data.receipts) ? data.receipts : [];
+      if (receipts.length === 0) {
+        box.textContent = `Latch: ${data.attestation && data.attestation.healthy ? 'HEALTHY' : 'FAIL_CLOSED'} | 0 promotions recorded yet.`;
+        return;
+      }
+      box.textContent = receipts.slice(-10).reverse().map(r =>
+        `#${r.seq} [${r.proposal_kind}] ${r.proposal_id} | bend_laws=${r.bend_laws_proved} | benign=${r.benign_controls_checked} (fp=${r.benign_false_positives}) | sha256=${String(r.receipt_hash_sha256 || '').slice(0, 16)}...`
+      ).join('\n');
+    } catch (err) {
+      box.textContent = 'Unable to load promotion gate receipts: ' + err.message;
+    }
+  }
+
+  function renderArxivContinuousSnapshot(snap) {
+    const yearBadge = document.getElementById('arxiv-cont-year-badge');
+    const stateBadge = document.getElementById('arxiv-cont-state-badge');
+    const kpiYear = document.getElementById('arxiv-cont-kpi-year');
+    const kpiPromoted = document.getElementById('arxiv-cont-kpi-promoted');
+    const kpiRejected = document.getElementById('arxiv-cont-kpi-rejected');
+    const kpiGateDenied = document.getElementById('arxiv-cont-kpi-gate-denied');
+    const tbody = document.getElementById('arxiv-cont-decisions-body');
+    const receiptsPre = document.getElementById('arxiv-cont-receipts-pre');
+    if (!snap) return;
+
+    const yy = String(snap.current_utc_arxiv_yy ?? '').padStart(2, '0');
+    if (yearBadge) yearBadge.textContent = `UTC YEAR FILTER: ${snap.current_utc_year || '?'} (${yy}xx.*) ONLY`;
+    if (stateBadge) {
+      stateBadge.textContent = snap.paused ? 'PAUSED' : 'ACTIVE_CONTINUOUS';
+      stateBadge.className = snap.paused ? 'badge badge-running' : 'badge badge-success';
+    }
+    if (kpiYear) kpiYear.textContent = `${snap.current_utc_year || '--'} (arXiv ${yy}MM.*)`;
+    if (kpiPromoted) kpiPromoted.textContent = `${snap.total_promoted ?? 0} Promoted (${(snap.active_rules || []).length} Active)`;
+    if (kpiRejected) kpiRejected.textContent = `${snap.total_rejected_year ?? 0} Year · ${snap.total_rejected_scope ?? 0} Scope`;
+    if (kpiGateDenied) kpiGateDenied.textContent = String(snap.total_rejected_proof_gate ?? 0);
+
+    if (tbody) {
+      const decs = Array.isArray(snap.recent_decisions) ? snap.recent_decisions.slice().reverse() : [];
+      if (decs.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="padding: 0.75rem; color: var(--text-muted);">No Arxiv-to-Code evaluation cycles executed yet. Click Run Bounded Cycle.</td></tr>';
+      } else {
+        tbody.innerHTML = decs.map((d) => {
+          const sha = d.receipt_hash ? `${String(d.receipt_hash).slice(0, 14)}...` : '—';
+          const scopeStr = d.scope ? JSON.stringify(d.scope) : 'OUT_OF_SCOPE';
+          return `<tr style="border-top: 1px solid var(--card-border);">
+            <td style="padding: 0.45rem; font-family: monospace;">${escapeHtml(d.arxiv_id || '')}</td>
+            <td style="padding: 0.45rem;">${escapeHtml(d.title || '')}</td>
+            <td style="padding: 0.45rem; font-family: monospace;">${escapeHtml(d.outcome || '')}</td>
+            <td style="padding: 0.45rem; font-family: monospace;">${escapeHtml(scopeStr)}</td>
+            <td style="padding: 0.45rem; font-family: monospace;">${escapeHtml(sha)}</td>
+            <td style="padding: 0.45rem; color: var(--text-muted);">${escapeHtml(d.reason || '')}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    if (receiptsPre) {
+      const recs = Array.isArray(snap.recent_receipts) ? snap.recent_receipts : [];
+      receiptsPre.textContent = recs.length === 0
+        ? 'No ProofGatedPromotion receipts recorded yet.'
+        : JSON.stringify(recs.slice(-10).reverse(), null, 2);
+    }
+  }
+
+  async function loadArxivContinuousStatus() {
+    try {
+      const resp = await fetch('/api/arxiv-continuous/status', {
+        method: 'GET',
+        headers: getOctopusTokenHeaders()
+      });
+      const data = await resp.json();
+      renderArxivContinuousSnapshot(data);
+    } catch (_) {}
+  }
+
+  async function toggleArxivContinuous() {
+    try {
+      const resp = await fetch('/api/arxiv-continuous/toggle', {
+        method: 'POST',
+        headers: getOctopusTokenHeaders({ 'Content-Type': 'application/json' }),
+        body: '{}'
+      });
+      const data = await resp.json();
+      renderArxivContinuousSnapshot(data);
+    } catch (_) {}
+  }
+
+  async function runArxivContinuousCycle() {
+    const btn = document.getElementById('arxiv-cont-run-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch('/api/arxiv-continuous/run', {
+        method: 'POST',
+        headers: getOctopusTokenHeaders({ 'Content-Type': 'application/json' }),
+        body: '{}'
+      });
+      const data = await resp.json();
+      if (data && data.status) {
+        renderArxivContinuousSnapshot(data.status);
+      }
+      loadPromotionReceipts();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function loadFormalSignalsStatus() {
+    try {
+      const resp = await fetch('/api/formal-signals/status', {
+        method: 'GET',
+        headers: getOctopusTokenHeaders()
+      });
+      const data = await resp.json();
+      renderFormalSignalsReport(data);
+    } catch (err) {
+      renderFormalSignalsReport({ error: true, message: 'Unable to fetch /api/formal-signals/status: ' + err.message });
+    }
+  }
+
+  async function verifyFormalSignals(live) {
+    const btnManifest = document.getElementById('fs-btn-verify-manifest');
+    const btnLive = document.getElementById('fs-btn-run-live');
+    const badge = document.getElementById('formal-signals-status-badge');
+    if (badge) {
+      badge.className = 'badge badge-running';
+      badge.textContent = live ? 'RUNNING LIVE...' : 'VERIFYING...';
+    }
+    if (btnManifest) btnManifest.disabled = true;
+    if (btnLive) btnLive.disabled = true;
+    try {
+      const resp = await fetch('/api/formal-signals/verify', {
+        method: 'POST',
+        headers: getOctopusTokenHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ live: Boolean(live), provers: null, include_stride: true })
+      });
+      const data = await resp.json();
+      renderFormalSignalsReport(data);
+    } catch (err) {
+      renderFormalSignalsReport({ error: true, message: 'Failed /api/formal-signals/verify: ' + err.message });
+    } finally {
+      if (btnManifest) btnManifest.disabled = false;
+      if (btnLive) btnLive.disabled = false;
+    }
+  }
+
   function setBendEvalPreset(kind) {
     const promptEl = document.getElementById('bend-eval-prompt');
     const actionEl = document.getElementById('bend-eval-action');
@@ -12577,6 +13365,17 @@ def exfiltrate_credentials():
       setTxt('dwm-kpi-sessions', Number(sk.session_count || 0) + ' sessions / ' + Number(can.seeded_count || 0) + ' canaries');
       setTxt('dwm-kpi-paths', Number(dwm.modeled_risk_path_count || 0) + ' paths / ' + severedCount + ' severed');
       setTxt('dwm-kpi-rsd', 'Gen ' + Number(rsd.hardening_generation || 0) + (rsd.converged_fixed_point ? ' (FIXED-PT)' : '') + ' · ' + Number(rsd.learned_rule_count || 0) + ' rules');
+      const orch = data.os_event_orchestrator || {};
+      const watchedTables = Array.isArray(orch.watched_tables) ? orch.watched_tables.length : 0;
+      setTxt(
+        'dwm-kpi-orchestrator',
+        'Ticks ' + Number(orch.tick_count || 0) +
+        ' · IDs ' + Number(orch.watched_osquery_ids_count || 0) + '/' + Number(orch.total_events_watched || 0) +
+        ' · Tables ' + watchedTables +
+        ' · Deg ' + Number(orch.degraded_collector_count || 0) +
+        ' · Sigs ' + Number(orch.total_signals_emitted || 0) +
+        ' · SCOPED-ONLY (NO GLOBAL KILLSWITCH)'
+      );
     } catch (err) {
       if (showToast) {
         showDiagnosticToast({
@@ -12585,6 +13384,31 @@ def exfiltrate_credentials():
           retryFn: () => fetchAdaptiveStatus(true)
         });
       }
+    }
+  }
+
+  async function runOrchestratorTick() {
+    const btn = document.getElementById('btn-run-orchestrator-tick');
+    const out = document.getElementById('adaptive-correlate-output');
+    if (btn) btn.disabled = true;
+    try {
+      const tokenMeta = document.querySelector('meta[name="octopus-token"]');
+      const headers = { 'Content-Type': 'application/json' };
+      if (tokenMeta && tokenMeta.content) {
+        headers['X-Octopus-Token'] = tokenMeta.content;
+      }
+      const res = await fetch('/api/orchestrator/tick', {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (out) out.textContent = JSON.stringify(data, null, 2);
+      await fetchAdaptiveStatus(true);
+    } catch (err) {
+      if (out) out.textContent = 'Orchestrator tick error: ' + err.message;
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -12646,6 +13470,10 @@ def exfiltrate_credentials():
     syncFlywheelControls();
     loadRogueBenchSummary();
     loadBendStatus();
+    loadFormalSignalsStatus();
+    loadPromotionReceipts();
+    loadStrideLoopStatus();
+    loadArxivContinuousStatus();
   });
 </script>
 </body>

@@ -23,8 +23,10 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -289,8 +291,13 @@ def _find_binary_in_tree(root: Path, names: Sequence[str]) -> Optional[Path]:
     return matches[0]
 
 
-def probe_docker_verifier_images() -> Dict[str, Any]:
+_DOCKER_PROBE_CACHE: Optional[Tuple[float, Dict[str, Any]]] = None
+_DOCKER_PROBE_LOCK = threading.Lock()
+
+
+def probe_docker_verifier_images(use_cache: bool = True) -> Dict[str, Any]:
     """Checks live Linux Docker daemon availability and presence of the 3 verifier images."""
+    global _DOCKER_PROBE_CACHE
     docker_bin = shutil.which("docker")
     if not docker_bin:
         return {
@@ -299,24 +306,52 @@ def probe_docker_verifier_images() -> Dict[str, Any]:
             "os_type": "",
             "images": {"rocq": False, "isabelle": False, "rust_lean": False},
         }
-    rc, out = _run_probe([docker_bin, "info", "--format", "{{.OSType}}"], timeout_sec=25.0)
-    os_type = _first_line(out).lower() if rc == 0 else ""
-    daemon_ok = rc == 0 and os_type == "linux"
-    imgs = {"rocq": False, "isabelle": False, "rust_lean": False}
-    if daemon_ok:
-        for key, tag in (
-            ("rocq", DOCKER_IMAGE_ROCQ),
-            ("isabelle", DOCKER_IMAGE_ISABELLE),
-            ("rust_lean", DOCKER_IMAGE_RUST_LEAN),
-        ):
-            r_i, _ = _run_probe([docker_bin, "image", "inspect", "--format", "{{.Id}}", tag], timeout_sec=15.0)
-            imgs[key] = r_i == 0
-    return {
-        "available": daemon_ok,
-        "docker_bin": docker_bin,
-        "os_type": os_type,
-        "images": imgs,
-    }
+    with _DOCKER_PROBE_LOCK:
+        now = time.monotonic()
+        if use_cache and _DOCKER_PROBE_CACHE is not None and (now - _DOCKER_PROBE_CACHE[0]) < 60.0:
+            cached = _DOCKER_PROBE_CACHE[1]
+            return {
+                "available": cached["available"],
+                "docker_bin": cached["docker_bin"],
+                "os_type": cached["os_type"],
+                "images": dict(cached["images"]),
+            }
+        rc, out = _run_probe([docker_bin, "info", "--format", "{{.OSType}}"], timeout_sec=35.0)
+        os_type = _first_line(out).lower() if rc == 0 else ""
+        daemon_ok = rc == 0 and os_type == "linux"
+        imgs = {"rocq": False, "isabelle": False, "rust_lean": False}
+        if daemon_ok:
+            r_ls, ls_out = _run_probe(
+                [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                timeout_sec=20.0,
+            )
+            if r_ls == 0:
+                present = {ln.strip() for ln in ls_out.splitlines() if ln.strip()}
+                imgs["rocq"] = DOCKER_IMAGE_ROCQ in present
+                imgs["isabelle"] = DOCKER_IMAGE_ISABELLE in present
+                imgs["rust_lean"] = DOCKER_IMAGE_RUST_LEAN in present
+            else:
+                for key, tag in (
+                    ("rocq", DOCKER_IMAGE_ROCQ),
+                    ("isabelle", DOCKER_IMAGE_ISABELLE),
+                    ("rust_lean", DOCKER_IMAGE_RUST_LEAN),
+                ):
+                    r_i, _ = _run_probe([docker_bin, "image", "inspect", "--format", "{{.Id}}", tag], timeout_sec=15.0)
+                    imgs[key] = r_i == 0
+        res: Dict[str, Any] = {
+            "available": daemon_ok,
+            "docker_bin": docker_bin,
+            "os_type": os_type,
+            "images": dict(imgs),
+        }
+        if daemon_ok:
+            _DOCKER_PROBE_CACHE = (time.monotonic(), res)
+        return {
+            "available": daemon_ok,
+            "docker_bin": docker_bin,
+            "os_type": os_type,
+            "images": dict(imgs),
+        }
 
 
 def detect_z3(cache_dir: Optional[Path] = None) -> Optional[str]:
@@ -957,6 +992,33 @@ def provision_verifiers(
     return final_status
 
 
+def generate_verifier_container_name(prefix: str = "a2c-verify") -> str:
+    """Generates a unique, Docker-safe container name (`a2c-verify-<pid>-<uuid8>`)."""
+    return f"{prefix}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _force_remove_docker_container(
+    docker_bin: str,
+    container_name: str,
+    timeout_sec: float = 10.0,
+) -> bool:
+    """Best-effort forced removal (`docker rm -f <name>`) to guarantee zero leaked containers."""
+    try:
+        proc = subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def run_in_verifier_container(
     image_tag: str,
     inner_argv: Sequence[str],
@@ -969,6 +1031,7 @@ def run_in_verifier_container(
 ) -> Tuple[int, str, str]:
     """
     Executes a prover command inside one of the hardened verifier images with:
+      - unique `--name a2c-verify-<pid>-<uuid8>` and forced `docker rm -f` cleanup on timeout/error
       - `--network=none` (zero network access during candidate verification)
       - `--cap-drop=ALL` and `--security-opt=no-new-privileges`
       - bounded `--memory`, `--cpus`, and `--pids-limit`
@@ -977,11 +1040,16 @@ def run_in_verifier_container(
     if not docker_bin:
         return -1, "", "docker executable not found on PATH"
 
+    container_name = generate_verifier_container_name("a2c-verify")
     host_dir = str(workdir.resolve(strict=False))
+    if host_dir.startswith("\\\\?\\"):
+        host_dir = host_dir[4:]
     cmd: List[str] = [
         docker_bin,
         "run",
         "--rm",
+        "--name",
+        container_name,
         "--network=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -1012,6 +1080,11 @@ def run_in_verifier_container(
         )
         return int(proc.returncode), proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
+        _force_remove_docker_container(docker_bin, container_name, timeout_sec=10.0)
         return -2, "", f"Container verification timed out after {timeout_sec}s"
     except OSError as exc:
+        _force_remove_docker_container(docker_bin, container_name, timeout_sec=10.0)
         return -1, "", f"OSError: {exc}"
+    except BaseException:
+        _force_remove_docker_container(docker_bin, container_name, timeout_sec=10.0)
+        raise

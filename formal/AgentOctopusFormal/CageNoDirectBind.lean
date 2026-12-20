@@ -2122,4 +2122,78 @@ theorem stageMatchesRequired_covers_all_tiers :
     have h3 : (s == "cedar") = false := beq_false_of_ne hNoCedar
     simp [h1, h2, h3]
 
+/-! ### Part 6: Asymmetric Ed25519 JWKS Seals & Refusals-are-Evidence Invariants -/
+
+/-- Cryptographic signing algorithm for CAGE routing seals.
+    `EdDSA` (asymmetric Ed25519 published via `/.well-known/jwks.json`) is the default;
+    `HS256` is the legacy symmetric fallback. -/
+inductive SealAlg : Type where
+  | EdDSA
+  | HS256
+  deriving DecidableEq, Repr
+
+/-- Evidence-anchored seal consumption precondition modeling
+    `CageGovernanceEngine::verify_and_consume_seal`.
+    Requires:
+    1. Audit log contains `recordHash` (`auditContainsRecordHash = true`)
+    2. Action digest matches expected digest (`actionDigestMatches = true`)
+    3. Cryptographic signature verifies (`signatureValid = true`)
+    4. Seal has not been previously consumed (`notYetConsumed = true`)
+    5. Seal is within TTL (`withinTtl = true`). -/
+def canConsumeAnchoredSeal
+    (alg : SealAlg)
+    (auditContainsRecordHash : Bool)
+    (actionDigestMatches : Bool)
+    (signatureValid : Bool)
+    (notYetConsumed : Bool)
+    (withinTtl : Bool) : Bool :=
+  match alg with
+  | .EdDSA =>
+      auditContainsRecordHash && actionDigestMatches && signatureValid && notYetConsumed && withinTtl
+  | .HS256 =>
+      auditContainsRecordHash && actionDigestMatches && signatureValid && notYetConsumed && withinTtl
+
+/-- **Theorem (`unanchored_or_mismatched_seal_always_rejected`)**:
+    Neither an `EdDSA` nor an `HS256` routing seal can ever be consumed if its audit
+    `record_hash` is absent from `SecurityAuditLog`, if its `action_digest` does not match,
+    or if it was already consumed (replay). -/
+theorem unanchored_or_mismatched_seal_always_rejected
+    (alg : SealAlg) (a d s r t : Bool) :
+    (a = false → canConsumeAnchoredSeal alg a d s r t = false) ∧
+    (d = false → canConsumeAnchoredSeal alg a d s r t = false) ∧
+    (r = false → canConsumeAnchoredSeal alg a d s r t = false) ∧
+    (canConsumeAnchoredSeal alg a d s r t = true →
+      a = true ∧ d = true ∧ s = true ∧ r = true ∧ t = true) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro ha; subst ha; cases alg <;> simp [canConsumeAnchoredSeal]
+  · intro hd; subst hd; cases alg <;> simp [canConsumeAnchoredSeal]
+  · intro hr; subst hr; cases alg <;> simp [canConsumeAnchoredSeal]
+  · intro hOk
+    cases alg <;> simp [canConsumeAnchoredSeal] at hOk
+    · rcases hOk with ⟨⟨⟨⟨ha, hd⟩, hs⟩, hr⟩, ht⟩
+      exact ⟨ha, hd, hs, hr, ht⟩
+    · rcases hOk with ⟨⟨⟨⟨ha, hd⟩, hs⟩, hr⟩, ht⟩
+      exact ⟨ha, hd, hs, hr, ht⟩
+
+/-- Refusals-are-Evidence invariant: every CAGE verdict kind produces an audit record
+    entry when the audit log is healthy, and fails closed to `Deny` if the audit chain
+    is compromised (`auditWriteOk = false`). -/
+def enforceRefusalsAreEvidence
+    (proposed : GovernanceVerdictKind)
+    (auditWriteOk : Bool) : GovernanceVerdictKind × Bool :=
+  if auditWriteOk then
+    (proposed, true)
+  else
+    (.Deny, false)
+
+/-- **Theorem (`refusals_are_evidence_fail_closed`)**:
+    1. Whenever the audit log is healthy (`auditWriteOk = true`), EVERY verdict
+       (`Allow`, `Narrow`, `RequireApproval`, `Defer`, `Deny`) is anchored with evidence (`snd = true`).
+    2. Whenever the audit log fails to anchor (`auditWriteOk = false`), no `Allow` or `Narrow`
+       verdict can ever be emitted — the pipeline fails closed to `.Deny`. -/
+theorem refusals_are_evidence_fail_closed (v : GovernanceVerdictKind) :
+    (enforceRefusalsAreEvidence v true).2 = true ∧
+    (enforceRefusalsAreEvidence v false).1 = .Deny := by
+  constructor <;> rfl
+
 end AgentOctopusFormal

@@ -119,7 +119,10 @@ fn test_all_six_cage_substrate_endpoints_and_journal_chain() {
     let (status_att, body_att) = substrate.handle_attest();
     assert_eq!(status_att, "200 OK");
     let att_resp: CageAttestationResponse = serde_json::from_str(&body_att).unwrap();
-    assert_eq!(att_resp.attestation_type, "HOST_TPM_PCR");
+    assert!(matches!(
+        att_resp.attestation_type.as_str(),
+        "SYNTHETIC_HOST_QUOTE" | "HARDWARE_TPM_PCR"
+    ));
     assert!(att_resp.pcr_values.contains_key("0"));
     assert!(att_resp.pcr_values.contains_key("7"));
     verify_domain_separated_envelope(

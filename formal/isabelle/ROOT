@@ -1,0 +1,4 @@
+session "AgentOctopusIsabelle" = HOL +
+  options [timeout = 300]
+  theories
+    NoBreakInNoBreakOut

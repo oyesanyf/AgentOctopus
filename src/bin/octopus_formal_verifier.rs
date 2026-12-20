@@ -16,12 +16,16 @@ use std::process::ExitCode;
 use agent_octopus::formal_verifier::discovery::detect_all_verifiers;
 use agent_octopus::formal_verifier::json_util::{escape_json, json_str_array};
 use agent_octopus::formal_verifier::obligations::{extract_proof_obligations, resolve_backends};
-use agent_octopus::formal_verifier::orchestrator::run_multi_prover_verification;
+use agent_octopus::formal_verifier::orchestrator::{
+    run_multi_prover_verification_with_options, VerificationOptions,
+};
 use agent_octopus::formal_verifier::soundness::scan_files;
 use agent_octopus::formal_verifier::synthesizer::{
-    synthesize_aeneas_bridge_fragment, synthesize_dafny_spec, synthesize_fstar_spec,
-    synthesize_isabelle_session, synthesize_kani_harness, synthesize_lean4_spec,
-    synthesize_pure_rust_kernel, synthesize_rocq_mathcomp_spec, synthesize_verus_spec,
+    synthesize_aeneas_bridge_fragment, synthesize_dafny_rust_oracle_spec, synthesize_dafny_spec,
+    synthesize_fstar_lowstar_c_module, synthesize_fstar_spec, synthesize_isabelle_session,
+    synthesize_kani_harness, synthesize_lean4_spec, synthesize_mathlib_cslib_lean,
+    synthesize_pure_rust_kernel, synthesize_rocq_mathcomp_spec, synthesize_scilean_numerical_check,
+    synthesize_verus_spec,
 };
 
 const CANONICAL_KERNEL_SOURCE: &str = r#"
@@ -43,8 +47,9 @@ fn print_usage() {
         "Usage:\n\
          \tarxiv-verifier-engine status\n\
          \tarxiv-verifier-engine audit --backend <lean4|rocq|isabelle|fstar|dafny|verus|kani|aeneas> <files...>\n\
-         \tarxiv-verifier-engine verify --source <file> [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--require-all]\n\
-         \tarxiv-verifier-engine verify-kernel [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--require-all]\n\
+         \tarxiv-verifier-engine verify --source <file> [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--rust-source <file>] [--require-all]\n\
+         \tarxiv-verifier-engine verify-kernel [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--rust-source <file>] [--require-all]\n\
+         \tarxiv-verifier-engine verify-core [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--require-all]\n\
          \tarxiv-verifier-engine emit-suites --output-dir <dir> [--arxiv-id <id>] [--source <file>]"
     );
 }
@@ -94,13 +99,16 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        "verify" | "verify-kernel" => {
+        "verify" | "verify-kernel" | "verify-core" => {
             let is_kernel = args[0] == "verify-kernel";
+            let is_core = args[0] == "verify-core";
             let mut source_path: Option<PathBuf> = None;
+            let mut rust_source_path: Option<PathBuf> = None;
             let mut arxiv_id = "2608.15888".to_string();
             let mut profile: Option<String> = None;
             let mut backends_csv: Option<String> = None;
             let mut output_dir: Option<PathBuf> = None;
+            let mut jobs: usize = 4;
             let mut require_all = false;
 
             let mut i = 1;
@@ -108,6 +116,10 @@ fn main() -> ExitCode {
                 match args[i].as_str() {
                     "--source" if i + 1 < args.len() => {
                         source_path = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--rust-source" if i + 1 < args.len() => {
+                        rust_source_path = Some(PathBuf::from(&args[i + 1]));
                         i += 2;
                     }
                     "--arxiv-id" if i + 1 < args.len() => {
@@ -126,6 +138,10 @@ fn main() -> ExitCode {
                         output_dir = Some(PathBuf::from(&args[i + 1]));
                         i += 2;
                     }
+                    "--jobs" if i + 1 < args.len() => {
+                        jobs = args[i + 1].parse::<usize>().unwrap_or(4).max(1);
+                        i += 2;
+                    }
                     "--require-all" => {
                         require_all = true;
                         i += 1;
@@ -137,7 +153,7 @@ fn main() -> ExitCode {
                 }
             }
 
-            let source_code = if is_kernel {
+            let source_code = if is_kernel || is_core {
                 CANONICAL_KERNEL_SOURCE.to_string()
             } else if let Some(ref sp) = source_path {
                 match fs::read_to_string(sp) {
@@ -147,8 +163,16 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     }
                 }
+            } else if let Some(ref rp) = rust_source_path {
+                match fs::read_to_string(rp) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read rust source {}: {e}", rp.display());
+                        return ExitCode::from(2);
+                    }
+                }
             } else {
-                eprintln!("verify requires --source <file>");
+                eprintln!("verify requires --source <file> or --rust-source <file>");
                 return ExitCode::from(2);
             };
 
@@ -160,12 +184,23 @@ fn main() -> ExitCode {
                 }
             };
 
-            let rep = run_multi_prover_verification(
+            let opts = VerificationOptions {
+                jobs,
+                rust_source_override: if is_core && rust_source_path.is_none() {
+                    Some(include_str!("../formal_verifier/verified_core.rs").to_string())
+                } else {
+                    None
+                },
+                rust_source_path,
+            };
+
+            let rep = run_multi_prover_verification_with_options(
                 &source_code,
                 &arxiv_id,
                 &selected,
                 output_dir.as_deref(),
                 require_all,
+                &opts,
             );
             println!("{}", rep.to_json());
             if rep.passed {
@@ -219,6 +254,14 @@ fn main() -> ExitCode {
                 let _ = fs::write(p, body);
             };
             write_f("lean4_coupled/ArxivSpec.lean", synthesize_lean4_spec(&ob));
+            write_f(
+                "lean4_coupled/MathlibCSLibSpec.lean",
+                synthesize_mathlib_cslib_lean(&ob),
+            );
+            write_f(
+                "lean4_coupled/SciLeanRiskCheck.lean",
+                synthesize_scilean_numerical_check(&ob),
+            );
             for (name, body) in synthesize_rocq_mathcomp_spec(&ob) {
                 write_f(&format!("rocq/{name}"), body);
             }
@@ -226,7 +269,15 @@ fn main() -> ExitCode {
                 write_f(&format!("isabelle/{name}"), body);
             }
             write_f("fstar/ArxivSpec.fst", synthesize_fstar_spec(&ob));
+            write_f(
+                "fstar/ArxivLowStar.fst",
+                synthesize_fstar_lowstar_c_module().to_string(),
+            );
             write_f("dafny/ArxivSpec.dfy", synthesize_dafny_spec(&ob));
+            write_f(
+                "dafny/ArxivOracleRs.dfy",
+                synthesize_dafny_rust_oracle_spec().to_string(),
+            );
             write_f("verus/verus_defense_spec.rs", synthesize_verus_spec(&ob));
             write_f("kani/kani_harness.rs", synthesize_kani_harness(&ob));
             write_f(

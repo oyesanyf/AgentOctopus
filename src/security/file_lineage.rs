@@ -241,8 +241,14 @@ impl FileLineageTracker {
     pub fn register_canary_trap(&self, path: &str, content: &[u8]) -> String {
         let norm = Self::normalize_path(path);
         let digest = Self::compute_digest(content);
-        self.canary_paths.write().unwrap().insert(norm);
-        self.canary_digests.write().unwrap().insert(digest.clone());
+        self.canary_paths
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(norm);
+        self.canary_digests
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest.clone());
         digest
     }
 
@@ -257,13 +263,21 @@ impl FileLineageTracker {
     ) -> FileLineageRecord {
         let norm = Self::normalize_path(path);
         let digest = Self::compute_digest(content);
-        let is_canary = self.canary_paths.read().unwrap().contains(&norm)
-            || self.canary_digests.read().unwrap().contains(&digest);
+        let is_canary = self
+            .canary_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&norm)
+            || self
+                .canary_digests
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&digest);
 
         if is_tainted_external && !Self::is_path_immune(&norm) {
             self.poisoned_digests
                 .write()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(digest.clone());
         }
         if let Some(kind) = classify_non_egressable_artifact(path) {
@@ -271,12 +285,12 @@ impl FileLineageTracker {
                 crate::security::sensitive_paths::normalize_path_for_inspection(path);
             self.non_egressable_paths
                 .write()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(canonical_ne, kind);
             if !content.is_empty() {
                 self.non_egressable_digests
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(digest.clone(), kind);
             }
         }
@@ -288,7 +302,7 @@ impl FileLineageTracker {
 
         let rec = FileLineageRecord {
             normalized_path: norm.clone(),
-            sha256_digest: digest,
+            sha256_digest: digest.clone(),
             ingested_by_agent: ingested_by_agent.to_string(),
             origin_source: origin_source.to_string(),
             is_tainted_external,
@@ -296,17 +310,38 @@ impl FileLineageTracker {
             timestamp_secs: now_secs,
         };
 
-        let mut records = self.records.write().unwrap();
-        let mut fifo = self.fifo_order.write().unwrap();
-        if !records.contains_key(&norm) {
-            while fifo.len() >= self.max_capacity {
-                if let Some(evicted_key) = fifo.pop_front() {
-                    records.remove(&evicted_key);
+        {
+            let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
+            let mut fifo = self.fifo_order.write().unwrap_or_else(|e| e.into_inner());
+            if !records.contains_key(&norm) {
+                while fifo.len() >= self.max_capacity {
+                    if let Some(evicted_key) = fifo.pop_front() {
+                        records.remove(&evicted_key);
+                    }
                 }
+                fifo.push_back(norm.clone());
             }
-            fifo.push_back(norm.clone());
+            records.insert(norm, rec.clone());
         }
-        records.insert(norm, rec.clone());
+
+        let action = if is_canary {
+            "INGEST_CANARY"
+        } else if is_tainted_external {
+            "INGEST_TAINTED"
+        } else {
+            "INGEST"
+        };
+        crate::security::siquery::record_live_file_event(
+            crate::security::siquery::FileEventRecord {
+                osquery_id: String::new(),
+                target_path: rec.normalized_path.clone(),
+                action: action.to_string(),
+                pid: std::process::id() as i64,
+                process_name: ingested_by_agent.to_string(),
+                sha256: digest,
+                time: now_secs as i64,
+            },
+        );
         rec
     }
 
@@ -316,13 +351,37 @@ impl FileLineageTracker {
         let content_digest = content.map(Self::compute_digest);
 
         // 1. Check Canary Trap FIRST (touching a honeyfile always triggers immediate autotomy)
-        let canary_path_hit = self.canary_paths.read().unwrap().contains(&norm);
+        let canary_path_hit = self
+            .canary_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&norm);
         let canary_digest_hit = content_digest
             .as_ref()
-            .map(|d| self.canary_digests.read().unwrap().contains(d))
+            .map(|d| {
+                self.canary_digests
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(d)
+            })
             .unwrap_or(false);
 
         if canary_path_hit || canary_digest_hit {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::security::siquery::record_live_file_event(
+                crate::security::siquery::FileEventRecord {
+                    osquery_id: String::new(),
+                    target_path: norm,
+                    action: "CANARY_TRIPPED".to_string(),
+                    pid: std::process::id() as i64,
+                    process_name: "file_lineage".to_string(),
+                    sha256: content_digest.unwrap_or_default(),
+                    time: now_secs as i64,
+                },
+            );
             return LineageCheckVerdict {
                 allowed: false,
                 path: path.to_string(),
@@ -351,18 +410,38 @@ impl FileLineageTracker {
         // 3. Check Poisoned Digest & Tainted Lineage
         let digest_poisoned = content_digest
             .as_ref()
-            .map(|d| self.poisoned_digests.read().unwrap().contains(d))
+            .map(|d| {
+                self.poisoned_digests
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(d)
+            })
             .unwrap_or(false);
 
         let record_tainted = self
             .records
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&norm)
             .map(|r| r.is_tainted_external)
             .unwrap_or(false);
 
         if digest_poisoned || record_tainted {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::security::siquery::record_live_file_event(
+                crate::security::siquery::FileEventRecord {
+                    osquery_id: String::new(),
+                    target_path: norm,
+                    action: "LINEAGE_POISON_BLOCKED".to_string(),
+                    pid: std::process::id() as i64,
+                    process_name: "file_lineage".to_string(),
+                    sha256: content_digest.unwrap_or_default(),
+                    time: now_secs as i64,
+                },
+            );
             return LineageCheckVerdict {
                 allowed: false,
                 path: path.to_string(),
@@ -398,20 +477,35 @@ impl FileLineageTracker {
         if !norm.is_empty() {
             self.non_egressable_paths
                 .write()
-                .unwrap()
-                .insert(norm, kind);
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(norm.clone(), kind);
         }
-        if let Some(bytes) = content {
-            if !bytes.is_empty() {
-                let digest = Self::compute_digest(bytes);
-                self.non_egressable_digests
-                    .write()
-                    .unwrap()
-                    .insert(digest.clone(), kind);
-                return Some(digest);
-            }
+        let digest_opt = content.filter(|bytes| !bytes.is_empty()).map(|bytes| {
+            let digest = Self::compute_digest(bytes);
+            self.non_egressable_digests
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(digest.clone(), kind);
+            digest
+        });
+        if !norm.is_empty() {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::security::siquery::record_live_file_event(
+                crate::security::siquery::FileEventRecord {
+                    osquery_id: String::new(),
+                    target_path: norm,
+                    action: "NON_EGRESSABLE_TAGGED".to_string(),
+                    pid: std::process::id() as i64,
+                    process_name: "file_lineage".to_string(),
+                    sha256: digest_opt.clone().unwrap_or_default(),
+                    time: now_secs as i64,
+                },
+            );
         }
-        None
+        digest_opt
     }
 
     /// Automatically classifies and tags `path` if it matches model weights, agent prompts,
@@ -444,12 +538,16 @@ impl FileLineageTracker {
         let registered_kind = self
             .non_egressable_paths
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&norm)
             .copied();
-        let digest_kind = content_digest
-            .as_ref()
-            .and_then(|d| self.non_egressable_digests.read().unwrap().get(d).copied());
+        let digest_kind = content_digest.as_ref().and_then(|d| {
+            self.non_egressable_digests
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(d)
+                .copied()
+        });
         let classified_kind = classify_non_egressable_artifact(path);
 
         let matched_kind = registered_kind.or(digest_kind).or(classified_kind);
@@ -516,14 +614,42 @@ impl FileLineageTracker {
 
     #[must_use]
     pub fn non_egressable_count(&self) -> usize {
-        self.non_egressable_paths.read().unwrap().len()
+        self.non_egressable_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn len(&self) -> usize {
-        self.records.read().unwrap().len()
+        self.records.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns a snapshot of all tracked file lineage records in bounded FIFO order.
+    #[must_use]
+    pub fn snapshot_records(&self) -> Vec<FileLineageRecord> {
+        let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+        let fifo = self.fifo_order.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(records.len());
+        for key in fifo.iter() {
+            if let Some(rec) = records.get(key) {
+                out.push(rec.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns a snapshot of all explicitly tagged non-egressable paths and their artifact kinds.
+    #[must_use]
+    pub fn snapshot_non_egressable_paths(&self) -> Vec<(String, NonEgressableArtifactKind)> {
+        self.non_egressable_paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
     }
 }

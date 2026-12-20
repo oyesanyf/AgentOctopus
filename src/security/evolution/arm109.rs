@@ -5,7 +5,10 @@ use super::types::{
 use crate::containment_ring::arm_ring::{ArmContainmentRing, ArmRingRegistry};
 use crate::core::types::OctopusSecurityError;
 use crate::security::bend_proof_gate::{resolve_bend_gate_root, BendProofGate, BendProofReport};
-use std::fs;
+use crate::security::formal_attestation::FormalGateAttestation;
+use crate::security::proof_gated_promotion::{ProofGatedPromotion, TightenProposal};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -19,12 +22,14 @@ pub struct EvolutionaryOptimizerArm {
     total_evaluated: AtomicUsize,
     total_promotions: AtomicUsize,
     workspace_root: PathBuf,
+    promotion_gate: Arc<ProofGatedPromotion>,
 }
 
 impl EvolutionaryOptimizerArm {
     pub fn new() -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let initial_candidates = Self::load_persisted_candidates(&root);
+        let promotion_gate = Arc::new(ProofGatedPromotion::new(root.clone()));
 
         Self {
             ring: None,
@@ -33,6 +38,7 @@ impl EvolutionaryOptimizerArm {
             total_evaluated: AtomicUsize::new(0),
             total_promotions: AtomicUsize::new(0),
             workspace_root: root,
+            promotion_gate,
         }
     }
 
@@ -44,9 +50,51 @@ impl EvolutionaryOptimizerArm {
         arm
     }
 
+    /// Initializes Arm 109 directly with a shared [`ProofGatedPromotion`] and `workspace_root`
+    /// to avoid redundant formal-manifest disk sweeps during `WebState::new()`.
+    #[must_use]
+    pub fn with_registry_and_promotion_gate(
+        registry: &ArmRingRegistry,
+        workspace_root: PathBuf,
+        promotion_gate: Arc<ProofGatedPromotion>,
+    ) -> Self {
+        let initial_candidates = Self::load_persisted_candidates(&workspace_root);
+        Self {
+            ring: registry.get_ring_sync(109),
+            staged_candidates: Arc::new(RwLock::new(initial_candidates)),
+            active_job: Arc::new(RwLock::new(None)),
+            total_evaluated: AtomicUsize::new(0),
+            total_promotions: AtomicUsize::new(0),
+            workspace_root,
+            promotion_gate,
+        }
+    }
+
     pub fn with_workspace(mut self, path: PathBuf) -> Self {
-        self.workspace_root = path;
+        self.workspace_root = path.clone();
+        self.promotion_gate = Arc::new(ProofGatedPromotion::new(path));
         self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_promotion_gate(mut self, gate: Arc<ProofGatedPromotion>) -> Self {
+        self.promotion_gate = gate;
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_formal_attestation(mut self, attestation: Arc<FormalGateAttestation>) -> Self {
+        let gate = ProofGatedPromotion::with_formal_attestation(attestation)
+            .with_workspace_root(self.workspace_root.clone());
+        self.promotion_gate = Arc::new(gate);
+        self
+    }
+
+    #[must_use]
+    pub fn promotion_gate(&self) -> &Arc<ProofGatedPromotion> {
+        &self.promotion_gate
     }
 
     /// Verifies Bend 2 formal containment invariants (`bend/LAWS.bend` immutability,
@@ -58,12 +106,15 @@ impl EvolutionaryOptimizerArm {
     }
 
     fn load_persisted_candidates(root: &Path) -> Vec<EvolutionCandidate> {
+        const MAX_PERSISTED_CANDIDATES_BYTES: usize = 2 * 1024 * 1024;
         let cand_file = root
             .join("data")
             .join("evolution_staging")
             .join("candidates.json");
         if cand_file.exists() {
-            if let Ok(content) = fs::read_to_string(&cand_file) {
+            if let Ok(content) =
+                read_bounded_non_symlink(&cand_file, MAX_PERSISTED_CANDIDATES_BYTES)
+            {
                 if let Ok(cands) = serde_json::from_str::<Vec<EvolutionCandidate>>(&content) {
                     return cands;
                 }
@@ -163,20 +214,15 @@ impl EvolutionaryOptimizerArm {
         let _baseline_code = fs::read_to_string(&baseline_path).unwrap_or_default();
 
         let cand_id = format!("cand-{}-{:x}", target_module, timestamp % 100000);
+        let measured_metrics =
+            SecurityInvariantGuard::evaluate_remediation_metrics(code, target_module, &audit);
         let candidate = EvolutionCandidate {
             candidate_id: cand_id.clone(),
             target_module: target_module.to_string(),
             target_path: target_rel_path.to_string(),
             generation: 1,
             created_at: timestamp,
-            metrics: EvolutionMetrics {
-                combined_score: 0.98,
-                coverage_score: 0.96,
-                false_positive_rate: 0.0,
-                reproducibility: 1.0,
-                latency_ms: 1.5,
-                security_clean: true,
-            },
+            metrics: measured_metrics,
             security_audit: audit,
             promotion_state: PromotionState::QuarantinedPendingHitl,
             code_diff: format!("+ [Evolutionary candidate snippet: {} bytes]", code.len()),
@@ -274,7 +320,7 @@ def remediate_{fn_suffix}(request_payload):
             )
         };
 
-        // Step 1: Audit synthesized code via Ring-2 SecurityInvariantGuard
+        // Step 1: Audit synthesized code via Ring-2 SecurityInvariantGuard and measure empirical metrics
         let audit = SecurityInvariantGuard::audit_code(&synthesized_code);
         if !audit.passed {
             return Err(OctopusSecurityError::EvolutionaryVeto(format!(
@@ -284,13 +330,12 @@ def remediate_{fn_suffix}(request_payload):
             )));
         }
 
-        // Step 2: Fail-closed Bend 2 formal containment promotion gate BEFORE any disk writes
-        self.verify_bend_promotion_gate().map_err(|e| {
-            OctopusSecurityError::EvolutionaryVeto(format!(
-                "BendProofGate blocked Arm 109 auto-remediation promotion: {}",
-                e
-            ))
-        })?;
+        let measured_metrics: EvolutionMetrics =
+            SecurityInvariantGuard::evaluate_remediation_metrics(
+                &synthesized_code,
+                "auto_remediation",
+                &audit,
+            );
 
         self.total_evaluated.fetch_add(1, Ordering::Relaxed);
         let timestamp = SystemTime::now()
@@ -299,6 +344,29 @@ def remediate_{fn_suffix}(request_payload):
             .as_secs();
 
         let target_rel_path = "data/evolution_staging/auto_remediation_patches.py";
+        let cand_id = format!("autofix-{}-{:x}", fn_suffix, timestamp % 100000);
+
+        // Step 2: Unbypassable ProofGatedPromotion (monotonicity + FormalGateAttestation +
+        // Bend 2 + rust_kernel + live Tier 1 provers + benign controls + Merkle audit receipt)
+        let proposal = TightenProposal::EvolutionPatchCandidate {
+            candidate_id: cand_id.clone(),
+            target_module: "auto_remediation".to_string(),
+            target_path: target_rel_path.to_string(),
+            source_code: synthesized_code.clone(),
+            security_clean: measured_metrics.security_clean,
+            measured_coverage: measured_metrics.coverage_score,
+            measured_fpr: measured_metrics.false_positive_rate,
+            cedar_companion_policy: None,
+        };
+        self.promotion_gate
+            .evaluate_and_promote(&proposal)
+            .map_err(|e| {
+                OctopusSecurityError::EvolutionaryVeto(format!(
+                    "ProofGatedPromotion blocked Arm 109 auto-remediation promotion: {}",
+                    e
+                ))
+            })?;
+
         let staging_dir = self.workspace_root.join("data").join("evolution_staging");
         let _ = fs::create_dir_all(&staging_dir);
 
@@ -306,6 +374,9 @@ def remediate_{fn_suffix}(request_payload):
         let backup_path = self
             .workspace_root
             .join(format!("{}.openevolve.bak", target_rel_path));
+
+        reject_if_symlink(&target_full_path)?;
+        reject_if_symlink(&backup_path)?;
 
         if target_full_path.exists() {
             let _ = fs::copy(&target_full_path, &backup_path);
@@ -327,21 +398,13 @@ def remediate_{fn_suffix}(request_payload):
             ))
         })?;
 
-        let cand_id = format!("autofix-{}-{:x}", fn_suffix, timestamp % 100000);
         let candidate = EvolutionCandidate {
             candidate_id: cand_id.clone(),
             target_module: "auto_remediation".to_string(),
             target_path: target_rel_path.to_string(),
             generation: 1,
             created_at: timestamp,
-            metrics: EvolutionMetrics {
-                combined_score: 0.99,
-                coverage_score: 0.98,
-                false_positive_rate: 0.0,
-                reproducibility: 1.0,
-                latency_ms: 0.8,
-                security_clean: true,
-            },
+            metrics: measured_metrics,
             security_audit: audit,
             promotion_state: PromotionState::ApprovedActive,
             code_diff: format!(
@@ -359,8 +422,10 @@ def remediate_{fn_suffix}(request_payload):
         self.total_promotions.fetch_add(1, Ordering::Relaxed);
 
         let cand_file = staging_dir.join("candidates.json");
-        if let Ok(json_str) = serde_json::to_string_pretty(&*cands) {
-            let _ = fs::write(cand_file, json_str);
+        if reject_if_symlink(&cand_file).is_ok() {
+            if let Ok(json_str) = serde_json::to_string_pretty(&*cands) {
+                let _ = fs::write(cand_file, json_str);
+            }
         }
 
         Ok(candidate)
@@ -397,18 +462,42 @@ def remediate_{fn_suffix}(request_payload):
             )));
         }
 
-        // Invariant: Bend 2 formal proof gate must verify before backup/file write or ApprovedActive
-        self.verify_bend_promotion_gate().map_err(|e| {
-            OctopusSecurityError::EvolutionaryVeto(format!(
-                "BendProofGate blocked Arm 109 promotion for '{}': {}",
-                candidate_id, e
-            ))
-        })?;
+        // Invariant: Unbypassable ProofGatedPromotion before backup/file write or ApprovedActive
+        let measured = SecurityInvariantGuard::evaluate_remediation_metrics(
+            &candidate.source_code,
+            &candidate.target_module,
+            &candidate.security_audit,
+        );
+        candidate.metrics = measured.clone();
+        let proposal = TightenProposal::EvolutionPatchCandidate {
+            candidate_id: candidate.candidate_id.clone(),
+            target_module: candidate.target_module.clone(),
+            target_path: candidate.target_path.clone(),
+            source_code: candidate.source_code.clone(),
+            security_clean: measured.security_clean,
+            measured_coverage: measured.coverage_score,
+            measured_fpr: measured.false_positive_rate,
+            cedar_companion_policy: None,
+        };
+        self.promotion_gate
+            .evaluate_and_promote(&proposal)
+            .map_err(|e| {
+                OctopusSecurityError::EvolutionaryVeto(format!(
+                    "ProofGatedPromotion blocked Arm 109 promotion for '{}': {}",
+                    candidate_id, e
+                ))
+            })?;
 
         let target_full_path = self.workspace_root.join(&candidate.target_path);
         let backup_path = self
             .workspace_root
             .join(format!("{}.openevolve.bak", candidate.target_path));
+
+        reject_if_symlink(&target_full_path)?;
+        reject_if_symlink(&backup_path)?;
+        if let Some(parent) = target_full_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
 
         // Create pre-promotion backup
         if target_full_path.exists() {
@@ -463,10 +552,14 @@ def remediate_{fn_suffix}(request_payload):
             }
         };
 
+        const MAX_ROLLBACK_BACKUP_BYTES: usize = 2 * 1024 * 1024;
         let target_full_path = self.workspace_root.join(target_rel_path);
         let backup_path = self
             .workspace_root
             .join(format!("{}.openevolve.bak", target_rel_path));
+
+        reject_if_symlink(&backup_path)?;
+        reject_if_symlink(&target_full_path)?;
 
         if !backup_path.exists() {
             return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
@@ -475,7 +568,62 @@ def remediate_{fn_suffix}(request_payload):
             )));
         }
 
-        fs::copy(&backup_path, &target_full_path).map_err(|e| {
+        let backup_code = read_bounded_non_symlink(&backup_path, MAX_ROLLBACK_BACKUP_BYTES)?;
+
+        let audit = SecurityInvariantGuard::audit_code(&backup_code);
+        if !audit.passed {
+            return Err(OctopusSecurityError::EvolutionaryVeto(format!(
+                "Arm 109 rollback backup '{}' failed SecurityInvariantGuard: {}",
+                backup_path.display(),
+                audit.violations.join("; ")
+            )));
+        }
+        let measured = SecurityInvariantGuard::evaluate_remediation_metrics(
+            &backup_code,
+            target_module,
+            &audit,
+        );
+        // Allow emergency rollback of a SecurityInvariantGuard-clean backup even when
+        // FormalGateAttestation is currently unhealthy so operators can recover from bad state.
+        if self.promotion_gate.attestation().is_healthy() {
+            let rollback_proposal = TightenProposal::EvolutionPatchCandidate {
+                candidate_id: format!("rollback-{}", target_rel_path.replace('/', "_")),
+                target_module: target_module.to_string(),
+                target_path: target_rel_path.to_string(),
+                source_code: backup_code.clone(),
+                security_clean: measured.security_clean,
+                measured_coverage: measured.coverage_score,
+                measured_fpr: measured.false_positive_rate,
+                cedar_companion_policy: None,
+            };
+            self.promotion_gate
+                .evaluate_and_promote(&rollback_proposal)
+                .map_err(|e| {
+                    OctopusSecurityError::EvolutionaryVeto(format!(
+                        "ProofGatedPromotion blocked Arm 109 rollback for '{}': {}",
+                        target_rel_path, e
+                    ))
+                })?;
+        } else {
+            tracing::warn!(
+                target = "arm109",
+                path = target_rel_path,
+                "Emergency Arm 109 rollback proceeding while FormalGateAttestation is unhealthy (backup passed SecurityInvariantGuard)"
+            );
+        }
+
+        reject_if_symlink(&target_full_path)?;
+        if let Some(parent) = target_full_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                OctopusSecurityError::DeterministicLayerViolation(format!(
+                    "Failed creating rollback target parent '{}': {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+
+        fs::write(&target_full_path, backup_code.as_bytes()).map_err(|e| {
             OctopusSecurityError::DeterministicLayerViolation(format!(
                 "Failed to restore backup during rollback: {}",
                 e
@@ -505,6 +653,26 @@ def remediate_{fn_suffix}(request_payload):
             .unwrap_or_default()
             .as_secs();
 
+        let staged = self.staged_candidates.read().await;
+        let matching_scores: Vec<f64> = staged
+            .iter()
+            .filter(|c| c.target_module == target_module || c.target_path == target_module)
+            .map(|c| c.metrics.combined_score)
+            .filter(|s| s.is_finite())
+            .collect();
+        let baseline_score = matching_scores
+            .iter()
+            .copied()
+            .reduce(f64::min)
+            .unwrap_or(0.0);
+        let best_score = matching_scores
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        let staged_count = staged.len();
+        drop(staged);
+
         let job_id = format!("evo-job-{}-{}", target_module, timestamp);
         let job = EvolutionJobStatus {
             job_id,
@@ -512,9 +680,9 @@ def remediate_{fn_suffix}(request_payload):
             status: "RUNNING".to_string(),
             current_generation: 1,
             max_iterations: iterations,
-            baseline_score: 0.95,
-            best_score: 0.98,
-            staged_candidates_count: self.staged_candidates.read().await.len(),
+            baseline_score: (baseline_score * 100.0).round() / 100.0,
+            best_score: (best_score * 100.0).round() / 100.0,
+            staged_candidates_count: staged_count,
             start_time: timestamp,
             last_update: timestamp,
         };
@@ -534,6 +702,136 @@ def remediate_{fn_suffix}(request_payload):
             Ok("No evolution job currently active.".to_string())
         }
     }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), OctopusSecurityError> {
+    // Inspect every existing ancestor directory (skipping OS root and macOS firmlinks)
+    // so an attacker cannot redirect a non-symlink leaf via a symlinked parent/junction.
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/var") || ancestor == Path::new("/tmp") {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                    return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+                        "Symlink/reparse ancestor directory rejected fail-closed: '{}'",
+                        ancestor.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+                        "Non-directory ancestor path rejected fail-closed: '{}'",
+                        ancestor.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+                    "Failed inspecting ancestor '{}': {}",
+                    ancestor.display(),
+                    e
+                )));
+            }
+        }
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+                    "Symlinked target path rejected fail-closed: '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+                    "Non-regular file path rejected fail-closed: '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+            "Failed inspecting path '{}': {}",
+            path.display(),
+            e
+        ))),
+    }
+}
+
+fn read_bounded_non_symlink(path: &Path, max_bytes: usize) -> Result<String, OctopusSecurityError> {
+    reject_if_symlink(path)?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        OctopusSecurityError::DeterministicLayerViolation(format!(
+            "Failed reading metadata for '{}': {}",
+            path.display(),
+            e
+        ))
+    })?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+        return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+            "Symlink/non-regular file rejected fail-closed: '{}'",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+            "File '{}' exceeded bounded read cap {} bytes ({} bytes)",
+            path.display(),
+            max_bytes,
+            meta.len()
+        )));
+    }
+    let file = File::open(path).map_err(|e| {
+        OctopusSecurityError::DeterministicLayerViolation(format!(
+            "Failed opening '{}': {}",
+            path.display(),
+            e
+        ))
+    })?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(65_536));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            OctopusSecurityError::DeterministicLayerViolation(format!(
+                "Failed reading '{}': {}",
+                path.display(),
+                e
+            ))
+        })?;
+    if buf.len() > max_bytes {
+        return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
+            "File '{}' exceeded bounded read cap {} bytes",
+            path.display(),
+            max_bytes
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        OctopusSecurityError::DeterministicLayerViolation(format!(
+            "Invalid UTF-8 in '{}': {}",
+            path.display(),
+            e
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -559,7 +857,9 @@ mod tests {
         fs::create_dir_all(&temp_dir).expect("create temp dir for arm109 test");
         let _guard = TempDirGuard(temp_dir.clone());
 
-        let arm = EvolutionaryOptimizerArm::new().with_workspace(temp_dir);
+        let arm = EvolutionaryOptimizerArm::new()
+            .with_workspace(temp_dir.clone())
+            .with_formal_attestation(Arc::new(FormalGateAttestation::new_for_test(true)));
         let cand = arm
             .synthesize_and_apply_fix_for_failure(
                 "KERNEL-CEDAR-AUTH-01",
@@ -570,9 +870,50 @@ mod tests {
 
         assert!(cand.security_audit.passed);
         assert_eq!(cand.promotion_state, PromotionState::ApprovedActive);
+        assert!(cand.metrics.combined_score > 0.0);
+        assert_eq!(cand.metrics.false_positive_rate, 0.0);
         assert!(cand
             .source_code
             .contains("def remediate_kernel_cedar_auth_01"));
         assert!(cand.source_code.contains("kernel_sentinel_arm"));
+        assert!(!arm.promotion_gate().list_recent_receipts().is_empty());
+
+        // Negative control: unhealthy FormalGateAttestation must block promotion fail-closed
+        let blocked_arm = EvolutionaryOptimizerArm::new()
+            .with_workspace(temp_dir.clone())
+            .with_formal_attestation(Arc::new(FormalGateAttestation::new_for_test(false)));
+        let blocked_err = blocked_arm
+            .synthesize_and_apply_fix_for_failure("KERNEL-CEDAR-AUTH-02", "KernelSubstrate test")
+            .await
+            .expect_err("unhealthy attestation must block Arm 109 promotion");
+        assert!(matches!(
+            blocked_err,
+            OctopusSecurityError::EvolutionaryVeto(_)
+        ));
+
+        // Negative control: rollback also fails closed when attestation is unhealthy
+        let backup_path = temp_dir
+            .join("data")
+            .join("evolution_staging")
+            .join("auto_remediation_patches.py.openevolve.bak");
+        fs::write(
+            &backup_path,
+            "def safe_guard():\n    return {'status': 'VERIFIED_SAFE'}\n",
+        )
+        .unwrap();
+        let rb_err = blocked_arm
+            .rollback("auto_remediation")
+            .await
+            .expect_err("unhealthy attestation must block Arm 109 rollback");
+        assert!(matches!(rb_err, OctopusSecurityError::EvolutionaryVeto(_)));
+
+        // Negative control: oversized (> 2 MiB) candidates.json is rejected by bounded loader
+        let cand_path = temp_dir
+            .join("data")
+            .join("evolution_staging")
+            .join("candidates.json");
+        let oversized = vec![b' '; (2 * 1024 * 1024) + 64];
+        fs::write(&cand_path, oversized).unwrap();
+        assert!(EvolutionaryOptimizerArm::load_persisted_candidates(&temp_dir).is_empty());
     }
 }

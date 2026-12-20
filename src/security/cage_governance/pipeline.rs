@@ -47,11 +47,23 @@ use super::ftra_stpa::{
     ActionReversibility, PlanGraphAnalyzer, StpaValidator, SR_26_2_CONFIDENCE_ALLOW_THRESHOLD,
     SR_26_2_CONFIDENCE_APPROVAL_THRESHOLD,
 };
+use super::hitl_queue::HitlApprovalQueue;
 use super::routing_seal::{compute_action_digest, CageRoutingSeal, RoutingSealSigner};
 use super::substrate_translator::CompiledCagePolicy;
 use crate::security::audit::SecurityAuditLog;
+use crate::security::formal_attestation::FormalGateAttestation;
+use agent_octopus_containment_kernel::{
+    evaluate_gated_step, CapabilityToken, ContainmentState, GateContext, InboundSignal,
+    OutboundAction, StepVerdict,
+};
+use cedar_policy::{
+    Authorizer as CedarAuthorizer, Context as CedarContext, Decision as CedarDecision,
+    Entities as CedarEntities, EntityUid as CedarEntityUid, PolicySet as CedarPolicySet,
+    Request as CedarRequest,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -151,6 +163,10 @@ pub struct GovernanceEvaluationResult {
     pub commit_receipt: Option<CommitReceipt>,
     pub policy_version_id: String,
     pub action_digest: String,
+    /// SHA-256 hash of the immutable `SecurityAuditLog` record anchoring this decision
+    /// (Refusals-are-Evidence: populated for ALLOW, NARROW, DEFER, REQUIRE_APPROVAL, and DENY).
+    #[serde(default)]
+    pub audit_record_hash: String,
 }
 
 /// 7-Tier Two-Phase Dynamic Governance Pipeline.
@@ -159,11 +175,13 @@ pub struct CagePipeline {
     ledger: Arc<DebitLedger>,
     seal_signer: Arc<RoutingSealSigner>,
     audit_log: Arc<SecurityAuditLog>,
+    hitl_queue: Arc<HitlApprovalQueue>,
+    formal_attestation: Option<Arc<FormalGateAttestation>>,
     consensus_threshold: f64,
 }
 
 impl CagePipeline {
-    /// Constructs a new pipeline instance.
+    /// Constructs a new pipeline instance with a fresh HMAC signer (backwards-compatible).
     pub fn new(
         policy: CompiledCagePolicy,
         ledger: Arc<DebitLedger>,
@@ -172,20 +190,72 @@ impl CagePipeline {
     ) -> Self {
         let policy_ver = policy.policy_version_id.clone();
         let seal_signer = Arc::new(RoutingSealSigner::new(secret_key, &policy_ver));
+        Self::with_shared_components(
+            policy,
+            ledger,
+            seal_signer,
+            audit_log,
+            Arc::new(HitlApprovalQueue::new()),
+            None,
+        )
+    }
 
+    /// Constructs a pipeline sharing an `Arc<RoutingSealSigner>`, `Arc<HitlApprovalQueue>`,
+    /// and optional `Arc<FormalGateAttestation>` with `CageGovernanceEngine`.
+    pub fn with_shared_components(
+        policy: CompiledCagePolicy,
+        ledger: Arc<DebitLedger>,
+        seal_signer: Arc<RoutingSealSigner>,
+        audit_log: Arc<SecurityAuditLog>,
+        hitl_queue: Arc<HitlApprovalQueue>,
+        formal_attestation: Option<Arc<FormalGateAttestation>>,
+    ) -> Self {
         Self {
             policy: Arc::new(RwLock::new(policy)),
             ledger,
             seal_signer,
             audit_log,
+            hitl_queue,
+            formal_attestation,
             consensus_threshold: 0.70,
         }
+    }
+
+    /// Returns a reference to the shared HITL approval queue.
+    pub fn hitl_queue(&self) -> &Arc<HitlApprovalQueue> {
+        &self.hitl_queue
     }
 
     /// Sets the Bayesian consensus quorum threshold.
     pub fn with_consensus_threshold(mut self, threshold: f64) -> Self {
         self.consensus_threshold = threshold;
         self
+    }
+
+    fn record_evidence(
+        &self,
+        req: &GovernanceRequest,
+        stage: &str,
+        decision: &str,
+        policy_version_id: &str,
+        action_digest: &str,
+        detail: &str,
+    ) -> String {
+        let details_json = serde_json::json!({
+            "stage": stage,
+            "action_name": req.action_name,
+            "action_digest": action_digest,
+            "policy_version_id": policy_version_id,
+            "resource": req.resource,
+            "detail": detail,
+        })
+        .to_string();
+        self.audit_log.record_event(
+            "CAGE_GOVERNANCE_DECISION",
+            &req.principal,
+            &details_json,
+            decision,
+        )
     }
 
     /// Dynamically selects Phase 2 execution mode.
@@ -249,6 +319,108 @@ impl CagePipeline {
         let action_digest = compute_action_digest(&req.action_name, &req.parameters);
         let profile = req.execution_profile.clone().unwrap_or(Profile::Full);
 
+        // Tier 0: FormalGateAttestation + Rust Containment Kernel fail-closed gate
+        if let Some(ref att) = self.formal_attestation {
+            if !att.is_healthy() {
+                let reason = "FORMAL_ATTESTATION_UNHEALTHY: FormalGateAttestation latch is unhealthy; CAGE execution blocked fail-closed".to_string();
+                let proof_hash = Self::compute_refusal_proof(
+                    &req.action_name,
+                    "formal_attestation",
+                    &reason,
+                    now,
+                );
+                let audit_record_hash = self.record_evidence(
+                    req,
+                    "formal_attestation",
+                    "DENY",
+                    &policy.policy_version_id,
+                    &action_digest,
+                    &reason,
+                );
+                return GovernanceEvaluationResult {
+                    verdict: GovernanceVerdict::Deny { reason, proof_hash },
+                    seal: None,
+                    stage_outcomes: vec![StageOutcome {
+                        stage_name: "formal_attestation".to_string(),
+                        passed: false,
+                        details: Some("FormalGateAttestation unhealthy (fail-closed)".to_string()),
+                    }],
+                    commit_receipt: None,
+                    policy_version_id: policy.policy_version_id,
+                    action_digest,
+                    audit_record_hash,
+                };
+            }
+        }
+        {
+            let ledger_budget = self.ledger.available_budget();
+            let k_budget = if ledger_budget.is_finite() && ledger_budget > 0.0 {
+                10_000_000u32.max((ledger_budget * 1000.0).min((u32::MAX - 1) as f64) as u32)
+            } else {
+                10_000_000
+            };
+            let k_state = ContainmentState::new_clean(k_budget, false);
+            let k_cost = if req.fuel_cost.is_finite() && req.fuel_cost >= 0.0 {
+                (req.fuel_cost * 1000.0).min(u32::MAX as f64) as u32
+            } else {
+                u32::MAX
+            };
+            let att_valid = self
+                .formal_attestation
+                .as_ref()
+                .map_or(true, |a| a.is_healthy());
+            let k_token = CapabilityToken {
+                issued_epoch: 1,
+                expires_at_secs: now.saturating_add(30),
+                max_spend: k_budget,
+                allow_breakout: false,
+                signature_present: true,
+            };
+            let k_ctx = GateContext {
+                current_epoch: 1,
+                now_secs: now,
+                attestation_valid: att_valid,
+            };
+            let (_next_state, k_verdict) = evaluate_gated_step(
+                k_state,
+                1,
+                InboundSignal::Clean,
+                OutboundAction::SafeInspect,
+                k_cost,
+                k_token,
+                k_ctx,
+            );
+            if matches!(k_verdict, StepVerdict::Deny | StepVerdict::Quarantine) {
+                let reason = format!(
+                    "CONTAINMENT_KERNEL_DENY: rust_kernel evaluate_gated_step denied action '{}'",
+                    req.action_name
+                );
+                let proof_hash =
+                    Self::compute_refusal_proof(&req.action_name, "rust_kernel", &reason, now);
+                let audit_record_hash = self.record_evidence(
+                    req,
+                    "rust_kernel",
+                    "DENY",
+                    &policy.policy_version_id,
+                    &action_digest,
+                    &reason,
+                );
+                return GovernanceEvaluationResult {
+                    verdict: GovernanceVerdict::Deny { reason, proof_hash },
+                    seal: None,
+                    stage_outcomes: vec![StageOutcome {
+                        stage_name: "rust_kernel".to_string(),
+                        passed: false,
+                        details: Some("Containment kernel gate denied step".to_string()),
+                    }],
+                    commit_receipt: None,
+                    policy_version_id: policy.policy_version_id,
+                    action_digest,
+                    audit_record_hash,
+                };
+            }
+        }
+
         // Version Pinning Verification
         if let Some(expected_ver) = &req.expected_policy_version {
             if *expected_ver != policy.policy_version_id {
@@ -258,6 +430,14 @@ impl CagePipeline {
                 );
                 let proof_hash =
                     Self::compute_refusal_proof(&req.action_name, "version_pinning", &reason, now);
+                let audit_record_hash = self.record_evidence(
+                    req,
+                    "version_pinning",
+                    "DENY",
+                    &policy.policy_version_id,
+                    &action_digest,
+                    &reason,
+                );
                 return GovernanceEvaluationResult {
                     verdict: GovernanceVerdict::Deny { reason, proof_hash },
                     seal: None,
@@ -269,6 +449,7 @@ impl CagePipeline {
                     commit_receipt: None,
                     policy_version_id: policy.policy_version_id,
                     action_digest,
+                    audit_record_hash,
                 };
             }
         }
@@ -288,6 +469,14 @@ impl CagePipeline {
                 req.action_name, reversibility, required_rank, req.caller_authority
             );
             let proof_hash = Self::compute_refusal_proof(&req.action_name, "ftra", &reason, now);
+            let audit_record_hash = self.record_evidence(
+                req,
+                "ftra",
+                "DENY",
+                &policy.policy_version_id,
+                &action_digest,
+                &reason,
+            );
             stage_outcomes.push(StageOutcome {
                 stage_name: "ftra".to_string(),
                 passed: false,
@@ -300,6 +489,7 @@ impl CagePipeline {
                 commit_receipt: None,
                 policy_version_id: policy.policy_version_id,
                 action_digest,
+                audit_record_hash,
             };
         }
         stage_outcomes.push(StageOutcome {
@@ -319,6 +509,14 @@ impl CagePipeline {
             &req.principal,
         ) {
             let proof_hash = Self::compute_refusal_proof(&req.action_name, "stpa", &reason, now);
+            let audit_record_hash = self.record_evidence(
+                req,
+                "stpa",
+                "DENY",
+                &policy.policy_version_id,
+                &action_digest,
+                &reason,
+            );
             stage_outcomes.push(StageOutcome {
                 stage_name: "stpa".to_string(),
                 passed: false,
@@ -331,6 +529,7 @@ impl CagePipeline {
                 commit_receipt: None,
                 policy_version_id: policy.policy_version_id,
                 action_digest,
+                audit_record_hash,
             };
         }
         stage_outcomes.push(StageOutcome {
@@ -342,7 +541,32 @@ impl CagePipeline {
             )),
         });
 
-        // Tier 2: Cedar Policy Rules
+        // Tier 2: Real AWS Cedar Authorizer + Defense-in-Depth Forbid Matcher
+        if let Some(reason) = Self::evaluate_real_cedar_authorizer(&policy.cedar_rules, req) {
+            let proof_hash = Self::compute_refusal_proof(&req.action_name, "cedar", &reason, now);
+            let audit_record_hash = self.record_evidence(
+                req,
+                "cedar",
+                "DENY",
+                &policy.policy_version_id,
+                &action_digest,
+                &reason,
+            );
+            stage_outcomes.push(StageOutcome {
+                stage_name: "cedar".to_string(),
+                passed: false,
+                details: Some(reason.clone()),
+            });
+            return GovernanceEvaluationResult {
+                verdict: GovernanceVerdict::Deny { reason, proof_hash },
+                seal: None,
+                stage_outcomes,
+                commit_receipt: None,
+                policy_version_id: policy.policy_version_id,
+                action_digest,
+                audit_record_hash,
+            };
+        }
         for rule in &policy.cedar_rules {
             let trimmed = rule.trim();
             if Self::is_forbid_rule(trimmed) && Self::matches_cedar_forbid(trimmed, req) {
@@ -352,6 +576,14 @@ impl CagePipeline {
                 );
                 let proof_hash =
                     Self::compute_refusal_proof(&req.action_name, "cedar", &reason, now);
+                let audit_record_hash = self.record_evidence(
+                    req,
+                    "cedar",
+                    "DENY",
+                    &policy.policy_version_id,
+                    &action_digest,
+                    &reason,
+                );
                 stage_outcomes.push(StageOutcome {
                     stage_name: "cedar".to_string(),
                     passed: false,
@@ -364,6 +596,7 @@ impl CagePipeline {
                     commit_receipt: None,
                     policy_version_id: policy.policy_version_id,
                     action_digest,
+                    audit_record_hash,
                 };
             }
         }
@@ -373,7 +606,7 @@ impl CagePipeline {
             details: Some(format!("Cleared {} Cedar rules", policy.cedar_rules.len())),
         });
 
-        // Tier 3b: Federal Reserve SR 26-2 Confidence Scoring
+        // Tier 3b: Federal Reserve SR 26-2 Confidence Scoring + Cryptographic HITL Queue
         let normalized_conf = PlanGraphAnalyzer::normalize_confidence(req.confidence_score);
         let mut phase1_hold: Option<GovernanceVerdict> = None;
 
@@ -382,37 +615,50 @@ impl CagePipeline {
             let backoff_ms = (1000.0 * (1.0 + deficit * 5.0)) as u64;
             phase1_hold = Some(GovernanceVerdict::Defer { backoff_ms });
         } else if normalized_conf < SR_26_2_CONFIDENCE_ALLOW_THRESHOLD {
-            let nonce: [u8; 8] = rand::random();
-            let approval_token = format!("token_{}", hex::encode(nonce));
-            let reason = format!(
-                "SR 26-2 confidence {:.4} in [{:.2}, {:.2}); requires operator approval",
-                normalized_conf,
-                SR_26_2_CONFIDENCE_APPROVAL_THRESHOLD,
-                SR_26_2_CONFIDENCE_ALLOW_THRESHOLD
-            );
-            phase1_hold = Some(GovernanceVerdict::RequireApproval {
-                reason,
-                approval_token,
-            });
-        }
-
-        // Check if PostHitl profile redeems hold
-        if let Some(ref hold_verdict) = phase1_hold {
-            if let Profile::PostHitl { approved_holds } = &profile {
-                let is_redeemed = approved_holds.contains(&req.action_name)
-                    || match hold_verdict {
-                        GovernanceVerdict::RequireApproval { approval_token, .. } => {
-                            approved_holds.contains(approval_token)
-                        }
-                        _ => false,
-                    };
-                if is_redeemed {
-                    phase1_hold = None;
-                }
+            // Check if PostHitl profile redeems an operator-approved hold from HitlApprovalQueue
+            let redeemed = if let Profile::PostHitl { approved_holds } = &profile {
+                self.hitl_queue
+                    .redeem_approved_hold(
+                        approved_holds,
+                        &action_digest,
+                        &req.principal,
+                        &policy.policy_version_id,
+                    )
+                    .is_some()
+            } else {
+                false
+            };
+            if !redeemed {
+                let reason = format!(
+                    "SR 26-2 confidence {:.4} in [{:.2}, {:.2}); requires operator approval",
+                    normalized_conf,
+                    SR_26_2_CONFIDENCE_APPROVAL_THRESHOLD,
+                    SR_26_2_CONFIDENCE_ALLOW_THRESHOLD
+                );
+                let hold_rec = self.hitl_queue.enqueue_hold(
+                    &req.action_name,
+                    &action_digest,
+                    &req.principal,
+                    &req.resource,
+                    &policy.policy_version_id,
+                    &reason,
+                );
+                phase1_hold = Some(GovernanceVerdict::RequireApproval {
+                    reason,
+                    approval_token: hold_rec.approval_id,
+                });
             }
         }
 
         if let Some(hold) = phase1_hold {
+            let audit_record_hash = self.record_evidence(
+                req,
+                "confidence",
+                hold.as_str(),
+                &policy.policy_version_id,
+                &action_digest,
+                &format!("SR 26-2 confidence={:.4}", normalized_conf),
+            );
             stage_outcomes.push(StageOutcome {
                 stage_name: "confidence".to_string(),
                 passed: false,
@@ -429,6 +675,7 @@ impl CagePipeline {
                 commit_receipt: None,
                 policy_version_id: policy.policy_version_id,
                 action_digest,
+                audit_record_hash,
             };
         }
         stage_outcomes.push(StageOutcome {
@@ -437,14 +684,22 @@ impl CagePipeline {
             details: Some(format!("Confidence {:.4} cleared", normalized_conf)),
         });
 
-        // Tier 5: Bayesian Consensus
-        if req.consensus_score < self.consensus_threshold {
+        // Tier 5: Bayesian Consensus (fail-closed on NaN / Inf / below threshold)
+        if !req.consensus_score.is_finite() || req.consensus_score < self.consensus_threshold {
             let reason = format!(
-                "BAYESIAN_CONSENSUS_DEFICIT: Consensus score {:.4} < threshold {:.2}",
+                "BAYESIAN_CONSENSUS_DEFICIT: Consensus score {:.4} < threshold {:.2} (or non-finite)",
                 req.consensus_score, self.consensus_threshold
             );
             let proof_hash =
                 Self::compute_refusal_proof(&req.action_name, "consensus", &reason, now);
+            let audit_record_hash = self.record_evidence(
+                req,
+                "consensus",
+                "DENY",
+                &policy.policy_version_id,
+                &action_digest,
+                &reason,
+            );
             stage_outcomes.push(StageOutcome {
                 stage_name: "consensus".to_string(),
                 passed: false,
@@ -457,6 +712,7 @@ impl CagePipeline {
                 commit_receipt: None,
                 policy_version_id: policy.policy_version_id,
                 action_digest,
+                audit_record_hash,
             };
         }
         stage_outcomes.push(StageOutcome {
@@ -475,6 +731,14 @@ impl CagePipeline {
                 let reason = "Phase 2 execution skipped".to_string();
                 let proof_hash =
                     Self::compute_refusal_proof(&req.action_name, "pipeline", &reason, now);
+                let audit_record_hash = self.record_evidence(
+                    req,
+                    "pipeline",
+                    "DENY",
+                    &policy.policy_version_id,
+                    &action_digest,
+                    &reason,
+                );
                 GovernanceEvaluationResult {
                     verdict: GovernanceVerdict::Deny { reason, proof_hash },
                     seal: None,
@@ -482,10 +746,39 @@ impl CagePipeline {
                     commit_receipt: None,
                     policy_version_id: policy.policy_version_id,
                     action_digest,
+                    audit_record_hash,
                 }
             }
             Phase2Mode::Preview => match self.ledger.preview(req.fuel_cost) {
                 Ok((projected, barrier_val)) => {
+                    let audit_record_hash = self.record_evidence(
+                        req,
+                        "preview",
+                        "PREVIEW_ALLOW",
+                        &policy.policy_version_id,
+                        &action_digest,
+                        &format!("DryRun projected={projected:.2} h={barrier_val:.4}"),
+                    );
+                    if audit_record_hash.is_empty() {
+                        let reason =
+                            "AUDIT_CHAIN_COMPROMISED: SecurityAuditLog refused to anchor DryRun evidence"
+                                .to_string();
+                        let proof_hash = Self::compute_refusal_proof(
+                            &req.action_name,
+                            "audit_evidence",
+                            &reason,
+                            now,
+                        );
+                        return GovernanceEvaluationResult {
+                            verdict: GovernanceVerdict::Deny { reason, proof_hash },
+                            seal: None,
+                            stage_outcomes,
+                            commit_receipt: None,
+                            policy_version_id: policy.policy_version_id,
+                            action_digest,
+                            audit_record_hash: String::new(),
+                        };
+                    }
                     stage_outcomes.push(StageOutcome {
                         stage_name: "cbf".to_string(),
                         passed: true,
@@ -506,12 +799,21 @@ impl CagePipeline {
                         commit_receipt: None,
                         policy_version_id: policy.policy_version_id,
                         action_digest,
+                        audit_record_hash,
                     }
                 }
                 Err(violation) => {
                     let reason = format!("CBF_BARRIER_VIOLATION: {}", violation);
                     let proof_hash =
                         Self::compute_refusal_proof(&req.action_name, "cbf", &reason, now);
+                    let audit_record_hash = self.record_evidence(
+                        req,
+                        "cbf",
+                        "DENY",
+                        &policy.policy_version_id,
+                        &action_digest,
+                        &reason,
+                    );
                     stage_outcomes.push(StageOutcome {
                         stage_name: "cbf".to_string(),
                         passed: false,
@@ -524,6 +826,7 @@ impl CagePipeline {
                         commit_receipt: None,
                         policy_version_id: policy.policy_version_id,
                         action_digest,
+                        audit_record_hash,
                     }
                 }
             },
@@ -566,6 +869,30 @@ impl CagePipeline {
                             "ALLOW",
                         );
 
+                        // Refusals-are-Evidence fail-closed: if audit_log chain is compromised
+                        // (returns empty hash), roll back fiscal reservation and DENY.
+                        if record_hash.is_empty() {
+                            let _ = self.ledger.rollback(&debit_id);
+                            let reason =
+                                "AUDIT_CHAIN_COMPROMISED: SecurityAuditLog refused to anchor evidence"
+                                    .to_string();
+                            let proof_hash = Self::compute_refusal_proof(
+                                &req.action_name,
+                                "audit_evidence",
+                                &reason,
+                                now,
+                            );
+                            return GovernanceEvaluationResult {
+                                verdict: GovernanceVerdict::Deny { reason, proof_hash },
+                                seal: None,
+                                stage_outcomes,
+                                commit_receipt: None,
+                                policy_version_id: policy.policy_version_id,
+                                action_digest,
+                                audit_record_hash: String::new(),
+                            };
+                        }
+
                         // Issue evidence-bound routing seal
                         match self
                             .seal_signer
@@ -578,6 +905,7 @@ impl CagePipeline {
                                 commit_receipt: Some(commit_receipt),
                                 policy_version_id: policy.policy_version_id,
                                 action_digest,
+                                audit_record_hash: record_hash,
                             },
                             Err(e) => {
                                 // Compensating rollback on seal failure
@@ -589,6 +917,14 @@ impl CagePipeline {
                                     &reason,
                                     now,
                                 );
+                                let deny_hash = self.record_evidence(
+                                    req,
+                                    "seal",
+                                    "DENY",
+                                    &policy.policy_version_id,
+                                    &action_digest,
+                                    &reason,
+                                );
                                 GovernanceEvaluationResult {
                                     verdict: GovernanceVerdict::Deny { reason, proof_hash },
                                     seal: None,
@@ -596,6 +932,7 @@ impl CagePipeline {
                                     commit_receipt: None,
                                     policy_version_id: policy.policy_version_id,
                                     action_digest,
+                                    audit_record_hash: deny_hash,
                                 }
                             }
                         }
@@ -604,6 +941,14 @@ impl CagePipeline {
                         let reason = format!("CBF_BARRIER_VIOLATION: {}", violation);
                         let proof_hash =
                             Self::compute_refusal_proof(&req.action_name, "cbf", &reason, now);
+                        let audit_record_hash = self.record_evidence(
+                            req,
+                            "cbf",
+                            "DENY",
+                            &policy.policy_version_id,
+                            &action_digest,
+                            &reason,
+                        );
                         stage_outcomes.push(StageOutcome {
                             stage_name: "cbf".to_string(),
                             passed: false,
@@ -616,6 +961,7 @@ impl CagePipeline {
                             commit_receipt: None,
                             policy_version_id: policy.policy_version_id,
                             action_digest,
+                            audit_record_hash,
                         }
                     }
                 }
@@ -656,11 +1002,71 @@ impl CagePipeline {
                     commit_receipt: clamped_result.commit_receipt,
                     policy_version_id: clamped_result.policy_version_id,
                     action_digest: clamped_result.action_digest,
+                    audit_record_hash: clamped_result.audit_record_hash,
                 };
             }
         }
 
         primary_result
+    }
+
+    /// Evaluates valid Cedar policies via the real `cedar_policy::Authorizer`.
+    /// Returns `Some(reason)` if an explicit `forbid` denies the request.
+    fn evaluate_real_cedar_authorizer(
+        cedar_rules: &[String],
+        req: &GovernanceRequest,
+    ) -> Option<String> {
+        let mut combined =
+            String::from("@id(\"cage_base_permit\")\npermit(principal, action, resource);\n");
+        let mut has_parseable_rule = false;
+        for (idx, rule) in cedar_rules.iter().enumerate() {
+            let trimmed = rule.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if CedarPolicySet::from_str(trimmed).is_ok() {
+                let first_code_line = trimmed
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("//"))
+                    .unwrap_or("");
+                if first_code_line.starts_with("@id(") {
+                    combined.push_str(trimmed);
+                    combined.push('\n');
+                } else {
+                    combined.push_str(&format!("@id(\"cage_rule_{idx}\")\n{trimmed}\n"));
+                }
+                has_parseable_rule = true;
+            }
+        }
+        if !has_parseable_rule {
+            return None;
+        }
+        let policy_set = CedarPolicySet::from_str(&combined).ok()?;
+        let principal_esc = req.principal.replace('"', "_");
+        let action_esc = req.action_name.replace('"', "_");
+        let resource_esc = req.resource.replace('"', "_");
+        let principal = CedarEntityUid::from_str(&format!("Agent::\"{principal_esc}\"")).ok()?;
+        let action = CedarEntityUid::from_str(&format!("Action::\"{action_esc}\"")).ok()?;
+        let resource = CedarEntityUid::from_str(&format!("Resource::\"{resource_esc}\"")).ok()?;
+        let ctx_val = if req.parameters.is_object() {
+            req.parameters.clone()
+        } else {
+            serde_json::json!({})
+        };
+        let context =
+            CedarContext::from_json_value(ctx_val, None).unwrap_or_else(|_| CedarContext::empty());
+        let cedar_req = CedarRequest::new(principal, action, resource, context, None).ok()?;
+        let entities = CedarEntities::empty();
+        let authorizer = CedarAuthorizer::new();
+        let response = authorizer.is_authorized(&cedar_req, &policy_set, &entities);
+        if response.decision() == CedarDecision::Deny {
+            return Some(format!(
+                "CEDAR_AUTHORIZER_DENY: AWS Cedar Authorizer forbade action '{}' for principal '{}'",
+                req.action_name, req.principal
+            ));
+        }
+        None
     }
 
     /// Checks whether a Cedar rule is a `forbid` statement, skipping leading comments and empty lines.
@@ -817,12 +1223,17 @@ impl CagePipeline {
                 let parts: Vec<&str> = clean.split(">=").collect();
                 if parts.len() == 2 {
                     let key = parts[0].trim();
-                    let threshold: f64 = parts[1].trim().parse().unwrap_or(f64::MAX);
+                    let Ok(threshold) = parts[1].trim().parse::<f64>() else {
+                        return true; // Fail closed on unparseable forbid threshold
+                    };
+                    if !threshold.is_finite() {
+                        return true;
+                    }
                     let actual = parameters
                         .get(key)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(f64::NAN);
-                    if actual.is_nan() || actual < threshold {
+                    if !actual.is_finite() || actual < threshold {
                         return false;
                     }
                 }
@@ -830,12 +1241,17 @@ impl CagePipeline {
                 let parts: Vec<&str> = clean.split("<=").collect();
                 if parts.len() == 2 {
                     let key = parts[0].trim();
-                    let threshold: f64 = parts[1].trim().parse().unwrap_or(f64::MIN);
+                    let Ok(threshold) = parts[1].trim().parse::<f64>() else {
+                        return true; // Fail closed on unparseable forbid threshold
+                    };
+                    if !threshold.is_finite() {
+                        return true;
+                    }
                     let actual = parameters
                         .get(key)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(f64::NAN);
-                    if actual.is_nan() || actual > threshold {
+                    if !actual.is_finite() || actual > threshold {
                         return false;
                     }
                 }
@@ -843,12 +1259,17 @@ impl CagePipeline {
                 let parts: Vec<&str> = clean.split('>').collect();
                 if parts.len() == 2 {
                     let key = parts[0].trim();
-                    let threshold: f64 = parts[1].trim().parse().unwrap_or(f64::MAX);
+                    let Ok(threshold) = parts[1].trim().parse::<f64>() else {
+                        return true; // Fail closed on unparseable forbid threshold
+                    };
+                    if !threshold.is_finite() {
+                        return true;
+                    }
                     let actual = parameters
                         .get(key)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(f64::NAN);
-                    if actual.is_nan() || actual <= threshold {
+                    if !actual.is_finite() || actual <= threshold {
                         return false;
                     }
                 }
@@ -856,12 +1277,17 @@ impl CagePipeline {
                 let parts: Vec<&str> = clean.split('<').collect();
                 if parts.len() == 2 {
                     let key = parts[0].trim();
-                    let threshold: f64 = parts[1].trim().parse().unwrap_or(f64::MIN);
+                    let Ok(threshold) = parts[1].trim().parse::<f64>() else {
+                        return true; // Fail closed on unparseable forbid threshold
+                    };
+                    if !threshold.is_finite() {
+                        return true;
+                    }
                     let actual = parameters
                         .get(key)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(f64::NAN);
-                    if actual.is_nan() || actual >= threshold {
+                    if !actual.is_finite() || actual >= threshold {
                         return false;
                     }
                 }

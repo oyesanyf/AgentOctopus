@@ -24,7 +24,7 @@ DIST_DIR="$(cd "${DIST_DIR}" && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-BINS=(
+REQUIRED_BINS=(
     "agent_octopus"
     "octopus"
     "start"
@@ -32,11 +32,24 @@ BINS=(
     "octopus-supervisor"
     "octopus-worker"
 )
+OPTIONAL_BINS=(
+    "octopus-r8-calibrate"
+    "octopus-formal-verifier"
+)
 
-for b in "${BINS[@]}"; do
+ACTIVE_BINS=()
+for b in "${REQUIRED_BINS[@]}"; do
     if [ ! -f "${BIN_DIR}/${b}" ]; then
         echo "[-] Missing required macOS binary: ${BIN_DIR}/${b}" >&2
         exit 1
+    fi
+    ACTIVE_BINS+=("${b}")
+done
+for b in "${OPTIONAL_BINS[@]}"; do
+    if [ -f "${BIN_DIR}/${b}" ]; then
+        ACTIVE_BINS+=("${b}")
+    else
+        echo "[*] Optional macOS binary not found in ${BIN_DIR} (skipping): ${b}"
     fi
 done
 
@@ -49,6 +62,21 @@ BEND_DIST_FILES=(
     "containment.c"
     "containment.mjs"
     "PROOF.bendtt"
+)
+REQUIRED_ASSETS=(
+    "config/egress_domains.json"
+    "formal/proof_manifest.json"
+    "formal/rust_kernel/src/lib.rs"
+    "stride_pipeline/architecture_graph.json"
+    "stride_pipeline/stride_threats.json"
+    "stride_pipeline/threat_model_status.json"
+    "stride_pipeline/pipeline.py"
+    "stride_pipeline/schemas.py"
+    "stride_pipeline/__init__.py"
+    "scripts/provision_formal_verifiers.ps1"
+    "scripts/provision_formal_verifiers.sh"
+    "scripts/run_aeneas_extract.ps1"
+    "docker/Dockerfile.formal-verifiers"
 )
 
 for bf in "${BEND_SRC_FILES[@]}"; do
@@ -63,23 +91,43 @@ for df in "${BEND_DIST_FILES[@]}"; do
         exit 1
     fi
 done
+for ra in "${REQUIRED_ASSETS[@]}"; do
+    if [ ! -f "${ROOT_DIR}/${ra}" ]; then
+        echo "[-] Missing required formal/STRIDE/script/docker asset: ${ROOT_DIR}/${ra}" >&2
+        exit 1
+    fi
+done
+
+stage_shared_assets() {
+    local share_root="$1"
+    mkdir -p "${share_root}/bend/dist" "${share_root}/formal" "${share_root}/stride_pipeline" "${share_root}/scripts" "${share_root}/docker"
+    for bf in "${BEND_SRC_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/${bf}" "${share_root}/bend/${bf}"
+    done
+    for df in "${BEND_DIST_FILES[@]}"; do
+        install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${share_root}/bend/dist/${df}"
+    done
+    tar --exclude='.lake' --exclude='*/.lake' --exclude='rust_kernel/target' --exclude='*/target' \
+        -cf - -C "${ROOT_DIR}/formal" . | tar -xf - -C "${share_root}/formal"
+    tar --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+        -cf - -C "${ROOT_DIR}/stride_pipeline" . | tar -xf - -C "${share_root}/stride_pipeline"
+    install -m 644 "${ROOT_DIR}/scripts/provision_formal_verifiers.ps1" "${share_root}/scripts/provision_formal_verifiers.ps1"
+    install -m 755 "${ROOT_DIR}/scripts/provision_formal_verifiers.sh" "${share_root}/scripts/provision_formal_verifiers.sh"
+    install -m 644 "${ROOT_DIR}/scripts/run_aeneas_extract.ps1" "${share_root}/scripts/run_aeneas_extract.ps1"
+    install -m 644 "${ROOT_DIR}/docker/Dockerfile.formal-verifiers" "${share_root}/docker/Dockerfile.formal-verifiers"
+}
 
 echo "[*] Packaging AgentOctopus v${VERSION} for macOS (${MACOS_ARCH})"
 
 # 1. Portable Tarball (.tar.gz)
 TAR_TMP="$(mktemp -d)"
 STAGE="${TAR_TMP}/${PACKAGE_NAME}-${VERSION}-macos-${MACOS_ARCH}"
-mkdir -p "${STAGE}/bin" "${STAGE}/config" "${STAGE}/bend/dist"
-for b in "${BINS[@]}"; do
+mkdir -p "${STAGE}/bin" "${STAGE}/config"
+for b in "${ACTIVE_BINS[@]}"; do
     install -m 755 "${BIN_DIR}/${b}" "${STAGE}/bin/${b}"
 done
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${STAGE}/config/egress_domains.json"
-for bf in "${BEND_SRC_FILES[@]}"; do
-    install -m 644 "${ROOT_DIR}/bend/${bf}" "${STAGE}/bend/${bf}"
-done
-for df in "${BEND_DIST_FILES[@]}"; do
-    install -m 644 "${ROOT_DIR}/bend/dist/${df}" "${STAGE}/bend/dist/${df}"
-done
+stage_shared_assets "${STAGE}"
 [ -f "${ROOT_DIR}/LICENSE-MIT" ] && install -m 644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/LICENSE-MIT"
 [ -f "${ROOT_DIR}/LICENSE-APACHE" ] && install -m 644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/LICENSE-APACHE"
 
@@ -88,23 +136,34 @@ tar -czf "${TAR_OUT}" -C "${TAR_TMP}" "$(basename "${STAGE}")"
 rm -rf "${TAR_TMP}"
 echo "[+] Created: ${TAR_OUT}"
 
+TAR_LIST="$(tar -tzf "${TAR_OUT}")"
+for check_path in \
+    "formal/proof_manifest.json" \
+    "stride_pipeline/architecture_graph.json" \
+    "stride_pipeline/stride_threats.json" \
+    "scripts/provision_formal_verifiers.sh" \
+    "docker/Dockerfile.formal-verifiers"
+do
+    if ! printf '%s\n' "${TAR_LIST}" | grep -qF "${check_path}"; then
+        echo "[-] macOS tarball verification failed: missing ${check_path}" >&2
+        exit 1
+    fi
+done
+if printf '%s\n' "${TAR_LIST}" | grep -qE '(/\.lake/|/rust_kernel/target/)'; then
+    echo "[-] macOS tarball verification failed: leaked .lake or rust_kernel/target" >&2
+    exit 1
+fi
+
 # 2. Native macOS Installer (.pkg)
 if command -v pkgbuild >/dev/null 2>&1; then
     PKG_ROOT="$(mktemp -d)"
-    mkdir -p "${PKG_ROOT}/usr/local/bin" "${PKG_ROOT}/Library/Application Support/AgentOctopus/config" "${PKG_ROOT}/Library/Application Support/AgentOctopus/bend/dist"
-    for b in "${BINS[@]}"; do
+    APP_SUPPORT="${PKG_ROOT}/Library/Application Support/AgentOctopus"
+    mkdir -p "${PKG_ROOT}/usr/local/bin" "${APP_SUPPORT}/config"
+    for b in "${ACTIVE_BINS[@]}"; do
         install -m 755 "${BIN_DIR}/${b}" "${PKG_ROOT}/usr/local/bin/${b}"
     done
-    install -m 644 "${ROOT_DIR}/config/egress_domains.json" \
-        "${PKG_ROOT}/Library/Application Support/AgentOctopus/config/egress_domains.json"
-    for bf in "${BEND_SRC_FILES[@]}"; do
-        install -m 644 "${ROOT_DIR}/bend/${bf}" \
-            "${PKG_ROOT}/Library/Application Support/AgentOctopus/bend/${bf}"
-    done
-    for df in "${BEND_DIST_FILES[@]}"; do
-        install -m 644 "${ROOT_DIR}/bend/dist/${df}" \
-            "${PKG_ROOT}/Library/Application Support/AgentOctopus/bend/dist/${df}"
-    done
+    install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${APP_SUPPORT}/config/egress_domains.json"
+    stage_shared_assets "${APP_SUPPORT}"
 
     PKG_OUT="${DIST_DIR}/AgentOctopus-${VERSION}-macos-${MACOS_ARCH}.pkg"
     pkgbuild \
@@ -115,6 +174,21 @@ if command -v pkgbuild >/dev/null 2>&1; then
         "${PKG_OUT}"
     rm -rf "${PKG_ROOT}"
     echo "[+] Created: ${PKG_OUT}"
+
+    if command -v pkgutil >/dev/null 2>&1; then
+        PKG_LIST="$(pkgutil --payload-files "${PKG_OUT}")"
+        for check_path in \
+            "Library/Application Support/AgentOctopus/formal/proof_manifest.json" \
+            "Library/Application Support/AgentOctopus/stride_pipeline/architecture_graph.json" \
+            "Library/Application Support/AgentOctopus/scripts/provision_formal_verifiers.sh" \
+            "Library/Application Support/AgentOctopus/docker/Dockerfile.formal-verifiers"
+        do
+            if ! printf '%s\n' "${PKG_LIST}" | grep -qF "${check_path}"; then
+                echo "[-] macOS .pkg verification failed: missing ${check_path}" >&2
+                exit 1
+            fi
+        done
+    fi
 fi
 
 (cd "${DIST_DIR}" && shasum -a 256 ./*.tar.gz ./*.pkg 2>/dev/null || true) > "${DIST_DIR}/SHA256SUMS-macos-${MACOS_ARCH}.txt"

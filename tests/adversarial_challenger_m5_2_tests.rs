@@ -659,8 +659,9 @@ fn test_m5_2_request_guard_csrf_origin_and_fetch_metadata() {
 
 #[test]
 fn test_m5_2_request_guard_route_matching_and_key_gating() {
-    // 10.1 CAGE substrate path detection
-    assert!(is_cage_substrate_path("/governance/ingest-policy"));
+    // 10.1 CAGE substrate path detection (mutating ingest-policy requires operator auth)
+    assert!(!is_cage_substrate_path("/governance/ingest-policy"));
+    assert!(!is_token_exempt_path("/governance/ingest-policy"));
     assert!(is_cage_substrate_path("/governance/policy-version/"));
     assert!(is_cage_substrate_path("/v1/governance/validate-action"));
     assert!(is_cage_substrate_path("/api/cage/proof-status"));

@@ -19,7 +19,7 @@ use thiserror::Error;
 pub const MAX_DELEGATION_DEPTH: usize = 8;
 pub const ALLOWED_SCHEMES: &[&str] = &["mcp://", "a2a://", "inference://", "egress://"];
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, PartialEq)]
 pub enum MandateError {
     #[error("Invalid URI scheme for '{uri}': must begin with one of {allowed:?}")]
     InvalidUriScheme {
@@ -68,6 +68,12 @@ pub enum MandateError {
 
     #[error("Malformed mandate encoding: {0}")]
     SerializationError(String),
+
+    #[error("Budget cap escalation: requested {requested:?} exceeds parent cap {parent:?}")]
+    BudgetCapEscalation {
+        requested: Option<f64>,
+        parent: Option<f64>,
+    },
 }
 
 /// Validates that a URI complies with strict AgentMesh pore rules:
@@ -278,7 +284,7 @@ impl DelegationLink {
 }
 
 /// Cryptographically Attenuated Capability Mandate
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AttenuatedMandate {
     pub mandate_id: String,
     pub root_issuer_spiffe_id: String,
@@ -290,6 +296,9 @@ pub struct AttenuatedMandate {
     pub not_before: u64,
     pub expires_at: u64,
     pub delegation_chain: Vec<DelegationLink>,
+    /// Optional monotonically attenuated maximum fiscal budget cap (hierarchical CBF/budget bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_cap: Option<f64>,
 }
 
 impl AttenuatedMandate {
@@ -354,7 +363,96 @@ impl AttenuatedMandate {
             not_before,
             expires_at,
             delegation_chain: vec![link],
+            max_budget_cap: None,
         })
+    }
+
+    /// Sets a finite non-negative root budget cap on a depth-0 mandate (fail-closed on NaN/Inf/negative).
+    pub fn with_max_budget_cap(mut self, cap: f64) -> Result<Self, MandateError> {
+        if !cap.is_finite() || cap < 0.0 {
+            return Err(MandateError::BudgetCapEscalation {
+                requested: Some(cap),
+                parent: self.max_budget_cap,
+            });
+        }
+        if let Some(parent_cap) = self.max_budget_cap {
+            if cap > parent_cap {
+                return Err(MandateError::BudgetCapEscalation {
+                    requested: Some(cap),
+                    parent: Some(parent_cap),
+                });
+            }
+        }
+        self.max_budget_cap = Some(cap);
+        Ok(self)
+    }
+
+    /// Attenuates the mandate while monotonically tightening `max_budget_cap`
+    /// (`child_cap <= parent_cap`; if parent has a cap, child cannot drop or exceed it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attenuate_with_budget_cap(
+        &self,
+        delegator_key: &SigningKey,
+        delegatee_spiffe_id: &str,
+        delegatee_verifying_key: [u8; 32],
+        narrowed_services: BTreeSet<String>,
+        narrowed_publish: BTreeSet<String>,
+        new_expires_at: u64,
+        now: u64,
+        child_budget_cap: Option<f64>,
+    ) -> Result<Self, MandateError> {
+        let effective_cap = match (self.max_budget_cap, child_budget_cap) {
+            (Some(p), Some(c)) => {
+                if !c.is_finite() || c < 0.0 || c > p {
+                    return Err(MandateError::BudgetCapEscalation {
+                        requested: Some(c),
+                        parent: Some(p),
+                    });
+                }
+                Some(c)
+            }
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => {
+                if !c.is_finite() || c < 0.0 {
+                    return Err(MandateError::BudgetCapEscalation {
+                        requested: Some(c),
+                        parent: None,
+                    });
+                }
+                Some(c)
+            }
+            (None, None) => None,
+        };
+        let mut child = self.attenuate(
+            delegator_key,
+            delegatee_spiffe_id,
+            delegatee_verifying_key,
+            narrowed_services,
+            narrowed_publish,
+            new_expires_at,
+            now,
+        )?;
+        child.max_budget_cap = effective_cap;
+        Ok(child)
+    }
+
+    /// Checks whether a proposed expenditure is within this mandate's attenuated budget cap.
+    pub fn check_budget_allowance(&self, proposed_cost: f64) -> Result<(), MandateError> {
+        if !proposed_cost.is_finite() || proposed_cost < 0.0 {
+            return Err(MandateError::BudgetCapEscalation {
+                requested: Some(proposed_cost),
+                parent: self.max_budget_cap,
+            });
+        }
+        if let Some(cap) = self.max_budget_cap {
+            if proposed_cost > cap {
+                return Err(MandateError::BudgetCapEscalation {
+                    requested: Some(proposed_cost),
+                    parent: Some(cap),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Attenuates the mandate for a delegatee, strictly enforcing:
@@ -487,6 +585,7 @@ impl AttenuatedMandate {
             not_before: now,
             expires_at: clamped_exp,
             delegation_chain: new_chain,
+            max_budget_cap: self.max_budget_cap,
         })
     }
 

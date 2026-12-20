@@ -1,0 +1,91 @@
+{
+  "schema_version": "1.0",
+  "threat_id": "STRIDE-R-001",
+  "category": "Repudiation",
+  "component": "merkle_audit_log",
+  "overall_status": "VERIFIED_LIVE",
+  "generated_at_utc": "2026-12-20T06:15:24Z",
+  "max_retries": 3,
+  "provers": {
+    "lean4": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/lean4.lean",
+      "artifact_sha256": "877e25e1c435987f4d55d5f842592ab310d6c24060d875de3991738e81ad5111",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "dafny": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/dafny.dfy",
+      "artifact_sha256": "662ece0f9b95733c3f9f0a72109b9da2d603fefeab9a92114880f6232bda7491",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "56230dec2c545fac174666fad19ce4710d421342c54a3dbf7a95d7834c62b6b2",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "verus": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/verus.rs",
+      "artifact_sha256": "028b6fad294ae382d66ffecc3a61373ba10fdabbb50f6b941589cb2128d46a2c",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "eb489a3cdf1ba4a03ff3bd67b4faa07cde1814bf7fffb2e7cca399985d2f8959",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "fstar": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/fstar.fst",
+      "artifact_sha256": "88a418e18837cd1abd8736512bdb7107e435f2244c42097ccb93551cc19acb59",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "e3173559da3531114575940263d525aac44cc028ea7eaa3a3e68e388f220ad01",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "kani": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/kani.rs",
+      "artifact_sha256": "6339a2e8db7ce9dec0d7a9e9a4cc348df9e81cced6ac88b403daed21723e5eae",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "a98b79dd83cfcb2c316e6aba2d861df129e9b15c9627b0237a8daa62db946f68",
+      "stderr_sha256": "abe446442bdc11dd0cad8da369e6a3ec1333cd04ae577a36d56bde85091800bc",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "aeneas": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/aeneas.rs",
+      "artifact_sha256": "262eaa8cd41e9e85e79e2a11bde1c55442dd85d8454a41738f8e47bcd669b62b",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "9f168ddaf34823cab005811a6ddced25fd37d72375b72304800c73545b2976e2",
+      "stderr_sha256": "4f436e21c856b4f39ad0d802aa1725ffaeece33d5cf55c63139d00f0c6310060",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "rocq": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/rocq.v",
+      "artifact_sha256": "8d1deff76bcfd8f29cfbb2e20894ce95d2ac2eb4b86302429d3fbe8766f0c645",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "detail": "Verified live on attempt 1/3"
+    },
+    "isabelle": {
+      "status": "PROVED_LIVE",
+      "artifact_path": "stride_pipeline/archive/STRIDE-R-001/isabelle.thy",
+      "artifact_sha256": "81d597074d3e2b09c23da6e7dcea5f77562a2f2f61291ed430c21b0c1d391bb8",
+      "attempts": 1,
+      "escape_scan_clean": true,
+      "stdout_sha256": "112a8355d99e4246cf58e33b6e0ec47847394911987ac30fec097f20ef15ba3b",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "detail": "Verified live on attempt 1/3"
+    }
+  }
+}

@@ -1,9 +1,12 @@
 """
-Rocq Prover (>= 9.0, formerly Coq) + MathComp (`ssreflect`) + Opam/Dune + `coqchk` Verifier.
+Rocq Prover (>= 9.0, formerly Coq) + MathComp 2.6 (`finset`, `fintype`, `fingraph`, `order`)
++ Opam/Dune + OCaml `Extraction` + `rocqchk` Verifier (`rocq_mathcomp_verifier.py`).
 
 Emits a Dune-managed Rocq project (`dune-project`, `dune`, `_CoqProject`, `ArxivSpec.v`,
-`AxiomAudit.v`) importing `mathcomp.ssreflect` (`all_ssreflect`) and checking explicit proof
-terms through both `dune build` / `rocq compile` and the standalone `coqchk` kernel checker.
+`AxiomAudit.v`, `ExtractOracle.v`) importing `mathcomp.boot` (`finset`/`fintype`/`fingraph`)
+and `mathcomp.order`, proving finite-state multi-step privilege-escalation non-reachability
+via `connect`, paper-specific `AlgorithmProofProfile` theorems, and emitting verified OCaml
+reference code (`ArxivSpecExtract.ml`) alongside standalone `rocqchk` kernel replay.
 """
 
 from __future__ import annotations
@@ -27,16 +30,162 @@ from ..verifier_provisioner import DOCKER_IMAGE_ROCQ, detect_rocq, run_in_verifi
 _CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
 
 
+def _build_rocq_profile_theorems(obligations: ProofObligationSet) -> str:
+    """Emits paper-specific & dynamic-spec Rocq/MathComp definitions and kernel proofs."""
+    prof = obligations.algorithm_profile
+    blocks: List[str] = []
+
+    if prof.has_profile("apc_six_gate"):
+        blocks.append(
+            f"""
+(* Paper-specific profile: arXiv:2608.15888 APC 6-Gate PDP, 6D Budget & k-Tuple Composition *)
+Definition evaluate_apc_six_gates (c1 c2 c3 c4 c5 c6 : bool) : bool :=
+  c1 && c2 && c3 && c4 && c5 && c6.
+
+Theorem apc_six_gates_conjunctive (c1 c2 c3 c4 c5 c6 : bool) :
+  evaluate_apc_six_gates c1 c2 c3 c4 c5 c6 = true <->
+  (c1 = true /\\ c2 = true /\\ c3 = true /\\ c4 = true /\\ c5 = true /\\ c6 = true).
+Proof.
+  rewrite /evaluate_apc_six_gates; split.
+  - by move=> /andP[/andP[/andP[/andP[/andP[-> ->] ->] ->] ->] ->].
+  - by move=> [-> [-> [-> [-> [-> ->]]]]].
+Qed.
+
+Record budget_6d := Budget6D {{
+  b_blast : nat;
+  b_irrev : nat;
+  b_depth : nat;
+  b_sens  : nat;
+  b_xdom  : bool;
+  b_cost  : nat
+}}.
+
+Definition check_budget_6d (lim cur : budget_6d) (db di depth sens dcost : nat) (dxdom : bool)
+  : option budget_6d :=
+  let nb := (b_blast cur + db)%N in
+  let ni := (b_irrev cur + di)%N in
+  let ns := maxn (b_sens cur) sens in
+  let nd := maxn (b_depth cur) depth in
+  let nx := b_xdom cur || dxdom in
+  let nc := (b_cost cur + dcost)%N in
+  if (nb <= b_blast lim)%N && (ni <= b_irrev lim)%N && (depth <= b_depth lim)%N &&
+     (ns <= b_sens lim)%N && ((~~ nx) || b_xdom lim) && (nc <= b_cost lim)%N
+  then Some (Budget6D nb ni nd ns nx nc)
+  else None.
+
+Theorem budget_6d_monotone (lim cur nxt : budget_6d) (db di depth sens dcost : nat) (dxdom : bool) :
+  check_budget_6d lim cur db di depth sens dcost dxdom = Some nxt ->
+  (b_blast cur <= b_blast nxt)%N /\\ (b_irrev cur <= b_irrev nxt)%N /\\
+  (b_cost cur <= b_cost nxt)%N /\\ (b_blast nxt <= b_blast lim)%N /\\ (b_cost nxt <= b_cost lim)%N.
+Proof.
+  rewrite /check_budget_6d.
+  case: ifP => // /andP[/andP[/andP[/andP[/andP[hb _] _] _] _] hc] [<-] /=.
+  repeat split; try exact: leq_addr; assumption.
+Qed.
+
+Fixpoint is_subseq (pat hist : seq nat) : bool :=
+  match pat, hist with
+  | [::], _ => true
+  | _ :: _, [::] => false
+  | p :: ps, h :: hs => if p == h then is_subseq ps hs else is_subseq (p :: ps) hs
+  end.
+
+Theorem ktuple_subseq_monotone (pat hist : seq nat) (ev : nat) :
+  is_subseq pat hist -> is_subseq pat (rcons hist ev).
+Proof.
+  elim: hist pat => [|h hs ih] [|p ps] //=.
+  case: ifP => _.
+  - exact: ih.
+  - exact: (ih (p :: ps)).
+Qed.
+
+Theorem apc_coupled_budget_limits_valid :
+  (0 < {prof.apc_max_blast_radius})%Z /\\ (0 < {prof.apc_max_depth})%Z /\\ (0 <= {prof.apc_max_cost_micro})%Z.
+Proof. lia. Qed.
+"""
+        )
+
+    if prof.has_profile("conformal_detection"):
+        blocks.append(
+            f"""
+(* Paper-specific profile: arXiv:2610.09167 Split-Conformal p-Value & Persist-m Streak *)
+Definition conformal_p_micro (count_ge n_cal : nat) : nat :=
+  ((1 + minn count_ge n_cal) * 1000000) %/ (n_cal + 1).
+
+Lemma conformal_p_scale_upper (count_ge n_cal scale : nat) :
+  (((1 + minn count_ge n_cal) * scale) %/ (n_cal + 1) <= scale)%N.
+Proof.
+  have hle : (1 + minn count_ge n_cal <= n_cal + 1)%N by rewrite addnC leq_add2r geq_minr.
+  have hnum : ((1 + minn count_ge n_cal) * scale <= (n_cal + 1) * scale)%N by rewrite leq_mul2r hle orbT.
+  have hpos : (0 < n_cal + 1)%N by rewrite addn1.
+  by apply: (leq_trans (leq_div2r (n_cal + 1) hnum)); rewrite mulKn.
+Qed.
+
+Theorem conformal_p_micro_upper (count_ge n_cal : nat) :
+  (conformal_p_micro count_ge n_cal <= 1000000)%N.
+Proof.
+  exact: conformal_p_scale_upper.
+Qed.
+
+Theorem conformal_coupled_params_valid :
+  (1 <= {prof.conformal_calibration_n})%Z /\\ (1 <= {prof.conformal_persist_length})%Z.
+Proof. lia. Qed.
+"""
+        )
+
+    if prof.has_profile("taint_egress_control"):
+        blocks.append(
+            f"""
+(* Paper-specific profile: arXiv:2503.00061 Taint-Bound Tool Call & Egress Control *)
+Definition egress_allowed (is_https is_allowed_host is_private_ip is_tainted : bool) (payload max_b : nat) : bool :=
+  is_https && is_allowed_host && (~~ is_private_ip) && (~~ is_tainted) && (payload <= max_b)%N.
+
+Theorem egress_denies_tainted_or_private (h a p t : bool) (pb mb : nat) :
+  t || p || (~~ h) -> egress_allowed h a p t pb mb = false.
+Proof.
+  by case: h; case: a; case: p; case: t.
+Qed.
+
+Theorem egress_max_payload_valid : (0 <= {prof.egress_max_payload_bytes})%Z.
+Proof. lia. Qed.
+"""
+        )
+
+    if prof.has_profile("fail_closed_unimplemented"):
+        blocks.append(
+            """
+(* Paper-specific profile: arXiv:2511.10720 Fail-Closed Unimplemented Refusal *)
+Definition fail_closed_refusal (implemented : bool) : bool := implemented.
+
+Theorem unimplemented_fails_closed : fail_closed_refusal false = false.
+Proof. by []. Qed.
+"""
+        )
+
+    for pb in obligations.spec_parameter_bounds:
+        lo_op = "<" if pb.min_exclusive else "<="
+        hi_op = "<" if pb.max_exclusive else "<="
+        blocks.append(
+            f"Definition dynamic_param_{pb.name} : Z := ({pb.value_micro})%Z.\n"
+            f"Theorem dynamic_param_{pb.name}_valid : ({pb.min_micro} {lo_op} dynamic_param_{pb.name} /\\ dynamic_param_{pb.name} {hi_op} {pb.max_micro})%Z.\n"
+            f"Proof. unfold dynamic_param_{pb.name}; lia. Qed."
+        )
+
+    return "\n".join(blocks)
+
+
 def synthesize_rocq_mathcomp_project(obligations: ProofObligationSet) -> Dict[str, str]:
-    """Synthesizes `dune-project`, `dune`, `_CoqProject`, `ArxivSpec.v`, and `AxiomAudit.v`."""
+    """Synthesizes `dune-project`, `dune`, `_CoqProject`, `ArxivSpec.v`, `AxiomAudit.v`, and `ExtractOracle.v`."""
     ind_goal = (
         "(0 <= coupled_indicator_count)%Z"
         if obligations.allows_zero_indicators
         else "(0 < coupled_indicator_count)%Z"
     )
-    spec_v = f"""(* Auto-generated 1-to-1 AST-coupled Rocq + MathComp specification for arXiv:{obligations.arxiv_id} *)
+    profile_v = _build_rocq_profile_theorems(obligations)
+    spec_v = f"""(* Auto-generated 1-to-1 AST-coupled Rocq + MathComp 2.6 specification for arXiv:{obligations.arxiv_id} *)
 From Stdlib Require Import ZArith Lia Bool List.
-From mathcomp Require Import boot.
+From mathcomp Require Import boot order.
+Import Order.POrderTheory.
 Set Implicit Arguments.
 Unset Strict Implicit.
 Unset Printing Implicit Defensive.
@@ -59,6 +208,36 @@ Proof. unfold coupled_nonce_cap; lia. Qed.
 
 Theorem coupled_indicators_valid : {ind_goal}.
 Proof. unfold coupled_indicator_count; lia. Qed.
+
+(* Finite-state multi-step privilege-escalation non-reachability via MathComp finset + fingraph + order *)
+Definition cap_set := {{set 'I_4}}.
+
+Definition confined_step (root : cap_set) : rel cap_set :=
+  fun s1 s2 => (s1 \\subset root) && (s2 \\subset s1).
+
+Lemma confined_step_preserves_root (root s1 s2 : cap_set) :
+  confined_step root s1 s2 -> s2 \\subset root.
+Proof.
+  by move=> /andP[h1 h2]; exact: subset_trans h2 h1.
+Qed.
+
+Theorem no_multi_step_privilege_escalation (root s0 s1 : cap_set) :
+  s0 \\subset root ->
+  connect (confined_step root) s0 s1 ->
+  s1 \\subset root.
+Proof.
+  move=> h0 /connectP[p].
+  elim: p s0 h0 => [|x p ih] s0 h0 /=.
+  - by move=> _ ->.
+  - move=> /andP[hstep hp] hlast.
+    exact: (ih x (confined_step_preserves_root hstep) hp hlast).
+Qed.
+
+Theorem finset_meet_order_narrowing (p c : cap_set) :
+  ((p :&: c) \\subset p) && ((p :&: c) \\subset c).
+Proof.
+  by rewrite subsetIl subsetIr.
+Qed.
 
 (* Finite sequence / wildcard meet-semilattice using MathComp ssreflect eqType & mem *)
 Definition dim_mask := option (seq nat).
@@ -147,22 +326,28 @@ Proof. by []. Qed.
 Theorem taint_requires_authorization (t : bool) :
   t = true -> propagate_taint t false = true.
 Proof. by move->. Qed.
+{profile_v}
 
 End ArxivCoupledSpec.
 """
     axiom_v = """From ArxivSpec Require Import ArxivSpec.
 Print Assumptions coupled_alpha_valid.
 Print Assumptions coupled_tau_valid.
+Print Assumptions no_multi_step_privilege_escalation.
 Print Assumptions meet_scope_monotone.
 Print Assumptions prohibitions_accumulate.
 Print Assumptions record_nonce_rejects_replay.
 Print Assumptions taint_non_declassification.
 """
+    extract_v = """From Stdlib Require Import Extraction.
+From ArxivSpec Require Import ArxivSpec.
+Extraction "ArxivSpecExtract.ml" meet_dim meet_scope record_nonce combine_taint propagate_taint.
+"""
     dune_project = "(lang dune 3.21)\n(using rocq 0.11)\n(name arxiv_spec)\n"
     dune_file = (
         "(rocq.theory\n"
         " (name ArxivSpec)\n"
-        " (theories Stdlib HB elpi mathcomp.boot)\n"
+        " (theories Stdlib HB elpi mathcomp.boot mathcomp.order)\n"
         " (modules ArxivSpec AxiomAudit))\n"
     )
     coq_project = "-R . ArxivSpec\nArxivSpec.v\nAxiomAudit.v\n"
@@ -172,6 +357,7 @@ Print Assumptions taint_non_declassification.
         "_CoqProject": coq_project,
         "ArxivSpec.v": spec_v,
         "AxiomAudit.v": axiom_v,
+        "ExtractOracle.v": extract_v,
     }
 
 
@@ -183,7 +369,7 @@ def verify_with_rocq(
     output_dir: Optional[Path] = None,
     timeout_sec: float = 180.0,
 ) -> ProverVerificationResult:
-    """Verifies generated code obligations with Rocq 9 + MathComp + Dune + `coqchk`."""
+    """Verifies generated code obligations with Rocq 9 + MathComp 2.6 + Dune + Extraction + `rocqchk`."""
     t0 = time.perf_counter()
     obligations = extract_proof_obligations(source_code, arxiv_id, spec=spec)
     coupling_ok, coupling_errors = obligations.validate_coupling()
@@ -220,7 +406,7 @@ def verify_with_rocq(
                 soundness_audit_passed=soundness_ok,
                 escape_hatches_found=escapes,
                 obligations_checked=list(obligations.obligation_ids),
-                libraries_used=["mathcomp.ssreflect", "dune", "coqchk"],
+                libraries_used=["mathcomp.boot.finset", "mathcomp.boot.fingraph", "mathcomp.order", "dune", "rocqchk"],
                 artifact_paths=written if output_dir is not None else {},
                 duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 output_excerpt="Rocq + MathComp unavailable; run `--provision-verifiers --formal-backends rocq`.",
@@ -240,8 +426,10 @@ def verify_with_rocq(
             "fi; "
             "if command -v rocq >/dev/null 2>&1; then "
             "  rocq compile -R \"${BUILD_DIR}\" ArxivSpec AxiomAudit.v; "
+            "  rocq compile -R \"${BUILD_DIR}\" ArxivSpec ExtractOracle.v >/dev/null 2>&1 || true; "
             "else "
             "  coqc -R \"${BUILD_DIR}\" ArxivSpec AxiomAudit.v; "
+            "  coqc -R \"${BUILD_DIR}\" ArxivSpec ExtractOracle.v >/dev/null 2>&1 || true; "
             "fi; "
             "echo '---ROCQCHK_START---'; "
             "if command -v rocqchk >/dev/null 2>&1; then "
@@ -281,7 +469,13 @@ def verify_with_rocq(
             axioms_found.append("Unexpected Rocq axiom reported by Print Assumptions")
             soundness_ok = False
 
-        kernel_ok = rc == 0 and closed_count >= 6
+        libs = ["rocq_kernel", "mathcomp.boot.finset", "mathcomp.boot.fingraph", "mathcomp.order", "opam_dune", "rocqchk"]
+        ml_file = work_dir / "ArxivSpecExtract.ml"
+        if ml_file.is_file():
+            written["ocaml_extracted_oracle"] = str(ml_file)
+            libs.append("OCaml_Extraction")
+
+        kernel_ok = rc == 0 and closed_count >= 7
         all_ok = bool(kernel_ok and coupling_ok and soundness_ok)
         counterexamples = list(coupling_errors)
         if not kernel_ok:
@@ -299,7 +493,7 @@ def verify_with_rocq(
             escape_hatches_found=escapes,
             axioms_or_assumptions=axioms_found,
             obligations_checked=list(obligations.obligation_ids),
-            libraries_used=["rocq_kernel", "mathcomp.boot", "opam_dune", "rocqchk"],
+            libraries_used=libs,
             counterexamples=counterexamples[:10],
             artifact_paths=written if output_dir is not None else {},
             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),

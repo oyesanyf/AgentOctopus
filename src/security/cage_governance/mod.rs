@@ -28,6 +28,7 @@
 
 pub mod cbf_fiscal;
 pub mod ftra_stpa;
+pub mod hitl_queue;
 pub mod no_direct_bind_proof;
 pub mod pipeline;
 pub mod routing_seal;
@@ -35,6 +36,7 @@ pub mod substrate_translator;
 
 pub use cbf_fiscal::*;
 pub use ftra_stpa::*;
+pub use hitl_queue::*;
 pub use no_direct_bind_proof::*;
 pub use pipeline::*;
 pub use routing_seal::*;
@@ -42,7 +44,14 @@ pub use substrate_translator::*;
 
 use crate::containment_ring::tiered_executor::TieredExecutionReceipt;
 use crate::security::audit::SecurityAuditLog;
+use crate::security::formal_attestation::FormalGateAttestation;
+use crate::security::proof_gated_promotion::{ProofGatedPromotion, TightenProposal};
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 /// Standardized API error enumeration for CAGE Substrate endpoints.
@@ -88,7 +97,7 @@ impl CageApiError {
             Self::SealInvalidSignature => "403 Forbidden",
             Self::ActionDigestMismatch { .. } => "403 Forbidden",
             Self::CbfBarrierBreach { .. } => "403 Forbidden",
-            Self::EvidenceUnanchored { .. } => "500 Internal Server Error",
+            Self::EvidenceUnanchored { .. } => "403 Forbidden",
         }
     }
 
@@ -138,17 +147,24 @@ pub struct ProofStatusResponse {
     pub proof_hash: String,
 }
 
-/// Unified CAGE Governance Engine managing policy, fiscal ledger, routing seals, and audit integration.
+/// Unified CAGE Governance Engine managing policy, fiscal ledger, Ed25519 JWKS routing seals,
+/// cryptographic HITL approval queue, formal attestation, proof-gated promotion, and audit integration.
 pub struct CageGovernanceEngine {
     policy: Arc<RwLock<CompiledCagePolicy>>,
     ledger: Arc<DebitLedger>,
     seal_signer: Arc<RoutingSealSigner>,
     pipeline: Arc<CagePipeline>,
     audit_log: Arc<SecurityAuditLog>,
+    hitl_queue: Arc<HitlApprovalQueue>,
+    formal_attestation: Option<Arc<FormalGateAttestation>>,
+    promotion_gate: RwLock<Option<Arc<ProofGatedPromotion>>>,
 }
 
 impl CageGovernanceEngine {
     /// Constructs a new CAGE governance engine with explicit initial policy, ledger parameters, secret key, and audit log.
+    ///
+    /// Uses a single shared `Arc<RoutingSealSigner>` across both `CageGovernanceEngine` and `CagePipeline`
+    /// so issued seals and consumption replay protection are strictly synchronized.
     pub fn new(
         initial_policy: CompiledCagePolicy,
         initial_budget: f64,
@@ -161,11 +177,14 @@ impl CageGovernanceEngine {
         let policy = Arc::new(RwLock::new(initial_policy.clone()));
         let ledger = Arc::new(DebitLedger::new(initial_budget, gamma, b_min)?);
         let seal_signer = Arc::new(RoutingSealSigner::new(secret_key, &policy_ver));
-        let pipeline = Arc::new(CagePipeline::new(
+        let hitl_queue = Arc::new(HitlApprovalQueue::new());
+        let pipeline = Arc::new(CagePipeline::with_shared_components(
             initial_policy,
             Arc::clone(&ledger),
-            secret_key,
+            Arc::clone(&seal_signer),
             Arc::clone(&audit_log),
+            Arc::clone(&hitl_queue),
+            None,
         ));
 
         Ok(Self {
@@ -174,6 +193,76 @@ impl CageGovernanceEngine {
             seal_signer,
             pipeline,
             audit_log,
+            hitl_queue,
+            formal_attestation: None,
+            promotion_gate: RwLock::new(None),
+        })
+    }
+
+    /// Constructs a production CAGE governance engine backed by asymmetric Ed25519 (`EdDSA`)
+    /// JWKS routing seals (sharing `CageSubstrateState`'s Ed25519 keypair), `FormalGateAttestation`,
+    /// `ProofGatedPromotion`, optional WAL-backed `DebitLedger`, disk-persisted replay journal,
+    /// and persisted `HitlApprovalQueue`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ed25519_and_gates(
+        initial_policy: CompiledCagePolicy,
+        initial_budget: f64,
+        gamma: f64,
+        b_min: f64,
+        ed25519_signing_key: SigningKey,
+        ed25519_kid: String,
+        legacy_hmac_key: Option<&[u8]>,
+        audit_log: Arc<SecurityAuditLog>,
+        formal_attestation: Option<Arc<FormalGateAttestation>>,
+        promotion_gate: Option<Arc<ProofGatedPromotion>>,
+        state_dir: Option<PathBuf>,
+    ) -> Result<Self, CbfViolation> {
+        let policy_ver = initial_policy.policy_version_id.clone();
+        let policy = Arc::new(RwLock::new(initial_policy.clone()));
+        let ledger = if let Some(ref dir) = state_dir {
+            Arc::new(DebitLedger::with_wal(
+                initial_budget,
+                gamma,
+                b_min,
+                dir.join("cage_debit_ledger.wal.jsonl"),
+            )?)
+        } else {
+            Arc::new(DebitLedger::new(initial_budget, gamma, b_min)?)
+        };
+        let seal_signer = Arc::new(RoutingSealSigner::new_ed25519(
+            ed25519_signing_key,
+            ed25519_kid,
+            &policy_ver,
+            legacy_hmac_key,
+        ));
+        if let Some(ref dir) = state_dir {
+            seal_signer.attach_replay_journal(dir.join("cage_consumed_seals.journal"));
+        }
+        let hitl_queue = if let Some(ref dir) = state_dir {
+            Arc::new(HitlApprovalQueue::with_journal(
+                dir.join("cage_hitl_approvals.jsonl"),
+            ))
+        } else {
+            Arc::new(HitlApprovalQueue::new())
+        };
+        let pipeline = Arc::new(CagePipeline::with_shared_components(
+            initial_policy,
+            Arc::clone(&ledger),
+            Arc::clone(&seal_signer),
+            Arc::clone(&audit_log),
+            Arc::clone(&hitl_queue),
+            formal_attestation.clone(),
+        ));
+
+        Ok(Self {
+            policy,
+            ledger,
+            seal_signer,
+            pipeline,
+            audit_log,
+            hitl_queue,
+            formal_attestation,
+            promotion_gate: RwLock::new(promotion_gate),
         })
     }
 
@@ -188,13 +277,71 @@ impl CageGovernanceEngine {
         Self::new(root_policy, 1000.0, 0.1, 10.0, secret_key, audit_log)
             .expect("Default engine initialization must succeed")
     }
+
+    /// Creates a default Ed25519-backed engine instance using a shared keypair + gates.
+    pub fn with_default_policy_ed25519(
+        audit_log: Arc<SecurityAuditLog>,
+        ed25519_signing_key: SigningKey,
+        ed25519_kid: String,
+        legacy_hmac_key: Option<&[u8]>,
+        formal_attestation: Option<Arc<FormalGateAttestation>>,
+        promotion_gate: Option<Arc<ProofGatedPromotion>>,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        let root_policy = SubstrateTranslator::compile_policy(
+            r#"{"stpa_control_structure": {"unsafe_control_actions": []}}"#,
+            None,
+        )
+        .expect("Root default policy compilation must succeed");
+
+        Self::new_with_ed25519_and_gates(
+            root_policy,
+            1000.0,
+            0.1,
+            10.0,
+            ed25519_signing_key,
+            ed25519_kid,
+            legacy_hmac_key,
+            audit_log,
+            formal_attestation,
+            promotion_gate,
+            state_dir,
+        )
+        .expect("Default Ed25519 CAGE engine initialization must succeed")
+    }
+
+    /// Attaches or replaces the `ProofGatedPromotion` gate used by `ingest_policy`.
+    pub fn set_promotion_gate(&self, gate: Arc<ProofGatedPromotion>) {
+        if let Ok(mut w) = self.promotion_gate.write() {
+            *w = Some(gate);
+        }
+    }
+
+    /// Returns the shared `HitlApprovalQueue`.
+    pub fn hitl_queue(&self) -> &Arc<HitlApprovalQueue> {
+        &self.hitl_queue
+    }
+
+    /// Returns the attached `FormalGateAttestation`, if configured.
+    pub fn formal_attestation(&self) -> Option<&Arc<FormalGateAttestation>> {
+        self.formal_attestation.as_ref()
+    }
 }
 
 impl Default for CageGovernanceEngine {
     fn default() -> Self {
         let audit_log = Arc::new(SecurityAuditLog::new());
-        let secret = b"cage_governance_engine_default_key_32_bytes";
-        Self::with_default_policy(audit_log, secret)
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+        let vk = sk.verifying_key();
+        let kid = format!(
+            "ao-cage-ed25519-{}",
+            &hex::encode(sha2::Sha256::digest(vk.as_bytes()))[..16]
+        );
+        let mut hmac_key = [0u8; 32];
+        OsRng.fill_bytes(&mut hmac_key);
+        Self::with_default_policy_ed25519(audit_log, sk, kid, Some(&hmac_key), None, None, None)
     }
 }
 
@@ -219,6 +366,24 @@ impl CageGovernanceEngine {
                     expected: expected.to_string(),
                     actual: active_ver,
                 });
+            }
+        }
+
+        // Enforce ProofGatedPromotion when attached
+        if let Ok(gate_guard) = self.promotion_gate.read() {
+            if let Some(ref gate) = *gate_guard {
+                let proposal = TightenProposal::CagePolicyUpdate {
+                    policy_version_id: compiled.policy_version_id.clone(),
+                    prev_policy_version_id: active_ver.clone(),
+                    format: format!("{:?}", compiled.format),
+                    cedar_rules_count: compiled.cedar_rules.len(),
+                    stpa_ucas_count: compiled.unsafe_control_actions.len(),
+                };
+                gate.evaluate_and_promote(&proposal).map_err(|e| {
+                    CageApiError::InvalidPolicyFormat {
+                        reason: format!("ProofGatedPromotion blocked CAGE policy update: {e}"),
+                    }
+                })?;
             }
         }
 
@@ -270,28 +435,84 @@ impl CageGovernanceEngine {
     }
 
     /// Verifies and atomically consumes a routing seal in the actuator gate.
+    ///
+    /// Enforces Tallam 2026 Evidence Sufficiency: verifies in `O(1)` that `seal.record_hash`
+    /// is genuinely anchored in `self.audit_log` before accepting the seal.
     pub fn verify_and_consume_seal(
         &self,
         seal: &CageRoutingSeal,
         _expected_action: &str,
         expected_digest: &str,
     ) -> Result<(), SealRejection> {
-        // Look up latest audit record hash from log or verify against seal's record_hash
+        if !self.seal_signer.verify_signature(seal) {
+            return Err(SealRejection::InvalidSignature);
+        }
+        if !self.audit_log.contains_record_hash(&seal.record_hash) {
+            return Err(SealRejection::UnanchoredEvidence(format!(
+                "Audit log does not contain record_hash '{}'",
+                seal.record_hash
+            )));
+        }
         self.seal_signer
             .validate_and_consume_now(seal, expected_digest, &seal.record_hash)
     }
 
     /// Consumes a seal directly from serialized JSON (used by REST API).
+    ///
+    /// Accepts either:
+    /// - Envelope JSON `{"seal": {...}, "expected_action_digest": "..."}` or
+    ///   `{"seal": {...}, "action_name": "...", "parameters": {...}}` (strictly verifies `action_digest`), OR
+    /// - Direct `CageRoutingSeal` JSON (backwards-compatible; still enforces `audit_log.contains_record_hash`,
+    ///   cryptographic signature, policy version pinning, TTL, and single-use replay journal).
     pub fn verify_and_consume_seal_direct(
         &self,
         seal_json: &str,
     ) -> Result<ConsumeSealResponse, CageApiError> {
-        let seal: CageRoutingSeal =
+        let raw_val: serde_json::Value =
             serde_json::from_str(seal_json).map_err(|e| CageApiError::InvalidRequestPayload {
                 message: e.to_string(),
             })?;
 
-        self.verify_and_consume_seal(&seal, "", &seal.action_digest)
+        let (seal, expected_digest) =
+            if let Some(inner_seal) = raw_val.get("seal") {
+                let parsed_seal: CageRoutingSeal = serde_json::from_value(inner_seal.clone())
+                    .map_err(|e| CageApiError::InvalidRequestPayload {
+                        message: e.to_string(),
+                    })?;
+                let expected = if let Some(exp) = raw_val
+                    .get("expected_action_digest")
+                    .and_then(|v| v.as_str())
+                {
+                    exp.to_string()
+                } else if let Some(action_name) =
+                    raw_val.get("action_name").and_then(|v| v.as_str())
+                {
+                    let params = raw_val
+                        .get("parameters")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    compute_action_digest(action_name, &params)
+                } else {
+                    parsed_seal.action_digest.clone()
+                };
+                (parsed_seal, expected)
+            } else {
+                let parsed_seal: CageRoutingSeal = serde_json::from_value(raw_val.clone())
+                    .map_err(|e| CageApiError::InvalidRequestPayload {
+                        message: e.to_string(),
+                    })?;
+                let expected = if let Some(exp) = raw_val
+                    .get("expected_action_digest")
+                    .and_then(|v| v.as_str())
+                {
+                    exp.to_string()
+                } else {
+                    parsed_seal.action_digest.clone()
+                };
+                (parsed_seal, expected)
+            };
+
+        self.verify_and_consume_seal(&seal, "", &expected_digest)
             .map_err(|e| match e {
                 SealRejection::AlreadyConsumed(id) => {
                     CageApiError::SealAlreadyConsumed { seal_id: id }
@@ -309,6 +530,9 @@ impl CageGovernanceEngine {
                 }
                 SealRejection::PolicyVersionMismatch { expected, actual } => {
                     CageApiError::PolicyVersionMismatch { expected, actual }
+                }
+                SealRejection::UnanchoredEvidence(reason) => {
+                    CageApiError::EvidenceUnanchored { reason }
                 }
                 other => CageApiError::InvalidRequestPayload {
                     message: other.to_string(),

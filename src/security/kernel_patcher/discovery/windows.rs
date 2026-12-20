@@ -352,9 +352,51 @@ pub fn parse_windows_posture(
     (posture, reboot, livepatch)
 }
 
+/// Explicit outcome of probing a Windows HKLM security posture registry value,
+/// distinguishing `Unprivileged` (`ERROR_ACCESS_DENIED`) from `NotConfigured` (`ERROR_FILE_NOT_FOUND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsRegReadState {
+    Present(u32),
+    NotConfigured,
+    Unprivileged,
+    Unavailable(u32),
+}
+
+impl WindowsRegReadState {
+    #[must_use]
+    pub const fn as_option(self) -> Option<u32> {
+        match self {
+            Self::Present(v) => Some(v),
+            Self::NotConfigured | Self::Unprivileged | Self::Unavailable(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn status_label(self) -> &'static str {
+        match self {
+            Self::Present(_) => "present",
+            Self::NotConfigured => "not_configured",
+            Self::Unprivileged => "unprivileged",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+}
+
+/// Diagnostic breakdown of Windows security posture probes distinguishing unprivileged
+/// registry denials from unconfigured OS keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsPostureDiagnostics {
+    pub hvci: WindowsRegReadState,
+    pub vbs: WindowsRegReadState,
+    pub vulnerable_driver_blocklist: WindowsRegReadState,
+    pub hotpatch: WindowsRegReadState,
+}
+
 #[cfg(windows)]
-fn read_hklm_dword(subkey_path: &str, value_name: &str) -> Option<u32> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+fn read_hklm_dword_status(subkey_path: &str, value_name: &str) -> WindowsRegReadState {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
     use windows_sys::Win32::System::Registry::{RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 
     let subkey = to_wide_null(subkey_path);
@@ -362,10 +404,20 @@ fn read_hklm_dword(subkey_path: &str, value_name: &str) -> Option<u32> {
     let status =
         unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if status != ERROR_SUCCESS || hkey.is_null() {
-        return None;
+        let code = status as u32;
+        return if code == ERROR_ACCESS_DENIED {
+            WindowsRegReadState::Unprivileged
+        } else if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+            WindowsRegReadState::NotConfigured
+        } else {
+            WindowsRegReadState::Unavailable(code)
+        };
     }
     let guard = RegKeyGuard(hkey);
-    read_reg_dword(guard.0, value_name)
+    match read_reg_dword(guard.0, value_name) {
+        Some(v) => WindowsRegReadState::Present(v),
+        None => WindowsRegReadState::NotConfigured,
+    }
 }
 
 #[cfg(windows)]
@@ -416,28 +468,38 @@ fn hklm_value_non_empty(subkey_path: &str, value_name: &str) -> bool {
     st == ERROR_SUCCESS && cb_data > 4
 }
 
-/// Queries live Windows HVCI, VBS, Vulnerable Driver Blocklist, Hotpatch, and RebootPending state.
+/// Queries live Windows HVCI, VBS, Vulnerable Driver Blocklist, Hotpatch, and RebootPending state
+/// along with explicit [`WindowsPostureDiagnostics`] separating `Unprivileged` vs `NotConfigured`.
 #[cfg(windows)]
-pub fn query_windows_posture(
+pub fn query_windows_posture_with_diagnostics(
     running_kernel: &str,
-) -> (OsSecurityPosture, RebootPendingStatus, LivepatchStatus) {
+) -> (
+    OsSecurityPosture,
+    RebootPendingStatus,
+    LivepatchStatus,
+    WindowsPostureDiagnostics,
+) {
+    let hvci = read_hklm_dword_status(
+        r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+        "Enabled",
+    );
+    let vbs = read_hklm_dword_status(
+        r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
+        "EnableVirtualizationBasedSecurity",
+    );
+    let blocklist = read_hklm_dword_status(
+        r"SYSTEM\CurrentControlSet\Control\CI\Config",
+        "VulnerableDriverBlocklistEnable",
+    );
+    let hotpatch = read_hklm_dword_status(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Hotpatch",
+        "Enabled",
+    );
     let raw = WindowsRawPostureInput {
-        hvci_enabled: read_hklm_dword(
-            r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
-            "Enabled",
-        ),
-        vbs_enabled: read_hklm_dword(
-            r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
-            "EnableVirtualizationBasedSecurity",
-        ),
-        vulnerable_driver_blocklist: read_hklm_dword(
-            r"SYSTEM\CurrentControlSet\Control\CI\Config",
-            "VulnerableDriverBlocklistEnable",
-        ),
-        hotpatch_enrolled: read_hklm_dword(
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Hotpatch",
-            "Enabled",
-        ),
+        hvci_enabled: hvci.as_option(),
+        vbs_enabled: vbs.as_option(),
+        vulnerable_driver_blocklist: blocklist.as_option(),
+        hotpatch_enrolled: hotpatch.as_option(),
         cbs_reboot_pending: hklm_key_exists(
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
         ),
@@ -449,7 +511,23 @@ pub fn query_windows_posture(
             "PendingFileRenameOperations",
         ),
     };
-    parse_windows_posture(running_kernel, &raw)
+    let (posture, reboot, livepatch) = parse_windows_posture(running_kernel, &raw);
+    let diag = WindowsPostureDiagnostics {
+        hvci,
+        vbs,
+        vulnerable_driver_blocklist: blocklist,
+        hotpatch,
+    };
+    (posture, reboot, livepatch, diag)
+}
+
+/// Queries live Windows HVCI, VBS, Vulnerable Driver Blocklist, Hotpatch, and RebootPending state.
+#[cfg(windows)]
+pub fn query_windows_posture(
+    running_kernel: &str,
+) -> (OsSecurityPosture, RebootPendingStatus, LivepatchStatus) {
+    let (posture, reboot, livepatch, _) = query_windows_posture_with_diagnostics(running_kernel);
+    (posture, reboot, livepatch)
 }
 
 #[cfg(not(windows))]

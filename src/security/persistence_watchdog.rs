@@ -1144,11 +1144,39 @@ impl PersistenceWatchdog {
             }
         }
 
+        let baseline_count = self.baseline.read().len();
+
+        // Emit live file events AFTER all internal RwLock guards are dropped.
+        for a in &alerts {
+            let action_opt = match a.drift_kind {
+                PersistenceDriftKind::Added => Some("PERSISTENCE_ADDED"),
+                PersistenceDriftKind::Modified => Some("PERSISTENCE_MODIFIED"),
+                PersistenceDriftKind::SuspiciousBaseline => None,
+            };
+            if let Some(action) = action_opt {
+                crate::security::siquery::record_live_file_event(
+                    crate::security::siquery::FileEventRecord {
+                        osquery_id: String::new(),
+                        target_path: if a.location.is_empty() {
+                            a.name.clone()
+                        } else {
+                            format!("{}::{}", a.location, a.name)
+                        },
+                        action: action.to_string(),
+                        pid: std::process::id() as i64,
+                        process_name: "persistence_watchdog".to_string(),
+                        sha256: a.current_sha256.clone(),
+                        time: a.detected_at_unix as i64,
+                    },
+                );
+            }
+        }
+
         PersistenceDriftReport {
             scanned_at_unix: now,
             baseline_initialized: was_initialized,
             total_entries_observed: current_entries.len(),
-            baseline_entry_count: self.baseline.read().len(),
+            baseline_entry_count: baseline_count,
             surface_counts,
             added_count,
             modified_count,

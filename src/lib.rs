@@ -510,6 +510,17 @@ pub use security::{
     PersistenceSurfaceKind, PersistenceWatchdog, PersistenceWatchdogSnapshot,
 };
 pub use security::{
+    check_no_symlinks_under_root, emit_formal_signals_to_bus, resolve_formal_root,
+    resolve_formal_root_with_exe, resolve_stride_root, resolve_stride_root_with_exe,
+    scan_proof_source_for_escapes, strip_comments_and_strings_for_scan, summarize_stride_archive,
+    verify_formal_signals, verify_formal_signals_with_options, ArtifactVerificationRecord,
+    FormalVerificationSignalsReport, OverallSignalStatus, ProofManifest, ProofManifestEntry,
+    ProverId, ProverSignalEntry, ProverSignalStatus, StrideArchiveSummary, TrustedProverDiscovery,
+    VerifySignalsRequest, DEFAULT_PROVER_TIMEOUT_SECS, MAX_MANIFEST_FILE_BYTES,
+    MAX_PROOF_FILE_BYTES, MAX_PROVER_TIMEOUT_SECS, MIN_PROVER_TIMEOUT_SECS, PINNED_PROOF_ARTIFACTS,
+    PROOF_MANIFEST_JSON_SHA256,
+};
+pub use security::{
     classify_mandatory_write_deny_path, classify_pinned_parent_for_write_deny,
     classify_sensitive_system_path, extract_hosts_from_text, global_cpu_pool,
     host_port_pattern_matches, init_global_cpu_pool, is_denied_resolved_ip,

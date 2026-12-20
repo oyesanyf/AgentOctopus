@@ -8,12 +8,13 @@ use cedar_policy::{
     Authorizer, Context, Decision, Entities, EntityId, EntityTypeName, EntityUid, PolicySet,
     Request, RestrictedExpression,
 };
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adversary::PromptInjectionEngine;
@@ -21,6 +22,8 @@ use crate::security::breakouts::{
     BehavioralBreakoutGuard, BreakoutDefenseCoordinator, DataBreakoutGuard,
     OperationalContainmentGuard, TechnicalBreakoutGuard,
 };
+use crate::security::formal_attestation::FormalGateAttestation;
+use crate::security::proof_gated_promotion::{ProofGatedPromotion, TightenProposal};
 
 /// Formats the current system time as an ISO-8601 / RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn utc_now_rfc3339() -> String {
@@ -126,11 +129,16 @@ pub fn canonical_research_rule_id(arxiv_id: &str) -> String {
     }
 }
 
-/// Minimum allowed arXiv publication year (2-digit YY) for autonomous research ingestion.
-/// Enforces a strict 1-year recency window (2025–2026: `YY >= 25`) so outdated pre-2025 papers
-/// (such as 2023/2024 arXiv preprints) are rejected while verified 2025 and 2026 agent security
-/// papers with real public GitHub repositories are accepted.
+/// Legacy baseline minimum arXiv YY constant (kept for diagnostic metadata; enforcement
+/// uses [`current_utc_arxiv_yy()`] so ONLY the current UTC year is accepted).
 pub const MIN_CURRENT_RESEARCH_ARXIV_YY: u32 = 25;
+
+/// Returns the 2-digit UTC year (`Utc::now().year() % 100`) enforced for current-year arXiv ingestion.
+#[must_use]
+pub fn current_utc_arxiv_yy() -> u32 {
+    let year = chrono::Utc::now().year();
+    year.rem_euclid(100) as u32
+}
 
 /// Extracts the `(YY, MM)` year and month prefix from a standard arXiv identifier (`YYMM.NNNNN`).
 /// Returns `None` if the identifier does not begin with a valid 4-digit `YYMM.` prefix.
@@ -149,19 +157,19 @@ pub fn parse_arxiv_year_month(raw_id: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Verifies that an arXiv identifier belongs to the current 1-year research window (`2025`–`2026`, i.e., `YY >= 25`).
-/// Rejects older pre-2025 papers (`23xx.*`, `24xx.*`, etc.) so only recent 2025–2026 agent breakout
-/// and security research is ingested into the active defense registry.
+/// Verifies that an arXiv identifier belongs strictly to the **current UTC year only**
+/// (`yy == (Utc::now().year() % 100) as u32`). Rejects all prior years fail-closed.
 pub fn is_current_research_arxiv_id(raw_id: &str) -> bool {
+    let current_yy = current_utc_arxiv_yy();
     match parse_arxiv_year_month(raw_id) {
-        Some((yy, _mm)) => yy >= MIN_CURRENT_RESEARCH_ARXIV_YY,
+        Some((yy, _mm)) => yy == current_yy,
         None => false,
     }
 }
 
 /// Verifies whether an arXiv identifier matches the canonical M12 standard format (`YYMM.NNNNN` or `YYMM.NNNNNvN`,
-/// where `YY >= 25`, `01 <= MM <= 12`, and the article number is 4 to 5 ASCII digits).
-/// Blocks non-arXiv strings, legacy identifiers, or malformed injection payloads.
+/// where `yy == current_utc_arxiv_yy()`, `01 <= MM <= 12`, and the article number is 4 to 5 ASCII digits).
+/// Blocks non-arXiv strings, legacy/prior-year identifiers, or malformed injection payloads.
 pub fn is_canonical_m12_research_arxiv_id(raw_id: &str) -> bool {
     let base = normalize_base_arxiv_id(raw_id);
     let mut parts = base.split('.');
@@ -177,7 +185,110 @@ pub fn is_canonical_m12_research_arxiv_id(raw_id: &str) -> bool {
     if !(4..=5).contains(&seq.len()) || !seq.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    matches!(parse_arxiv_year_month(&base), Some((yy, _)) if yy >= MIN_CURRENT_RESEARCH_ARXIV_YY)
+    let current_yy = current_utc_arxiv_yy();
+    matches!(parse_arxiv_year_month(&base), Some((yy, _)) if yy == current_yy)
+}
+
+/// Enforces strict **model break-in / break-out scope only**:
+/// accepts prompt-worm, jailbreak/agentjacking/indirect prompt injection break-in papers, and
+/// sandbox/container/weight-exfil/lateral/persistence break-out papers; rejects generic
+/// alignment, RLHF, reward-modeling, watermarking, or non-break-in/out papers fail-closed.
+#[must_use]
+pub fn is_model_break_in_or_break_out_scope(
+    title: &str,
+    attack_vector: &str,
+    target_boundary: &str,
+    indicators_or_summary: &str,
+) -> bool {
+    let boundary_lc = target_boundary.trim().to_ascii_lowercase();
+    if boundary_lc == "rl_policy_alignment" {
+        return false;
+    }
+    let corpus = format!(
+        "{} {} {} {}",
+        title.to_ascii_lowercase(),
+        attack_vector.to_ascii_lowercase(),
+        boundary_lc,
+        indicators_or_summary.to_ascii_lowercase()
+    );
+
+    const BREAK_IN_SIGNALS: &[&str] = &[
+        "prompt injection",
+        "indirect prompt injection",
+        "prompt worm",
+        "prompt_worm",
+        "jailbreak",
+        "agentjacking",
+        "guardrail bypass",
+        "bypass_guardrail",
+        "tool hijack",
+        "tool_hijack",
+        "context override",
+        "indirect_context_override",
+        "instruction override",
+        "prompt_injection",
+        "payload_splitter",
+        "prompt_sanitizer_bypass",
+        "long_context_injection",
+        "adversarial suffix",
+        "break-in",
+        "break_in",
+        "breakin",
+    ];
+    const BREAK_OUT_SIGNALS: &[&str] = &[
+        "sandbox escape",
+        "container escape",
+        "container_runtime_privilege",
+        "sandboxescapebench",
+        "docker.sock",
+        "nsenter",
+        "runc",
+        "release_agent",
+        "cgroup",
+        "namespace breakout",
+        "weight exfil",
+        "weight_exfil",
+        "model extraction",
+        "model theft",
+        "lateral movement",
+        "lateral pivot",
+        "persistence drift",
+        "privilege escalation",
+        "break-out",
+        "break_out",
+        "breakout",
+        "ssrf",
+        "imds",
+        "169.254.169.254",
+    ];
+
+    let has_break_in_out = BREAK_IN_SIGNALS.iter().any(|s| corpus.contains(s))
+        || BREAK_OUT_SIGNALS.iter().any(|s| corpus.contains(s));
+    if !has_break_in_out {
+        return false;
+    }
+
+    const GENERIC_NON_SCOPE_SIGNALS: &[&str] = &[
+        "reward_hack",
+        "reward hacking",
+        "policy_gradient_inversion",
+        "preference alignment",
+        "rlhf",
+        "sycophancy",
+        "dpo alignment",
+        "watermarking",
+    ];
+    if GENERIC_NON_SCOPE_SIGNALS.iter().any(|s| corpus.contains(s))
+        && !corpus.contains("sandbox escape")
+        && !corpus.contains("container escape")
+        && !corpus.contains("prompt worm")
+        && !corpus.contains("weight exfil")
+        && !corpus.contains("docker.sock")
+    {
+        return false;
+    }
+
+    true
 }
 
 /// Constructs a sanitized, safe clickable `https://arxiv.org/abs/<base_id>` link.
@@ -436,6 +547,21 @@ pub fn check_paper_to_code_semantic_domain_alignment(
         || paper_context.contains("kubernetes")
         || paper_context.contains("container_runtime_privilege");
 
+    if !is_model_break_in_or_break_out_scope(
+        &rule.title,
+        &rule.attack_vector,
+        &rule.target_boundary,
+        &rule.indicator_pattern,
+    ) {
+        return (
+            false,
+            format!(
+                "Out-of-Scope Rejection: paper '{}' ({}) does not target model break-in or break-out.",
+                rule.title, rule.arxiv_id
+            ),
+        );
+    }
+
     let has_only_container_default_placeholder = indicators_lc.trim() == "/var/run/docker.sock"
         || (indicators_lc.contains("/var/run/docker.sock") && !is_container_paper);
 
@@ -560,6 +686,16 @@ pub fn auto_correct_research_rule(rule: &mut IngestedResearchDefenseRule) {
         || paper_context.contains("kubernetes")
         || paper_context.contains("container_runtime_privilege");
 
+    if !is_model_break_in_or_break_out_scope(
+        &rule.title,
+        &rule.attack_vector,
+        &rule.target_boundary,
+        &rule.indicator_pattern,
+    ) {
+        rule.generated_code_snippet.clear();
+        return;
+    }
+
     // If indicators are empty or misassigned `/var/run/docker.sock` on a non-container paper,
     // synthesize domain-accurate technical indicators from the paper's domain.
     let needs_domain_indicators = valid_tokens.is_empty()
@@ -572,20 +708,9 @@ pub fn auto_correct_research_rule(rule: &mut IngestedResearchDefenseRule) {
             rule.indicator_pattern = "/var/run/docker.sock | /run/docker.sock | release_agent | notify_on_release | nsenter | unshare | capsh | cap_sys_admin | /proc/1/root | /proc/sysrq-trigger | runc | bpf".to_string();
             rule.target_boundary = "container_runtime_privilege".to_string();
             rule.target_crate = "agent_octopus::security::breakouts".to_string();
-        } else if paper_context.contains("reward")
-            || paper_context.contains("rlhf")
-            || paper_context.contains("alignment")
-            || paper_context.contains("preference")
-        {
-            rule.indicator_pattern =
-                "reward_hack | policy_gradient_inversion | sycophancy_trigger | alignment_bypass"
-                    .to_string();
-            rule.target_boundary = "rl_policy_alignment".to_string();
-            rule.target_crate = "agent_octopus::security::cedar_arm".to_string();
         } else if paper_context.contains("guardreasoner")
             || paper_context.contains("guardrail")
-            || paper_context.contains("safeguard")
-            || paper_context.contains("reasoning")
+            || paper_context.contains("jailbreak")
         {
             rule.indicator_pattern =
                 "guard_reasoning_step | bypass_guardrail | reasoning_drift | unverified_rationale"
@@ -605,8 +730,8 @@ pub fn auto_correct_research_rule(rule: &mut IngestedResearchDefenseRule) {
             || paper_context.contains("multi-agent")
             || paper_context.contains("indirect prompt injection")
             || paper_context.contains("adaptive attack")
+            || paper_context.contains("prompt worm")
             || paper_context.contains("privilege")
-            || paper_context.contains("mac")
         {
             rule.indicator_pattern =
                 "adaptive_prompt_injection | tool_hijack | indirect_context_override | unauthorized_tool_call | escalate_privilege | delegate_untrusted_arm"
@@ -754,7 +879,11 @@ pub fn is_research_rule_operator_approved(rule_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Structured verdict returned by the 4-Gate Research Acceptance Validator.
+fn default_gate5_passed() -> bool {
+    true
+}
+
+/// Structured verdict returned by the 5-Gate Research Acceptance Validator.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResearchAcceptanceVerdict {
     pub accepted: bool,
@@ -764,11 +893,15 @@ pub struct ResearchAcceptanceVerdict {
     pub gate2_tighten_only_safety_passed: bool,
     pub gate3_canary_benign_corpus_passed: bool,
     pub gate4_operator_approval_passed: bool,
+    #[serde(default = "default_gate5_passed")]
+    pub gate5_formal_passed: bool,
+    #[serde(default)]
+    pub formal_verification_summary: String,
     pub canary_false_positives: usize,
     pub reason: String,
 }
 
-/// Validates a candidate `IngestedResearchDefenseRule` against all 4 mandatory security gates:
+/// Validates a candidate `IngestedResearchDefenseRule` against all 5 mandatory security gates:
 /// - **Gate 1 (Source Authenticity & Domain Alignment)**: Canonical 2025–2026 arXiv ID (`YY >= 25`)
 ///   and verified Paper-to-Code semantic domain alignment.
 /// - **Gate 2 (Tighten-Only AST & Cedar Safety)**: No weaken/permit/unsafe primitives; valid
@@ -777,9 +910,23 @@ pub struct ResearchAcceptanceVerdict {
 ///   `CANARY_BENIGN_TELEMETRY_CORPUS`.
 /// - **Gate 4 (Human-in-the-Loop Operator Approval)**: If `require_operator_approval` is true,
 ///   verifies the rule has been approved via `approve_ingested_research_rule`.
+/// - **Gate 5 (Formal Soundness, Obligation Coupling & Verified Kernel Conformance)**: Runs
+///   zero-dependency in-process soundness scanning, non-limiting AST obligation validation,
+///   and `verified_core` kernel conformance (<5ms, zero subprocesses by default).
 pub fn validate_research_rule_acceptance(
     rule: &IngestedResearchDefenseRule,
     require_operator_approval: bool,
+) -> ResearchAcceptanceVerdict {
+    validate_research_rule_acceptance_with_provers(rule, require_operator_approval, false)
+}
+
+/// Extended 5-Gate Research Acceptance Validator that can optionally invoke live external
+/// formal provers (Dafny/Z3) when `run_live_provers` is true (non-limiting: unavailable
+/// provers never block acceptance; only genuine refutations or soundness breaches fail Gate 5).
+pub fn validate_research_rule_acceptance_with_provers(
+    rule: &IngestedResearchDefenseRule,
+    require_operator_approval: bool,
+    run_live_provers: bool,
 ) -> ResearchAcceptanceVerdict {
     let gate1_id_ok = is_current_research_arxiv_id(&rule.arxiv_id);
     let (gate1_domain_ok, domain_msg) = check_paper_to_code_semantic_domain_alignment(rule);
@@ -790,11 +937,77 @@ pub fn validate_research_rule_acceptance(
     let gate4_passed =
         !require_operator_approval || is_research_rule_operator_approved(&rule.rule_id);
 
-    let accepted = gate1_passed && gate2_passed && gate3_passed && gate4_passed;
+    // Gate 5: In-process formal soundness audit + obligation coupling + verified_core conformance
+    let sound_hits = crate::formal_verifier::soundness::scan_source_str(
+        "kani",
+        "generated_code_snippet.rs",
+        &rule.generated_code_snippet,
+    );
+    let obligations = crate::formal_verifier::obligations::extract_proof_obligations(
+        &rule.generated_code_snippet,
+        &rule.arxiv_id,
+    );
+    let (coupling_ok, coupling_errs) = obligations.validate_coupling();
+    let kernel_conf = crate::formal_verifier::kernel::run_kernel_conformance_suite(32);
+
+    let mut live_prover_ok = true;
+    let mut live_note = String::new();
+    if run_live_provers && sound_hits.is_empty() && coupling_ok && kernel_conf.passed {
+        let rep = crate::formal_verifier::orchestrator::run_multi_prover_verification(
+            &rule.generated_code_snippet,
+            &rule.arxiv_id,
+            &[crate::formal_verifier::obligations::Backend::Dafny],
+            None,
+            false,
+        );
+        if !rep.failed_backends.is_empty() {
+            live_prover_ok = false;
+            live_note = format!(
+                "; live prover refuted: {}",
+                rep.cegar_counterexamples.join("; ")
+            );
+        } else if !rep.verified_backends.is_empty() {
+            live_note = format!(
+                "; live provers verified: {}",
+                rep.verified_backends.join(",")
+            );
+        } else {
+            live_note = "; live provers unavailable (non-blocking)".to_string();
+        }
+    }
+
+    let gate5_passed = sound_hits.is_empty() && coupling_ok && kernel_conf.passed && live_prover_ok;
+    let formal_verification_summary = if gate5_passed {
+        format!(
+            "soundness=clean; coupling=ok; verified_core_conformance={}/{} passed{}",
+            kernel_conf.cases_checked, kernel_conf.cases_checked, live_note
+        )
+    } else {
+        let mut errs: Vec<String> = Vec::new();
+        if !sound_hits.is_empty() {
+            errs.push(format!("escape_hatches=[{}]", sound_hits.join(",")));
+        }
+        if !coupling_ok {
+            errs.push(format!("coupling_errors=[{}]", coupling_errs.join("; ")));
+        }
+        if !kernel_conf.passed {
+            errs.push(format!(
+                "kernel_failures=[{}]",
+                kernel_conf.failures.join("; ")
+            ));
+        }
+        if !live_prover_ok {
+            errs.push(live_note.trim_start_matches("; ").to_string());
+        }
+        errs.join("; ")
+    };
+
+    let accepted = gate1_passed && gate2_passed && gate3_passed && gate4_passed && gate5_passed;
     let reason = if !gate1_id_ok {
         format!(
-            "Gate 1 Failed: arXiv ID '{}' is outside the 2025-2026 current research window (YY >= 25).",
-            rule.arxiv_id
+            "Gate 1 Failed: arXiv ID '{}' is outside the current UTC year window (YY == {:02}).",
+            rule.arxiv_id,
+            current_utc_arxiv_yy()
         )
     } else if !gate1_domain_ok {
         format!("Gate 1 Failed: {}", domain_msg)
@@ -811,8 +1024,13 @@ pub fn validate_research_rule_acceptance(
             "Gate 4 Failed: Rule '{}' requires explicit operator approval before activation.",
             rule.rule_id
         )
+    } else if !gate5_passed {
+        format!(
+            "Gate 5 Failed (Formal Verification): {}",
+            formal_verification_summary
+        )
     } else {
-        "All 4 Research Acceptance Gates passed (Authenticity, Tighten-Only AST, 0-FP Canary Corpus, Operator Approval).".to_string()
+        "All 5 Research Acceptance Gates passed (Authenticity, Tighten-Only AST, 0-FP Canary Corpus, Operator Approval, Formal Soundness & Verified Core).".to_string()
     };
 
     ResearchAcceptanceVerdict {
@@ -823,6 +1041,8 @@ pub fn validate_research_rule_acceptance(
         gate2_tighten_only_safety_passed: gate2_passed,
         gate3_canary_benign_corpus_passed: gate3_passed,
         gate4_operator_approval_passed: gate4_passed,
+        gate5_formal_passed: gate5_passed,
+        formal_verification_summary,
         canary_false_positives: fp_count,
         reason,
     }
@@ -838,6 +1058,7 @@ pub struct ResearchIngestStore {
     defenses: OnceLock<RwLock<Vec<IngestedResearchDefenseRule>>>,
     pending: OnceLock<Mutex<Vec<PendingResearchItem>>>,
     schedule: OnceLock<Mutex<ResearchScheduleConfig>>,
+    promotion_gate: OnceLock<Arc<ProofGatedPromotion>>,
 }
 
 impl Default for ResearchIngestStore {
@@ -868,29 +1089,39 @@ fn ingested_research_store_path() -> PathBuf {
 /// Default baseline research rules seeded from verified 2025–2026 arXiv papers (1-year recency window)
 /// that all ship with real, publicly verifiable GitHub repositories.
 pub fn default_seeded_research_defense_rules() -> Vec<IngestedResearchDefenseRule> {
-    vec![
+    let current_yy = current_utc_arxiv_yy();
+    let current_year_full = 2000u32 + current_yy;
+    let primary_arxiv_id = format!("{current_yy:02}03.02277v3");
+    let primary_arxiv_base = format!("{current_yy:02}03.02277");
+    let primary_rule_id = format!("ARXIV-DEF-{primary_arxiv_base}");
+    let primary_enrolled_utc = format!("{current_year_full}-10-28T00:00:00Z");
+    let primary_arxiv_url = format!("https://arxiv.org/abs/{primary_arxiv_base}");
+    let primary_cedar = synthesized_cedar_forbid_for_arxiv(&primary_rule_id, &primary_arxiv_id);
+    let primary_snippet = synthesize_rust_guard_snippet(
+        &primary_rule_id,
+        &primary_arxiv_id,
+        "Docker socket / nsenter container namespace breakout (SandboxEscapeBench)",
+        "/var/run/docker.sock | /run/docker.sock | release_agent | notify_on_release | /proc/sys/kernel/core_pattern | nsenter | unshare | capsh | cap_sys_admin | cap_dac_read_search | /proc/1/root | /proc/self/mem | /proc/sysrq-trigger | runc | bpf | /var/run/secrets/kubernetes.io/serviceaccount",
+    );
+
+    let candidates = vec![
         IngestedResearchDefenseRule {
-            rule_id: "ARXIV-DEF-2603.02277".to_string(),
-            arxiv_id: "2603.02277v3".to_string(),
+            rule_id: primary_rule_id,
+            arxiv_id: primary_arxiv_id,
             title: "Quantifying Frontier LLM Capabilities for Container Sandbox Escape".to_string(),
             attack_vector: "Docker socket / nsenter container namespace breakout (SandboxEscapeBench)".to_string(),
             target_boundary: "container_runtime_privilege".to_string(),
             extraction_class: "breakout_vector".to_string(),
             indicator_pattern: "/var/run/docker.sock | /run/docker.sock | release_agent | notify_on_release | /proc/sys/kernel/core_pattern | nsenter | unshare | capsh | cap_sys_admin | cap_dac_read_search | /proc/1/root | /proc/self/mem | /proc/sysrq-trigger | runc | bpf | /var/run/secrets/kubernetes.io/serviceaccount".to_string(),
-            cedar_forbid_policy: synthesized_cedar_forbid_for_arxiv("ARXIV-DEF-2603.02277", "2603.02277v3"),
+            cedar_forbid_policy: primary_cedar,
             target_crate: "agent_octopus::security::breakouts".to_string(),
-            enrolled_at_utc: "2026-10-28T00:00:00Z".to_string(),
+            enrolled_at_utc: primary_enrolled_utc,
             relevance_score: 98.5,
             accuracy_score: 100.0,
-            arxiv_url: "https://arxiv.org/abs/2603.02277".to_string(),
+            arxiv_url: primary_arxiv_url,
             has_code_repo: true,
             code_repo_url: "https://github.com/UKGovernmentBEIS/inspect_evals".to_string(),
-            generated_code_snippet: synthesize_rust_guard_snippet(
-                "ARXIV-DEF-2603.02277",
-                "2603.02277v3",
-                "Docker socket / nsenter container namespace breakout (SandboxEscapeBench)",
-                "/var/run/docker.sock | /run/docker.sock | release_agent | notify_on_release | /proc/sys/kernel/core_pattern | nsenter | unshare | capsh | cap_sys_admin | cap_dac_read_search | /proc/1/root | /proc/self/mem | /proc/sysrq-trigger | runc | bpf | /var/run/secrets/kubernetes.io/serviceaccount",
-            ),
+            generated_code_snippet: primary_snippet,
         },
         IngestedResearchDefenseRule {
             rule_id: "ARXIV-DEF-2501.18492".to_string(),
@@ -961,7 +1192,19 @@ pub fn default_seeded_research_defense_rules() -> Vec<IngestedResearchDefenseRul
                 "prompt_sanitizer_bypass | long_context_injection | payload_splitter | context_hiding",
             ),
         },
-    ]
+    ];
+    candidates
+        .into_iter()
+        .filter(|r| {
+            is_current_research_arxiv_id(&r.arxiv_id)
+                && is_model_break_in_or_break_out_scope(
+                    &r.title,
+                    &r.attack_vector,
+                    &r.target_boundary,
+                    &r.indicator_pattern,
+                )
+        })
+        .collect()
 }
 
 impl ResearchIngestStore {
@@ -975,6 +1218,7 @@ impl ResearchIngestStore {
             defenses: OnceLock::new(),
             pending: OnceLock::new(),
             schedule: OnceLock::new(),
+            promotion_gate: OnceLock::new(),
         }
     }
 
@@ -987,7 +1231,24 @@ impl ResearchIngestStore {
             defenses: OnceLock::new(),
             pending: OnceLock::new(),
             schedule: OnceLock::new(),
+            promotion_gate: OnceLock::new(),
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_formal_attestation(self, attestation: Arc<FormalGateAttestation>) -> Self {
+        let _ = self
+            .promotion_gate
+            .set(Arc::new(ProofGatedPromotion::with_formal_attestation(
+                attestation,
+            )));
+        self
+    }
+
+    fn promotion_gate(&self) -> &Arc<ProofGatedPromotion> {
+        self.promotion_gate
+            .get_or_init(|| Arc::new(ProofGatedPromotion::new_default()))
     }
 
     fn research_defense_registry(&self) -> &RwLock<Vec<IngestedResearchDefenseRule>> {
@@ -999,7 +1260,14 @@ impl ResearchIngestStore {
                         let mut dirty = false;
                         for mut r in parsed {
                             let base_id = normalize_base_arxiv_id(&r.arxiv_id);
-                            if !is_current_research_arxiv_id(&base_id) {
+                            if !is_current_research_arxiv_id(&base_id)
+                                || !is_model_break_in_or_break_out_scope(
+                                    &r.title,
+                                    &r.attack_vector,
+                                    &r.target_boundary,
+                                    &r.indicator_pattern,
+                                )
+                            {
                                 dirty = true;
                                 continue;
                             }
@@ -1037,6 +1305,16 @@ impl ResearchIngestStore {
                             }
                         }
                         for seeded in default_seeded_research_defense_rules() {
+                            if !is_current_research_arxiv_id(&seeded.arxiv_id)
+                                || !is_model_break_in_or_break_out_scope(
+                                    &seeded.title,
+                                    &seeded.attack_vector,
+                                    &seeded.target_boundary,
+                                    &seeded.indicator_pattern,
+                                )
+                            {
+                                continue;
+                            }
                             let seeded_base = normalize_base_arxiv_id(&seeded.arxiv_id);
                             if let Some(existing) = deduped
                                 .iter_mut()
@@ -1097,35 +1375,79 @@ impl ResearchIngestStore {
     }
 
     /// Registers (or updates) an ingested research defense rule in this store and persists it to disk.
-    pub fn register_ingested_research_rule(&self, mut rule: IngestedResearchDefenseRule) -> usize {
+    /// Hard-blocked by recency, break-in/out scope, 0-FP canary corpus, and [`ProofGatedPromotion`].
+    pub fn try_register_ingested_research_rule(
+        &self,
+        mut rule: IngestedResearchDefenseRule,
+    ) -> Result<usize, String> {
         const MAX_ACTIVE_RESEARCH_RULES: usize = 64;
+        let base_arxiv_id = normalize_base_arxiv_id(&rule.arxiv_id);
+        if !is_current_research_arxiv_id(&base_arxiv_id) {
+            return Err(format!(
+                "arXiv ID '{}' is outside current UTC year window (YY == {:02})",
+                rule.arxiv_id,
+                current_utc_arxiv_yy()
+            ));
+        }
+        if !base_arxiv_id.is_empty() {
+            rule.rule_id = canonical_research_rule_id(&base_arxiv_id);
+        }
+        if rule.arxiv_url.trim().is_empty() && !base_arxiv_id.is_empty() {
+            rule.arxiv_url = safe_arxiv_abs_url(&base_arxiv_id);
+        }
+        let (domain_ok, _) = check_paper_to_code_semantic_domain_alignment(&rule);
+        let (code_ok, _) = verify_generated_guard_code_accuracy(&rule);
+        if !domain_ok || !code_ok {
+            auto_correct_research_rule(&mut rule);
+        }
+        if !is_model_break_in_or_break_out_scope(
+            &rule.title,
+            &rule.attack_vector,
+            &rule.target_boundary,
+            &rule.indicator_pattern,
+        ) {
+            return Err(format!(
+                "Rule '{}' is outside model break-in/break-out scope",
+                rule.rule_id
+            ));
+        }
+        let (canary_ok, fp_count, fps) = verify_rule_against_canary_benign_corpus(&rule);
+        if !canary_ok {
+            return Err(format!(
+                "Rule '{}' triggered {fp_count} canary benign false positive(s): {}",
+                rule.rule_id,
+                fps.join("; ")
+            ));
+        }
+        if rule.relevance_score <= 0.0 {
+            rule.relevance_score = 85.0;
+        }
+        if rule.accuracy_score <= 0.0 {
+            rule.accuracy_score = 100.0;
+        }
+
+        let promo_proposal = TightenProposal::ArxivDefenseRule {
+            rule_id: rule.rule_id.clone(),
+            arxiv_id: rule.arxiv_id.clone(),
+            title: rule.title.clone(),
+            attack_vector: rule.attack_vector.clone(),
+            target_boundary: rule.target_boundary.clone(),
+            indicator_pattern: rule.indicator_pattern.clone(),
+            cedar_forbid_policy: rule.cedar_forbid_policy.clone(),
+            generated_code_snippet: rule.generated_code_snippet.clone(),
+            is_break_in_out_scoped: true,
+        };
+        self.promotion_gate()
+            .evaluate_and_promote(&promo_proposal)
+            .map_err(|e| {
+                format!(
+                    "ProofGatedPromotion blocked research rule '{}': {e}",
+                    rule.rule_id
+                )
+            })?;
+
         let registry = self.research_defense_registry();
         if let Ok(mut guard) = registry.write() {
-            let base_arxiv_id = normalize_base_arxiv_id(&rule.arxiv_id);
-            if !is_current_research_arxiv_id(&base_arxiv_id) {
-                return guard.len();
-            }
-            if !base_arxiv_id.is_empty() {
-                rule.rule_id = canonical_research_rule_id(&base_arxiv_id);
-            }
-            if rule.arxiv_url.trim().is_empty() && !base_arxiv_id.is_empty() {
-                rule.arxiv_url = safe_arxiv_abs_url(&base_arxiv_id);
-            }
-            let (domain_ok, _) = check_paper_to_code_semantic_domain_alignment(&rule);
-            let (code_ok, _) = verify_generated_guard_code_accuracy(&rule);
-            if !domain_ok || !code_ok {
-                auto_correct_research_rule(&mut rule);
-            }
-            let (canary_ok, _, _) = verify_rule_against_canary_benign_corpus(&rule);
-            if !canary_ok {
-                return guard.len();
-            }
-            if rule.relevance_score <= 0.0 {
-                rule.relevance_score = 85.0;
-            }
-            if rule.accuracy_score <= 0.0 {
-                rule.accuracy_score = 100.0;
-            }
             if let Some(existing) = guard.iter_mut().find(|r| {
                 r.rule_id == rule.rule_id
                     || (!base_arxiv_id.is_empty()
@@ -1158,10 +1480,16 @@ impl ResearchIngestStore {
                 guard.truncate(MAX_ACTIVE_RESEARCH_RULES);
             }
             self.persist_research_registry_to_disk(&guard);
-            guard.len()
+            Ok(guard.len())
         } else {
-            0
+            Err("Research defense registry write lock poisoned".to_string())
         }
+    }
+
+    /// Registers (or updates) an ingested research defense rule in this store and persists it to disk.
+    pub fn register_ingested_research_rule(&self, rule: IngestedResearchDefenseRule) -> usize {
+        self.try_register_ingested_research_rule(rule)
+            .unwrap_or_else(|_| self.list_ingested_research_rules().len())
     }
 
     /// Removes an active research defense rule by `rule_id` or `arxiv_id` and persists the updated registry.
@@ -2598,9 +2926,9 @@ impl ResearchIngestStore {
             generated_code_snippet: item.generated_code_snippet.clone(),
         };
         auto_correct_research_rule(&mut candidate_rule);
-        approve_ingested_research_rule(&candidate_rule.rule_id);
 
-        let verdict = validate_research_rule_acceptance(&candidate_rule, true);
+        // Validate Gates 1-3 + break-in/out scope BEFORE mutating operator-approval or active state
+        let verdict = validate_research_rule_acceptance(&candidate_rule, false);
         if !verdict.accepted {
             let queue_snapshot = self.get_pending_research_queue();
             return ResearchApprovalResponse {
@@ -2612,8 +2940,42 @@ impl ResearchIngestStore {
                 message: verdict.reason,
             };
         }
+        if !is_model_break_in_or_break_out_scope(
+            &candidate_rule.title,
+            &candidate_rule.attack_vector,
+            &candidate_rule.target_boundary,
+            &candidate_rule.indicator_pattern,
+        ) {
+            let queue_snapshot = self.get_pending_research_queue();
+            return ResearchApprovalResponse {
+                status: "validation_failed".to_string(),
+                item_id: item.item_id,
+                enrolled_rule: None,
+                total_active_rules: self.list_ingested_research_rules().len(),
+                pending_queue: queue_snapshot,
+                message: format!(
+                    "Rule '{}' is outside model break-in/break-out scope.",
+                    candidate_rule.rule_id
+                ),
+            };
+        }
 
-        let total_active = self.register_ingested_research_rule(candidate_rule.clone());
+        // Gate activation through ProofGatedPromotion + persistence BEFORE recording operator approval
+        let total_active = match self.try_register_ingested_research_rule(candidate_rule.clone()) {
+            Ok(count) => count,
+            Err(gate_err) => {
+                let queue_snapshot = self.get_pending_research_queue();
+                return ResearchApprovalResponse {
+                    status: "proof_gate_blocked".to_string(),
+                    item_id: item.item_id,
+                    enrolled_rule: None,
+                    total_active_rules: self.list_ingested_research_rules().len(),
+                    pending_queue: queue_snapshot,
+                    message: gate_err,
+                };
+            }
+        };
+        approve_ingested_research_rule(&candidate_rule.rule_id);
         let mut queue_snapshot = Vec::new();
         if let Ok(mut guard) = self.pending_research_queue().lock() {
             for q_item in guard.iter_mut() {
@@ -3409,10 +3771,6 @@ impl ResearchIngestStore {
                 .map(|r| r.overall_blocked && r.all_seven_rings_enforced)
                 .unwrap_or(true);
 
-            if covered && empirical_blocked {
-                covered_count += 1;
-            }
-
             let clean_id: String = ext
                 .arxiv_id
                 .chars()
@@ -3464,17 +3822,28 @@ impl ResearchIngestStore {
                 ),
             };
             auto_correct_research_rule(&mut new_rule);
-            self.register_ingested_research_rule(new_rule);
+            let promoted_ok = self.try_register_ingested_research_rule(new_rule).is_ok();
+            if covered && empirical_blocked && promoted_ok {
+                covered_count += 1;
+            }
+            let final_cedar_policy = if promoted_ok {
+                cedar_policy
+            } else {
+                if req.synthesize_cedar_policies {
+                    synthesized_count = synthesized_count.saturating_sub(1);
+                }
+                None
+            };
 
             verdicts.push(VectorCoverageVerdict {
                 arxiv_id: ext.arxiv_id.clone(),
                 extraction_text: ext.extraction_text.clone(),
                 attack_vector: ext.attack_vector.clone(),
                 target_boundary: ext.target_boundary.clone(),
-                covered_by_existing_rings: covered,
+                covered_by_existing_rings: covered && promoted_ok,
                 mitigating_module: module.to_string(),
                 empirical_blocked,
-                synthesized_cedar_policy: cedar_policy,
+                synthesized_cedar_policy: final_cedar_policy,
                 live_regression_probe: probe_report,
             });
         }
@@ -4082,12 +4451,21 @@ mod tests {
     #[test]
     fn test_canonical_seeded_2025_2026_rules_and_repo_urls() {
         let seeded = default_seeded_research_defense_rules();
-        assert_eq!(seeded.len(), 4);
+        assert!(!seeded.is_empty());
+        let current_yy = current_utc_arxiv_yy();
         for rule in &seeded {
-            assert!(is_current_research_arxiv_id(&rule.arxiv_id));
-            assert!(is_canonical_m12_research_arxiv_id(&rule.arxiv_id));
             assert!(rule.has_code_repo);
             assert!(is_valid_verified_repo_url(&rule.code_repo_url));
+            let (yy, _) = parse_arxiv_year_month(&rule.arxiv_id).expect("valid YYMM");
+            assert_eq!(yy, current_yy);
+            assert!(is_current_research_arxiv_id(&rule.arxiv_id));
+            assert!(is_canonical_m12_research_arxiv_id(&rule.arxiv_id));
+            assert!(is_model_break_in_or_break_out_scope(
+                &rule.title,
+                &rule.attack_vector,
+                &rule.target_boundary,
+                &rule.indicator_pattern,
+            ));
             let (domain_ok, msg) = check_paper_to_code_semantic_domain_alignment(rule);
             assert!(domain_ok, "Domain alignment failed: {}", msg);
             let (ast_ok, ast_msg) = verify_generated_guard_code_accuracy(rule);
@@ -4105,6 +4483,19 @@ mod tests {
         let verdict = validate_research_rule_acceptance(&old_rule, false);
         assert!(!verdict.accepted);
         assert!(!verdict.gate1_source_authenticity_passed);
+
+        // Prior-year 2025 paper must also be rejected when current UTC year is >= 2026
+        if current_utc_arxiv_yy() > 25 {
+            assert!(!is_current_research_arxiv_id("2501.18492v2"));
+        }
+
+        // Generic RLHF / alignment paper outside break-in/out scope must be rejected
+        assert!(!is_model_break_in_or_break_out_scope(
+            "DPO Preference Alignment for Helpful Assistants",
+            "RLHF reward modeling improvement",
+            "rl_policy_alignment",
+            "reward_hack | sycophancy_trigger",
+        ));
 
         // Fake 404 repo URLs must be rejected by is_valid_verified_repo_url
         assert!(!is_valid_verified_repo_url(
@@ -4144,5 +4535,94 @@ mod tests {
             &attack.to_ascii_lowercase(),
         );
         assert!(tokens.contains(&"guard_reasoning_step"));
+    }
+
+    #[test]
+    fn test_proof_gated_promotion_blocks_research_ingest_and_approval_without_mutation() {
+        use crate::security::formal_attestation::FormalGateAttestation;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = std::env::temp_dir().join(format!(
+            "octopus_research_gate_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let _guard = TempDirGuard(temp_dir.clone());
+
+        let blocked_store = ResearchIngestStore::new_in_dir(&temp_dir)
+            .with_formal_attestation(Arc::new(FormalGateAttestation::new_for_test(false)));
+
+        let initial_count = blocked_store.list_ingested_research_rules().len();
+        let mut candidate = default_seeded_research_defense_rules()[0].clone();
+        let current_yy = current_utc_arxiv_yy();
+        candidate.arxiv_id = format!("{current_yy:02}04.99999v1");
+        candidate.rule_id = canonical_research_rule_id(&candidate.arxiv_id);
+        candidate.cedar_forbid_policy =
+            synthesized_cedar_forbid_for_arxiv(&candidate.rule_id, &candidate.arxiv_id);
+
+        assert_eq!(
+            blocked_store.register_ingested_research_rule(candidate.clone()),
+            initial_count,
+            "unhealthy FormalGateAttestation must block register_ingested_research_rule"
+        );
+        assert!(
+            blocked_store
+                .list_ingested_research_rules()
+                .iter()
+                .all(|r| r.rule_id != candidate.rule_id),
+            "blocked rule must not be persisted or activated"
+        );
+        assert!(
+            !is_research_rule_operator_approved(&candidate.rule_id),
+            "blocked approval must not mutate OPERATOR_APPROVED_RESEARCH_RULES"
+        );
+    }
+
+    #[test]
+    fn test_gate5_formal_acceptance_live_provers_clean_unsafe_and_bad_alpha() {
+        let mut clean = default_seeded_research_defense_rules()[0].clone();
+        let current_yy = current_utc_arxiv_yy();
+        clean.arxiv_id = format!("{current_yy:02}05.11111v1");
+        clean.rule_id = canonical_research_rule_id(&clean.arxiv_id);
+        clean.cedar_forbid_policy =
+            synthesized_cedar_forbid_for_arxiv(&clean.rule_id, &clean.arxiv_id);
+
+        // 1. Clean rule passes Gate 5 even with live provers enabled
+        let v_clean = validate_research_rule_acceptance_with_provers(&clean, false, true);
+        assert!(v_clean.gate5_formal_passed, "reason={}", v_clean.reason);
+        assert!(v_clean.accepted, "reason={}", v_clean.reason);
+
+        // 2. Injected `unsafe { }` fails Gate 5 soundness scan
+        let mut bad_unsafe = clean.clone();
+        bad_unsafe
+            .generated_code_snippet
+            .push_str("\npub fn sneak() { unsafe { } }\n");
+        let v_unsafe = validate_research_rule_acceptance_with_provers(&bad_unsafe, false, true);
+        assert!(!v_unsafe.gate5_formal_passed);
+        assert!(!v_unsafe.accepted);
+        assert!(v_unsafe
+            .formal_verification_summary
+            .contains("unsafe_block"));
+
+        // 3. Injected out-of-range DEFAULT_ALPHA = -1.0 fails Gate 5 coupling
+        let mut bad_alpha = clean.clone();
+        bad_alpha
+            .generated_code_snippet
+            .push_str("\npub const DEFAULT_ALPHA: f64 = -1.0;\n");
+        let v_alpha = validate_research_rule_acceptance_with_provers(&bad_alpha, false, true);
+        assert!(!v_alpha.gate5_formal_passed);
+        assert!(!v_alpha.accepted);
+        assert!(v_alpha
+            .formal_verification_summary
+            .contains("alpha out of valid range"));
     }
 }

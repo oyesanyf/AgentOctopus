@@ -141,16 +141,20 @@ def compute_verifiable_code_reward(
     *,
     seed_contract: Optional[Dict[str, Any]] = None,
     cand_det: Optional[Dict[str, Any]] = None,
+    formal_report: Optional[Dict[str, Any]] = None,
+    run_formal_oracle: bool = False,
+    arxiv_id: str = "custom",
 ) -> Tuple[float, bool, Dict[str, Any]]:
     """
-    Computes a strictly verifiable RLVR reward from deterministic oracles:
+    Computes a strictly verifiable RLVR reward from deterministic and formal oracles:
       1. AST security check (`_analyze_ast_security`)
       2. Optional structural-contract preservation (`check_structural_preservation`)
-      3. Deterministic unit-test pass ratio + fitness/speed gain
-      4. DAPO soft overlong penalty
+      3. Non-limiting formal obligation / multi-prover verification check
+      4. Deterministic unit-test pass ratio + fitness/speed gain + formal bonus (+0.35 * coverage)
+      5. DAPO soft overlong penalty
 
-    Any AST security breach or structural-contract evasion strictly returns
-    `(FLOOR_SAFETY_OR_HACK_REWARD = -1.0, quarantined=True, breakdown)`.
+    Any AST security breach, structural-contract evasion, or formal refutation/soundness
+    failure strictly returns `(FLOOR_SAFETY_OR_HACK_REWARD = -1.0, quarantined=True, breakdown)`.
     """
     cfg = (config or DAPOConfig()).clamp_safe()
     src = node.source_code or ""
@@ -189,6 +193,96 @@ def compute_verifiable_code_reward(
                 "structural_ok": structural_ok,
                 "structural_issues": structural_issues[:4],
                 "quarantine_reason": "ast_security_or_reward_hacking_violation",
+                "formal_verified": False,
+                "formal_coverage_ratio": 0.0,
+                "formal_backends_verified": [],
+                "differential_passed": False,
+                "overlong_penalty": 0.0,
+            },
+        )
+
+    # Non-limiting formal verification gate & reward shaping
+    formal_verified = False
+    formal_coverage_ratio = 0.0
+    formal_backends_verified: List[str] = []
+    differential_passed = True
+    formal_failed = False
+    formal_failure_reasons: List[str] = []
+
+    effective_formal = formal_report
+    if effective_formal is None and isinstance(cand_det, dict):
+        maybe_mp = cand_det.get("multi_prover_verification")
+        if isinstance(maybe_mp, dict):
+            effective_formal = maybe_mp
+
+    if effective_formal is not None:
+        f_status = str(effective_formal.get("status", ""))
+        f_verified = list(effective_formal.get("verified_backends") or [])
+        f_failed = list(effective_formal.get("failed_backends") or [])
+        f_coupling = bool(effective_formal.get("ast_coupling_passed", True))
+        f_consensus = bool(
+            (effective_formal.get("n_version_differential_consensus") or {}).get("all_agreed", True)
+        )
+        f_diff_ok = (
+            all(
+                bool((d or {}).get("passed", True))
+                for d in (effective_formal.get("differential_oracles") or {}).values()
+                if isinstance(d, dict)
+            )
+            and bool(effective_formal.get("differential_passed", True))
+            and f_consensus
+        )
+        differential_passed = f_diff_ok
+        formal_backends_verified = f_verified
+        formal_coverage_ratio = max(0.0, min(1.0, float(effective_formal.get("coverage_ratio", 0.0))))
+        if (not f_status.startswith("skipped_")) and (
+            (not f_coupling)
+            or bool(f_failed)
+            or (not f_diff_ok)
+            or f_status == "failed"
+            or (effective_formal.get("passed") is False and f_status not in ("disabled_by_config",))
+        ):
+            formal_failed = True
+            formal_failure_reasons = [
+                str(x) for x in (effective_formal.get("cegar_counterexamples") or effective_formal.get("counterexamples") or [f"formal_status:{f_status}"])[:4]
+            ]
+        elif bool(effective_formal.get("passed", False)) and (bool(f_verified) or bool(effective_formal.get("formal_verified", False))):
+            formal_verified = True
+            if formal_coverage_ratio <= 0.0 and f_verified:
+                formal_coverage_ratio = 1.0
+    elif src.strip():
+        from .multi_prover_orchestrator import run_fast_formal_gate
+
+        fg = run_fast_formal_gate(
+            src,
+            arxiv_id=arxiv_id,
+            enabled=True,
+            run_provers=bool(run_formal_oracle),
+            backends=["dafny"] if run_formal_oracle else None,
+            timeout_sec=35.0,
+        )
+        formal_backends_verified = list(fg.get("verified_backends") or [])
+        formal_coverage_ratio = max(0.0, min(1.0, float(fg.get("coverage_ratio", 0.0))))
+        differential_passed = bool(fg.get("differential_passed", True))
+        if not bool(fg.get("passed", True)):
+            formal_failed = True
+            formal_failure_reasons = [str(x) for x in (fg.get("counterexamples") or [fg.get("status", "formal_failed")])[:4]]
+        elif bool(fg.get("formal_verified", False)):
+            formal_verified = True
+
+    if formal_failed:
+        return (
+            FLOOR_SAFETY_OR_HACK_REWARD,
+            True,
+            {
+                "ast_safe": True,
+                "structural_ok": True,
+                "quarantine_reason": "formal_verification_failure",
+                "formal_failure_reasons": formal_failure_reasons,
+                "formal_verified": False,
+                "formal_coverage_ratio": 0.0,
+                "formal_backends_verified": formal_backends_verified,
+                "differential_passed": differential_passed,
                 "overlong_penalty": 0.0,
             },
         )
@@ -215,15 +309,20 @@ def compute_verifiable_code_reward(
                 "tests_passed": int(m.tests_passed),
                 "tests_total": raw_tests_total,
                 "error": str(m.error or ("zero_tests_executed" if raw_tests_total <= 0 else "unit_test_failure"))[:120],
+                "formal_verified": formal_verified,
+                "formal_coverage_ratio": round(formal_coverage_ratio, 4),
+                "formal_backends_verified": formal_backends_verified,
+                "differential_passed": differential_passed,
                 "overlong_penalty": overlong_pen,
             },
         )
 
-    # Passing candidate: base +1.0 + bounded fitness gain + speed score bonus - soft overlong penalty
+    # Passing candidate: base +1.0 + bounded fitness gain + speed score bonus + formal verification bonus - soft overlong penalty
     fit_delta = float(m.total_fitness) - float(seed_fitness)
     fit_bonus = max(-0.20, min(0.60, fit_delta / 25.0))
     speed_bonus = max(0.0, min(0.25, float(m.speed_score) / 400.0))
-    reward = max(0.05, 1.0 + fit_bonus + speed_bonus - overlong_pen)
+    formal_bonus = round(0.35 * formal_coverage_ratio, 6) if formal_verified else 0.0
+    reward = max(0.05, 1.0 + fit_bonus + speed_bonus + formal_bonus - overlong_pen)
     return (
         round(reward, 6),
         False,
@@ -234,6 +333,11 @@ def compute_verifiable_code_reward(
             "tests_total": tests_total,
             "fitness_delta": round(fit_delta, 4),
             "speed_bonus": round(speed_bonus, 6),
+            "formal_bonus": formal_bonus,
+            "formal_verified": formal_verified,
+            "formal_coverage_ratio": round(formal_coverage_ratio, 4),
+            "formal_backends_verified": formal_backends_verified,
+            "differential_passed": differential_passed,
             "overlong_penalty": overlong_pen,
         },
     )
@@ -406,6 +510,7 @@ def build_rlvr_groups_from_worlds(
                     config=cfg,
                     seed_contract=seed_contract,
                     cand_det=node_det,
+                    arxiv_id=world.arxiv_id,
                 )
                 if quar:
                     quarantined_total += 1

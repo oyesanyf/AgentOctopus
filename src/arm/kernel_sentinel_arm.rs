@@ -211,6 +211,9 @@ pub struct KernelSentinelArm {
     pub role: ArmRole,
     config: KernelSentinelConfig,
     job_object: Arc<WindowsJobObject>,
+    assign_current_process_ok: AtomicBool,
+    tier1_verified: AtomicBool,
+    cedar_verified: AtomicBool,
     process_creation_vetos: AtomicUsize,
     memory_limit_intercepts: AtomicUsize,
     autotomy_hardware_kills: AtomicUsize,
@@ -231,39 +234,78 @@ impl Default for KernelSentinelArm {
 impl KernelSentinelArm {
     pub fn new(config: KernelSentinelConfig) -> Self {
         // Tier 1: Initialize genuine Windows Job Object with hardware memory clamp
-        let job = WindowsJobObject::create(
+        let (job, job_created_ok) = match WindowsJobObject::create(
             &config.job_name,
             config.max_active_processes,
             config.max_memory_bytes,
-        )
-        .unwrap_or_else(|_| {
-            // Fallback object struct if process is running in restricted container
-            WindowsJobObject {
-                #[cfg(windows)]
-                handle: 0 as _,
-                name: config.job_name.clone(),
-                max_processes: config.max_active_processes,
-                max_memory_bytes: config.max_memory_bytes,
-                is_terminated: Arc::new(AtomicBool::new(false)),
-            }
-        });
+        ) {
+            Ok(j) => (j, true),
+            Err(_) => (
+                // Fallback object struct only marks substrate unverified (`tier1_verified = false`)
+                WindowsJobObject {
+                    #[cfg(windows)]
+                    handle: 0 as _,
+                    name: config.job_name.clone(),
+                    max_processes: config.max_active_processes,
+                    max_memory_bytes: config.max_memory_bytes,
+                    is_terminated: Arc::new(AtomicBool::new(false)),
+                },
+                false,
+            ),
+        };
 
-        // Auto-assign current daemon process to kernel job bounds if enabled
-        if config.assign_current_process {
-            let _ = job.assign_current_process();
-        }
+        let (assigned_ok, tier1_ok) = if config.assign_current_process {
+            let assigned = job_created_ok && job.assign_current_process().is_ok();
+            #[cfg(windows)]
+            let in_job = assigned
+                && job
+                    .verify_process_in_job(unsafe {
+                        windows_sys::Win32::System::Threading::GetCurrentProcess()
+                    })
+                    .unwrap_or(false);
+            #[cfg(not(windows))]
+            let in_job = false;
+            let breakaway_ok = job_created_ok && job.verify_breakaway_contained().unwrap_or(false);
+            (assigned, assigned && in_job && breakaway_ok)
+        } else {
+            let breakaway_ok = job_created_ok && job.verify_breakaway_contained().unwrap_or(false);
+            (false, breakaway_ok)
+        };
+
+        let cedar_ok = crate::security::cedar_arm::CedarPolicyEngine::new()
+            .and_then(|engine| {
+                let allowed = engine.evaluate(
+                    "kernel_sentinel_arm",
+                    "kernel_enforce",
+                    "hardware_clamps",
+                    "KernelSubstrate",
+                    serde_json::json!({ "enforcement_tier": "Ring0", "target_pid": 0 }),
+                )?;
+                let denied = engine.evaluate(
+                    "untrusted_doc_arm",
+                    "kernel_enforce",
+                    "hardware_clamps",
+                    "KernelSubstrate",
+                    serde_json::json!({ "enforcement_tier": "Ring0", "target_pid": 0 }),
+                )?;
+                Ok(allowed.is_allowed && !denied.is_allowed)
+            })
+            .unwrap_or(false);
 
         let arm = Self {
             role: ArmRole::KernelLevelSentinel,
             config: config.clone(),
             job_object: Arc::new(job),
+            assign_current_process_ok: AtomicBool::new(assigned_ok),
+            tier1_verified: AtomicBool::new(tier1_ok),
+            cedar_verified: AtomicBool::new(cedar_ok),
             process_creation_vetos: AtomicUsize::new(0),
             memory_limit_intercepts: AtomicUsize::new(0),
             autotomy_hardware_kills: AtomicUsize::new(0),
             monitored_pids: Arc::new(RwLock::new(Vec::new())),
             tier2_connected: AtomicBool::new(false),
             driver_version: AtomicUsize::new(0),
-            driver_mode: Arc::new(RwLock::new(config.default_autonomy_mode)),
+            driver_mode: Arc::new(RwLock::new("Not Attached".to_string())),
             driver_blocked_count: AtomicUsize::new(0),
             driver_rule_count: AtomicUsize::new(0),
         };
@@ -663,14 +705,36 @@ impl KernelSentinelArm {
             "Active Ring-0 Driver Attached (Hardware ObRegisterCallbacks Pre-Op Enforcing)"
                 .to_string()
         } else {
-            "Standby Native Job Substrate (Tier 1 Windows NT Job Object Enforcing)".to_string()
+            "Not Attached (User-Mode ETW + WFP/Job Substrate)".to_string()
         };
 
-        let mode = self
-            .driver_mode
-            .read()
-            .map(|m| m.clone())
-            .unwrap_or_else(|_| "Active".to_string());
+        let breakaway_ok = self
+            .job_object
+            .verify_breakaway_contained()
+            .unwrap_or(false);
+        let tier1_active = if self.config.assign_current_process {
+            #[cfg(windows)]
+            let in_job = self
+                .job_object
+                .verify_process_in_job(unsafe {
+                    windows_sys::Win32::System::Threading::GetCurrentProcess()
+                })
+                .unwrap_or(false);
+            #[cfg(not(windows))]
+            let in_job = false;
+            self.assign_current_process_ok.load(Ordering::SeqCst) && in_job && breakaway_ok
+        } else {
+            self.tier1_verified.load(Ordering::SeqCst) && breakaway_ok
+        };
+
+        let mode = if is_t2 {
+            self.driver_mode
+                .read()
+                .map(|m| m.clone())
+                .unwrap_or_else(|_| "Not Attached".to_string())
+        } else {
+            "Not Attached".to_string()
+        };
         let pids = self
             .monitored_pids
             .read()
@@ -678,7 +742,7 @@ impl KernelSentinelArm {
             .unwrap_or_default();
 
         KernelSentinelStats {
-            tier1_active: true,
+            tier1_active,
             job_name: self.config.job_name.clone(),
             max_processes: self.config.max_active_processes,
             max_memory_bytes: self.config.max_memory_bytes,
@@ -695,7 +759,7 @@ impl KernelSentinelArm {
             driver_rule_count: self.driver_rule_count.load(Ordering::SeqCst) as u32,
             driver_status_label: status_label,
 
-            cedar_enforced: true,
+            cedar_enforced: self.cedar_verified.load(Ordering::SeqCst),
         }
     }
 }

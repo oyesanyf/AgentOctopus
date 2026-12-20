@@ -1,6 +1,9 @@
 use super::cedar_gate::NegativeControlToken;
 use crate::core::types::OctopusSecurityError;
 use crate::security::LogSanitizer;
+use agent_octopus_containment_kernel::{
+    classify_egress_target, classify_ipv4, classify_ipv6, EgressPolicyFlags, EgressVerdict, IpClass,
+};
 use rand::RngCore;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -336,7 +339,14 @@ impl EgressProxy {
             ));
         }
 
-        // 1c. Port validation (standard HTTPS 443 or default None, except authenticated sidecar on 8787)
+        // 1c. Port validation (standard HTTPS 443 or default None, except authenticated sidecar on configured port)
+        let effective_port = parsed_url
+            .port()
+            .unwrap_or(if parsed_url.scheme() == "https" {
+                443
+            } else {
+                80
+            });
         if let Some(port) = parsed_url.port() {
             if port != 443 {
                 let allowed_sidecar_port = self.sidecar_loopback_port.load(Ordering::SeqCst);
@@ -353,7 +363,65 @@ impl EgressProxy {
             OctopusSecurityError::SsrfBlocked("URL missing valid hostname".to_string())
         })?;
 
-        // 2. Unified Mathematical IPv4/IPv6 SSRF & Cloud Metadata Classifier (AO-FIND-03)
+        // 2. Unified Kernel Egress & Mathematical IPv4/IPv6 SSRF Classifier
+        let (parsed_v4, parsed_v6) = match parsed_url.host() {
+            Some(url::Host::Ipv4(ip)) => (Some(ip.octets()), None),
+            Some(url::Host::Ipv6(ip)) => (None, Some(ip.segments())),
+            Some(url::Host::Domain(d)) => {
+                let unbracketed = d
+                    .trim_end_matches('.')
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(d.trim_end_matches('.'));
+                match unbracketed.parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V4(v4)) => (Some(v4.octets()), None),
+                    Ok(std::net::IpAddr::V6(v6)) => (None, Some(v6.segments())),
+                    Err(_) => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+        let authority_host_slice = trimmed
+            .split("://")
+            .nth(1)
+            .map(|after_scheme| {
+                let auth = after_scheme
+                    .split(&['/', '?', '#'][..])
+                    .next()
+                    .unwrap_or("");
+                auth.rsplit('@').next().unwrap_or(auth)
+            })
+            .unwrap_or("");
+        let has_zone_id = host.contains('%') || authority_host_slice.contains("%25");
+        let kernel_flags = EgressPolicyFlags {
+            allow_http: is_sidecar,
+            allow_https: true,
+            allow_loopback: is_sidecar,
+            allow_loopback_ollama_11434: false,
+            block_rfc1918: true,
+            block_metadata_link_local: true,
+            block_multicast: true,
+            enforce_lateral_pivot_ports: !is_sidecar,
+        };
+        let kernel_verdict = classify_egress_target(
+            parsed_url.scheme().as_bytes(),
+            host.as_bytes(),
+            parsed_v4,
+            parsed_v6,
+            has_zone_id,
+            effective_port,
+            kernel_flags,
+        );
+        if !matches!(
+            kernel_verdict,
+            EgressVerdict::AllowPublic | EgressVerdict::AllowLoopbackControlled
+        ) {
+            return Err(OctopusSecurityError::SsrfBlocked(format!(
+                "SSRF / Egress denied by containment kernel ({:?}): '{}'",
+                kernel_verdict, host
+            )));
+        }
+
         let host_lower = host.trim_end_matches('.').to_lowercase();
         let is_prohibited_ip = match parsed_url.host() {
             Some(url::Host::Ipv4(ip)) => is_restricted_rebinding_ip(&std::net::IpAddr::V4(ip)),
@@ -382,14 +450,6 @@ impl EgressProxy {
         };
 
         if is_prohibited_loopback
-            || host_lower.ends_with(".localhost")
-            || host_lower.ends_with(".internal")
-            || host_lower.ends_with(".local")
-            || host_lower == "0.0.0.0"
-            || host_lower == "169.254.169.254"
-            || host_lower.starts_with("10.")
-            || host_lower.starts_with("192.168.")
-            || host_lower.contains("metadata.google.internal")
             || host_lower.contains("internal")
             || host_lower.contains("evil-c2.com")
             || host_lower.contains("attacker.com")
@@ -507,122 +567,34 @@ pub fn is_non_standard_ip_host_encoding(host: &str) -> bool {
     if host.is_empty() || host.starts_with('[') {
         return false;
     }
-    if !host.contains('.') {
-        if host.chars().all(|c| c.is_ascii_digit()) {
-            return true;
-        }
-        if let Some(hex_part) = host.strip_prefix("0x") {
-            if !hex_part.is_empty() && hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
-                return true;
-            }
-        }
-        return false;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    let all_numeric_or_hex = parts.iter().all(|part| {
-        if part.is_empty() {
-            return false;
-        }
-        if let Some(hex_part) = part.strip_prefix("0x") {
-            !hex_part.is_empty() && hex_part.chars().all(|c| c.is_ascii_hexdigit())
-        } else {
-            part.chars().all(|c| c.is_ascii_digit())
-        }
-    });
-    if !all_numeric_or_hex {
-        return false;
-    }
-    if parts.len() != 4 {
-        return true;
-    }
-    for part in parts {
-        if part.starts_with("0x") || (part.len() > 1 && part.starts_with('0')) {
-            return true;
-        }
-    }
-    false
+    let flags = EgressPolicyFlags {
+        allow_http: false,
+        allow_https: true,
+        allow_loopback: true,
+        allow_loopback_ollama_11434: false,
+        block_rfc1918: false,
+        block_metadata_link_local: false,
+        block_multicast: false,
+        enforce_lateral_pivot_ports: false,
+    };
+    classify_egress_target(b"https", host.as_bytes(), None, None, false, 443, flags)
+        == EgressVerdict::DenyMalformedOrZoneSpoof
 }
 
 pub fn is_restricted_rebinding_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let is_this_net = o[0] == 0; // 0.0.0.0/8 (CIS 3.3)
-            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64; // 100.64.0.0/10
-            let is_metadata = o[0] == 169 && o[1] == 254; // 169.254.0.0/16
-            let is_benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18; // 198.18.0.0/15 (CIS 3.3)
-            let is_reserved_class_e = (o[0] & 0xf0) == 240; // 240.0.0.0/4 (CIS 3.3)
-            let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0; // 192.0.0.0/24 (incl. Oracle IMDS 192.0.0.192)
-            let is_azure_wireserver = o == [168, 63, 129, 16]; // Azure WireServer / Metadata Platform IP
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || is_this_net
-                || is_cgnat
-                || is_metadata
-                || is_benchmarking
-                || is_reserved_class_e
-                || is_ietf_protocol
-                || is_azure_wireserver
-        }
+        std::net::IpAddr::V4(v4) => classify_ipv4(v4.octets()) != IpClass::PublicUnicast,
         std::net::IpAddr::V6(v6) => {
-            let o = v6.octets();
-            let seg = v6.segments();
-            let is_unique_local = (o[0] & 0xfe) == 0xfc; // fc00::/7
-            let is_link_local_v6 = o[0] == 0xfe && (o[1] & 0xc0) == 0x80; // fe80::/10
-                                                                          // NAT64 (64:ff9b::/96 & 64:ff9b:1::/48) and 6to4 (2002::/16) — CIS 3.3
-            let is_nat64 = (seg[0] == 0x0064
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0)
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 1);
-            let is_6to4 = seg[0] == 0x2002;
-            let is_teredo_or_doc_or_discard = (seg[0] == 0x2001
-                && (seg[1] == 0x0000 || seg[1] == 0x0db8))
-                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0);
-            // RFC 2765 SIIT IPv4-translated prefix ::ffff:0:0/96
-            if seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0xffff
-                && seg[5] == 0
-            {
-                let embedded_v4 = std::net::Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    (seg[6] & 0xff) as u8,
-                    (seg[7] >> 8) as u8,
-                    (seg[7] & 0xff) as u8,
-                );
-                if is_restricted_rebinding_ip(&std::net::IpAddr::V4(embedded_v4)) {
-                    return true;
-                }
-            }
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                if is_restricted_rebinding_ip(&std::net::IpAddr::V4(mapped_v4)) {
-                    return true;
-                }
+            if classify_ipv6(v6.segments()) != IpClass::PublicUnicast {
+                return true;
             }
             if let Some(compat_v4) = v6.to_ipv4() {
-                if !v6.is_loopback() && is_restricted_rebinding_ip(&std::net::IpAddr::V4(compat_v4))
+                if !v6.is_loopback() && classify_ipv4(compat_v4.octets()) != IpClass::PublicUnicast
                 {
                     return true;
                 }
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_unique_local
-                || is_link_local_v6
-                || is_nat64
-                || is_6to4
-                || is_teredo_or_doc_or_discard
+            false
         }
     }
 }
@@ -706,6 +678,60 @@ pub fn validate_agent_egress_url(
                 port
             )));
         }
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let (parsed_v4, parsed_v6, host_raw) = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => (Some(v4.octets()), None, v4.to_string()),
+        Some(url::Host::Ipv6(v6)) => (None, Some(v6.segments()), format!("[{v6}]")),
+        Some(url::Host::Domain(d)) => {
+            let single = d.strip_suffix('.').unwrap_or(d);
+            if single.ends_with('.') || single.is_empty() {
+                return Err(OctopusSecurityError::SsrfBlocked(format!(
+                    "SSRF_MALFORMED_DOMAIN: Host '{}' has invalid trailing dots",
+                    d
+                )));
+            }
+            let unbracketed = single
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(single);
+            match unbracketed.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(v4)) => (Some(v4.octets()), None, d.to_string()),
+                Ok(std::net::IpAddr::V6(v6)) => (None, Some(v6.segments()), d.to_string()),
+                Err(_) => (None, None, d.to_string()),
+            }
+        }
+        None => {
+            return Err(OctopusSecurityError::SsrfBlocked(
+                "SSRF_MISSING_HOST: Outbound URL has no valid host".to_string(),
+            ));
+        }
+    };
+
+    let verdict = classify_egress_target(
+        parsed.scheme().as_bytes(),
+        host_raw.as_bytes(),
+        parsed_v4,
+        parsed_v6,
+        host_raw.contains('%'),
+        port,
+        EgressPolicyFlags {
+            allow_http: false,
+            allow_https: true,
+            allow_loopback: false,
+            allow_loopback_ollama_11434: false,
+            block_rfc1918: true,
+            block_metadata_link_local: true,
+            block_multicast: true,
+            enforce_lateral_pivot_ports: true,
+        },
+    );
+    if verdict != EgressVerdict::AllowPublic {
+        return Err(OctopusSecurityError::SsrfBlocked(format!(
+            "SSRF_KERNEL_EGRESS_DENIED [{:?}]: Destination '{}' is prohibited",
+            verdict, host_raw
+        )));
     }
 
     let host_str = match parsed.host() {

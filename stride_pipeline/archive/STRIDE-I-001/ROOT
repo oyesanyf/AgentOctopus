@@ -1,0 +1,4 @@
+session Stride_STRIDE_I_001 = HOL +
+  options [timeout = 60]
+  theories
+    isabelle

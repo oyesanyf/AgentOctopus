@@ -70,6 +70,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "start.exe --verify smoke check failed" }
           & "target\release\octopus.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "octopus.exe --version failed" }
+          & "target\release\octopus-formal-verifier.exe" status | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "octopus-formal-verifier.exe status failed" }
+          & "target\release\octopus.exe" verify-signals --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "octopus.exe verify-signals --json failed" }
 
       - name: End-to-End Verify MSI Auto-Launches Web UI Dashboard
         shell: pwsh
@@ -140,6 +144,32 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\AgentOctopus\bend\LAWS.bend") -or -not (Test-Path "$env:LOCALAPPDATA\AgentOctopus\bend\dist\PROOF.bendtt")) {
             throw "FAIL: Installed MSI missing bend/ policy or dist artifacts under $env:LOCALAPPDATA\AgentOctopus\bend"
           }
+          foreach ($installedRel in @(
+            "octopus-formal-verifier.exe",
+            "formal\proof_manifest.json",
+            "formal\rust_kernel\src\lib.rs",
+            "stride_pipeline\architecture_graph.json",
+            "stride_pipeline\stride_threats.json",
+            "scripts\provision_formal_verifiers.ps1",
+            "scripts\provision_formal_verifiers.sh",
+            "scripts\run_aeneas_extract.ps1",
+            "docker\Dockerfile.formal-verifiers"
+          )) {
+            if (-not (Test-Path "$env:LOCALAPPDATA\AgentOctopus\$installedRel")) {
+              throw "FAIL: Installed MSI missing required asset: $env:LOCALAPPDATA\AgentOctopus\$installedRel"
+            }
+          }
+          Push-Location $env:TEMP
+          try {
+            $installedSignalsJson = & "$env:LOCALAPPDATA\AgentOctopus\octopus.exe" verify-signals --json
+            $installedSignalsExit = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          if ($installedSignalsExit -ne 0) {
+            throw "FAIL: Installed MSI octopus.exe verify-signals --json failed with exit code $installedSignalsExit"
+          }
+          Write-Host "[+] Installed MSI octopus.exe verify-signals --json passed."
           $opToken = $null
           foreach ($tokPath in @("$env:LOCALAPPDATA\AgentOctopus\logs\.octopus_operator_token", "logs\.octopus_operator_token")) {
             if (Test-Path $tokPath) {
@@ -156,6 +186,11 @@ jobs:
               throw "FAIL: Installed MSI /api/bend/status did not report verified=true & laws_immutable=true"
             }
             Write-Host "[+] Installed MSI /api/bend/status verified: $($bendResp.laws_proved_count)/$($bendResp.laws_declared_count) laws proved, laws_immutable=$($bendResp.laws_immutable)."
+            $formalResp = Invoke-RestMethod -Uri "http://127.0.0.1:5050/api/formal-signals/status" -Headers @{ "X-Octopus-Token" = $opToken } -TimeoutSec 10
+            if (-not $formalResp.passed -or $formalResp.overall_status -eq "FAILED_TAMPERED") {
+              throw "FAIL: Installed MSI /api/formal-signals/status failed or reported FAILED_TAMPERED"
+            }
+            Write-Host "[+] Installed MSI /api/formal-signals/status verified: overall_status=$($formalResp.overall_status), passed=$($formalResp.passed)."
           } else {
             Write-Host "[*] Operator token not found on disk/HTML; verified Bend dashboard UI markers in index HTML."
             if ($indexContent -notmatch "bend-proof-gate-panel") {
@@ -221,8 +256,13 @@ jobs:
           cargo build --release --bins --target x86_64-unknown-linux-gnu
           ./target/x86_64-unknown-linux-gnu/release/start --verify
           ./target/x86_64-unknown-linux-gnu/release/octopus --version
+          ./target/x86_64-unknown-linux-gnu/release/octopus-formal-verifier status >/dev/null
+          ./target/x86_64-unknown-linux-gnu/release/octopus verify-signals --json >/dev/null
           chmod +x packaging/linux/build_packages.sh
           ./packaging/linux/build_packages.sh target/x86_64-unknown-linux-gnu/release "${VERSION}" amd64 deploy/linux-x64
+          tar -tzf deploy/linux-x64/*.tar.gz | grep -q "bin/octopus-formal-verifier"
+          dpkg-deb -c deploy/linux-x64/*.deb | grep -q "usr/bin/octopus-formal-verifier"
+          rpm -qlp deploy/linux-x64/*.rpm | grep -q "/usr/bin/octopus-formal-verifier"
 
       - name: Upload Linux x64 Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -276,6 +316,9 @@ jobs:
           cargo build --release --bins --target aarch64-unknown-linux-gnu
           chmod +x packaging/linux/build_packages.sh
           ./packaging/linux/build_packages.sh target/aarch64-unknown-linux-gnu/release "${VERSION}" arm64 deploy/linux-arm64
+          tar -tzf deploy/linux-arm64/*.tar.gz | grep -q "bin/octopus-formal-verifier"
+          dpkg-deb -c deploy/linux-arm64/*.deb | grep -q "usr/bin/octopus-formal-verifier"
+          rpm -qlp deploy/linux-arm64/*.rpm | grep -q "/usr/bin/octopus-formal-verifier"
 
       - name: Upload Linux arm64 Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -321,7 +364,7 @@ jobs:
           cargo build --release --bins --target aarch64-apple-darwin
           cargo build --release --bins --target x86_64-apple-darwin
           mkdir -p target/universal-release
-          for b in agent_octopus octopus start octopus-sentinel octopus-supervisor octopus-worker; do
+          for b in agent_octopus octopus start octopus-sentinel octopus-supervisor octopus-worker octopus-r8-calibrate octopus-formal-verifier; do
             lipo -create \
               "target/aarch64-apple-darwin/release/${b}" \
               "target/x86_64-apple-darwin/release/${b}" \
@@ -330,8 +373,12 @@ jobs:
           done
           ./target/universal-release/start --verify
           ./target/universal-release/octopus --version
+          ./target/universal-release/octopus-formal-verifier status >/dev/null
+          ./target/universal-release/octopus verify-signals --json >/dev/null
           chmod +x packaging/macos/build_packages.sh
           ./packaging/macos/build_packages.sh target/universal-release "${VERSION}" universal deploy/macos
+          tar -tzf deploy/macos/*.tar.gz | grep -q "bin/octopus-formal-verifier"
+          pkgutil --payload-files deploy/macos/*.pkg | grep -q "usr/local/bin/octopus-formal-verifier"
 
       - name: Upload macOS Universal Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

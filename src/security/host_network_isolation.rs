@@ -2424,8 +2424,11 @@ fn clear_persisted_vpatch_wfp_filter_ids() {
     }
 }
 
-/// Queries live Windows BFE (when elevated) or persisted virtual-patch filter ledger to count
-/// active `AgentOctopus-VirtualPatch-*` WFP filters.
+/// Queries live Windows BFE (when elevated) or elevated `octopus-guard-svc` read-back pipe
+/// to count active `AgentOctopus-VirtualPatch-*` WFP filters.
+///
+/// When `!is_current_process_elevated()`, NEVER counts `logs/octopus_wfp_vpatch_filters.json`
+/// as live OS enforcement; returns `guard_service::query_guard_wfp_filter_count().unwrap_or(0)`.
 pub fn active_vpatch_wfp_filter_count() -> usize {
     #[cfg(windows)]
     {
@@ -2439,8 +2442,9 @@ pub fn active_vpatch_wfp_filter_count() -> usize {
                 }
                 return live.len();
             }
+            return 0;
         }
-        load_persisted_vpatch_wfp_filter_ids().len()
+        crate::security::guard_service::query_guard_wfp_filter_count().unwrap_or(0)
     }
     #[cfg(not(windows))]
     {
@@ -2448,10 +2452,139 @@ pub fn active_vpatch_wfp_filter_count() -> usize {
     }
 }
 
-/// Returns `true` when targeted virtual-patch WFP filters are live in Windows BFE or recorded by
-/// an elevated UAC helper session.
+/// Returns `true` when targeted virtual-patch WFP filters are verified live in Windows BFE
+/// (directly when elevated, or via connected `octopus-guard-svc` read-back when de-elevated).
 pub fn has_live_active_vpatch_wfp_filters() -> bool {
     active_vpatch_wfp_filter_count() > 0
+}
+
+/// Returns a structured 3-state [`BoundaryEnforcementSnapshot`] for OS virtual-patch perimeter
+/// filters, strictly separating `verified_live_filter_count` from `persisted_plan_filter_count`.
+#[must_use]
+pub fn vpatch_boundary_enforcement_snapshot(
+) -> crate::security::enforcement_posture::BoundaryEnforcementSnapshot {
+    use crate::security::enforcement_posture::BoundaryEnforcementSnapshot;
+
+    let is_elevated = is_current_process_elevated();
+    let persisted_plan_filter_count = load_persisted_vpatch_wfp_filter_ids().len();
+
+    #[cfg(windows)]
+    {
+        let guard = crate::security::guard_service::probe_guard_service_readback();
+        if is_elevated {
+            if let Ok(session) = WfpKernelSession::open() {
+                let live = session.enumerate_prefixed_filter_ids(WFP_VPATCH_RULE_PREFIX);
+                let live_count = live.len();
+                if live_count > 0 {
+                    return BoundaryEnforcementSnapshot::enforced_os(
+                        live_count,
+                        persisted_plan_filter_count,
+                        true,
+                        guard.pipe_connected,
+                        false,
+                        "wfp_bfe_direct",
+                        format!("{live_count} live WFP virtual-patch filters verified via FwpmFilterEnum0"),
+                    );
+                }
+                return BoundaryEnforcementSnapshot {
+                    tier: crate::security::enforcement_posture::EnforcementTierStatus::StandbyNeedsElevation,
+                    verified_live_filter_count: 0,
+                    persisted_plan_filter_count,
+                    is_elevated: true,
+                    guard_service_connected: guard.pipe_connected,
+                    driver_attached: false,
+                    readback_source: "wfp_bfe_direct".to_string(),
+                    detail: "0 live WFP virtual-patch filters active in BFE".to_string(),
+                };
+            }
+        }
+
+        if guard.pipe_connected {
+            if guard.wfp_active_filter_count > 0 {
+                return BoundaryEnforcementSnapshot::enforced_os(
+                    guard.wfp_active_filter_count,
+                    persisted_plan_filter_count,
+                    false,
+                    true,
+                    false,
+                    "octopus_guard_svc_pipe",
+                    format!(
+                        "{} live WFP filters verified via octopus-guard-svc",
+                        guard.wfp_active_filter_count
+                    ),
+                );
+            }
+            return BoundaryEnforcementSnapshot {
+                tier: crate::security::enforcement_posture::EnforcementTierStatus::StandbyNeedsElevation,
+                verified_live_filter_count: 0,
+                persisted_plan_filter_count,
+                is_elevated: false,
+                guard_service_connected: true,
+                driver_attached: false,
+                readback_source: "octopus_guard_svc_pipe".to_string(),
+                detail: "octopus-guard-svc connected; 0 live WFP filters currently installed"
+                    .to_string(),
+            };
+        }
+
+        let detail = if persisted_plan_filter_count > 0 {
+            format!(
+                "0 verified live WFP filters (unprivileged; {persisted_plan_filter_count} persisted plan IDs unverified); install/connect octopus-guard-svc or elevate"
+            )
+        } else {
+            "0 live WFP filters (unprivileged; octopus-guard-svc not connected)".to_string()
+        };
+        BoundaryEnforcementSnapshot::standby_needs_elevation(
+            persisted_plan_filter_count,
+            "wfp_readback_unprivileged",
+            detail,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if is_elevated {
+            let table_present = std::process::Command::new("/usr/sbin/nft")
+                .args(["-n", "list", "table", "inet", "agent_octopus_vpatch"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if table_present {
+                return BoundaryEnforcementSnapshot::enforced_os(
+                    VIRTUAL_PATCH_INBOUND_PORTS.len(),
+                    persisted_plan_filter_count,
+                    true,
+                    false,
+                    false,
+                    "linux_nftables_readback",
+                    "nftables inet agent_octopus_vpatch table verified".to_string(),
+                );
+            }
+        }
+        BoundaryEnforcementSnapshot::standby_needs_elevation(
+            persisted_plan_filter_count,
+            if is_elevated {
+                "linux_nftables_readback"
+            } else {
+                "linux_unprivileged"
+            },
+            if is_elevated {
+                "0 live netfilter virtual-patch tables verified"
+            } else {
+                "0 live netfilter virtual-patch filters (requires root or CAP_NET_ADMIN)"
+            },
+        )
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = is_elevated;
+        BoundaryEnforcementSnapshot::standby_needs_elevation(
+            persisted_plan_filter_count,
+            "os_readback_standby",
+            "0 verified live OS perimeter filters",
+        )
+    }
 }
 
 /// Delegates kernel WFP modification to a short-lived elevated
@@ -5135,54 +5268,46 @@ fn parse_ip_stripping_zone(raw: &str) -> Option<IpAddr> {
     without_zone.parse::<IpAddr>().ok().map(unwrap_mapped_ipv4)
 }
 
-/// Returns `true` if `ip` lies in RFC 1918 private LAN space (`10.0.0.0/8`, `172.16.0.0/12`,
-/// `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), or an IPv4-mapped IPv6 form thereof.
+/// Returns `true` if `ip` lies in RFC 1918 / ULA / private space, delegating directly to
+/// `agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6}`.
 #[must_use]
 pub fn is_rfc1918_ip(ip: IpAddr) -> bool {
+    use agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6, IpClass};
     match unwrap_mapped_ipv4(ip) {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
-        }
-        IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            (seg0 & 0xfe00) == 0xfc00
-        }
+        IpAddr::V4(v4) => classify_ipv4(v4.octets()) == IpClass::Rfc1918OrUla,
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()) == IpClass::Rfc1918OrUla,
     }
 }
 
 /// Returns `true` if `ip` lies in link-local / cloud metadata space (`169.254.0.0/16`,
-/// AWS/GCP/Azure/Alibaba IMDS, IPv6 `fe80::/10` / `fd00:ec2::254`, or IPv4-mapped forms).
+/// AWS/GCP/Azure/Alibaba/OCI IMDS, IPv6 `fe80::/10` / `fd00:ec2::254`, or IPv4-mapped forms),
+/// delegating directly to `agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6}`.
 #[must_use]
 pub fn is_cloud_metadata_or_link_local_ip(ip: IpAddr) -> bool {
+    use agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6, IpClass};
     match unwrap_mapped_ipv4(ip) {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            (oct[0] == 169 && oct[1] == 254)
-                || oct == [100, 100, 100, 200]
-                || oct == [168, 63, 129, 16]
-        }
-        IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            (seg[0] & 0xffc0) == 0xfe80 || (seg[0] == 0xfd00 && seg[1] == 0x0ec2)
-        }
+        IpAddr::V4(v4) => classify_ipv4(v4.octets()) == IpClass::CloudMetadataOrLinkLocal,
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()) == IpClass::CloudMetadataOrLinkLocal,
     }
 }
 
 /// Returns `true` if `ip` is a multicast/broadcast discovery address used by mDNS (`224.0.0.251`),
-/// UPnP/SSDP (`239.255.255.250`), LLMNR (`224.0.0.252`), IPv4 multicast/broadcast, or IPv6 multicast (`ff00::/8`).
+/// UPnP/SSDP (`239.255.255.250`), LLMNR (`224.0.0.252`), IPv4 multicast/broadcast, or IPv6 multicast (`ff00::/8`),
+/// delegating directly to `agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6}`.
 #[must_use]
 pub fn is_mdns_upnp_ssdp_multicast_ip(ip: IpAddr) -> bool {
+    use agent_octopus_containment_kernel::{classify_ipv4, classify_ipv6, IpClass};
     match unwrap_mapped_ipv4(ip) {
-        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
-        IpAddr::V6(v6) => v6.is_multicast(),
+        IpAddr::V4(v4) => classify_ipv4(v4.octets()) == IpClass::MulticastOrBroadcast,
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()) == IpClass::MulticastOrBroadcast,
     }
 }
 
-/// Returns `true` if `port` is in the default IoT/lateral pivot or mDNS/UPnP/SSDP discovery set.
+/// Returns `true` if `port` is in the default IoT/lateral pivot or mDNS/UPnP/SSDP discovery set,
+/// delegating directly to `agent_octopus_containment_kernel::is_blocked_lateral_or_discovery_port`.
 #[must_use]
 pub fn is_blocked_lateral_pivot_or_discovery_port(port: u16) -> bool {
-    LATERAL_BLOCKED_PIVOT_PORTS.contains(&port) || LATERAL_BLOCKED_DISCOVERY_PORTS.contains(&port)
+    agent_octopus_containment_kernel::is_blocked_lateral_or_discovery_port(port)
 }
 
 fn normalize_process_stem(process_name: &str) -> String {
@@ -5447,39 +5572,79 @@ impl LateralMovementBlocker {
             .unwrap_or_else(|| trimmed_ip.to_ascii_lowercase());
         let mut violations: Vec<String> = Vec::new();
 
+        let (parsed_v4, parsed_v6) = match parsed_ip {
+            Some(IpAddr::V4(v4)) => (Some(v4.octets()), None),
+            Some(IpAddr::V6(v6)) => (None, Some(v6.segments())),
+            None => (None, None),
+        };
+        let host_without_zone = trimmed_ip.split('%').next().unwrap_or(trimmed_ip).trim();
+        let kernel_flags = agent_octopus_containment_kernel::EgressPolicyFlags {
+            allow_http: true,
+            allow_https: true,
+            allow_loopback: true,
+            allow_loopback_ollama_11434: pol.allow_loopback_ollama,
+            block_rfc1918: pol.block_rfc1918,
+            block_metadata_link_local: pol.block_cloud_metadata,
+            block_multicast: pol.block_mdns_upnp_ssdp,
+            enforce_lateral_pivot_ports: true,
+        };
+        let kernel_verdict = agent_octopus_containment_kernel::classify_egress_target(
+            b"https",
+            host_without_zone.as_bytes(),
+            parsed_v4,
+            parsed_v6,
+            false,
+            remote_port,
+            kernel_flags,
+        );
+
         let is_loopback = parsed_ip.is_some_and(|ip| ip.is_loopback());
 
         if let Some(ip) = parsed_ip {
-            if ip.is_unspecified() {
-                violations.push("UNSPECIFIED_LOCAL_TARGET".to_string());
-            } else if !is_loopback {
-                if pol.block_rfc1918 && is_rfc1918_ip(ip) {
+            let ip_class = match ip {
+                IpAddr::V4(v4) => agent_octopus_containment_kernel::classify_ipv4(v4.octets()),
+                IpAddr::V6(v6) => agent_octopus_containment_kernel::classify_ipv6(v6.segments()),
+            };
+            match ip_class {
+                agent_octopus_containment_kernel::IpClass::Unspecified => {
+                    violations.push("UNSPECIFIED_LOCAL_TARGET".to_string());
+                }
+                agent_octopus_containment_kernel::IpClass::Rfc1918OrUla if pol.block_rfc1918 => {
                     violations.push("RFC1918_PRIVATE_LAN".to_string());
                 }
-                if pol.block_cloud_metadata && is_cloud_metadata_or_link_local_ip(ip) {
+                agent_octopus_containment_kernel::IpClass::CloudMetadataOrLinkLocal
+                    if pol.block_cloud_metadata =>
+                {
                     violations.push("CLOUD_METADATA_IMDS_LINK_LOCAL".to_string());
                 }
-                if pol.block_mdns_upnp_ssdp && is_mdns_upnp_ssdp_multicast_ip(ip) {
+                agent_octopus_containment_kernel::IpClass::MulticastOrBroadcast
+                    if pol.block_mdns_upnp_ssdp =>
+                {
                     violations.push("MDNS_UPNP_SSDP_MULTICAST".to_string());
                 }
+                agent_octopus_containment_kernel::IpClass::Nat64Or6to4 => {
+                    violations.push("NAT64_OR_6TO4_TUNNEL".to_string());
+                }
+                _ => {}
             }
-        } else {
-            let lower_host = trimmed_ip.to_ascii_lowercase();
-            if lower_host.ends_with(".local")
-                || lower_host.ends_with(".lan")
-                || lower_host.ends_with(".internal")
-                || lower_host == "metadata.google.internal"
-                || lower_host == "instance-data"
-            {
-                violations.push("LOCAL_OR_METADATA_HOSTNAME".to_string());
-            }
+        } else if matches!(
+            kernel_verdict,
+            agent_octopus_containment_kernel::EgressVerdict::DenyPrivateLan
+                | agent_octopus_containment_kernel::EgressVerdict::DenyMetadataOrLinkLocal
+                | agent_octopus_containment_kernel::EgressVerdict::DenyMulticastDiscovery
+                | agent_octopus_containment_kernel::EgressVerdict::DenyMalformedOrZoneSpoof
+        ) {
+            violations.push("LOCAL_OR_METADATA_HOSTNAME".to_string());
         }
 
         if pol.block_mdns_upnp_ssdp && pol.blocked_discovery_ports.contains(&remote_port) {
             violations.push(format!("MDNS_UPNP_SSDP_PORT:{}", remote_port));
         }
 
-        if pol.blocked_pivot_ports.contains(&remote_port) {
+        if pol.blocked_pivot_ports.contains(&remote_port)
+            || (agent_octopus_containment_kernel::is_blocked_lateral_or_discovery_port(remote_port)
+                && !LATERAL_BLOCKED_DISCOVERY_PORTS.contains(&remote_port))
+        {
             let ollama_loopback_exempt =
                 remote_port == 11434 && is_loopback && pol.allow_loopback_ollama;
             if !ollama_loopback_exempt {

@@ -94,6 +94,7 @@ pub struct TieredExecutionDispatcher {
     technical_guard: TechnicalBreakoutGuard,
     executable_verifier: ExecutableIdentityVerifier,
     runtime_guard: Arc<AgentRuntimeGuard>,
+    cage_engine: Option<Arc<crate::security::cage_governance::CageGovernanceEngine>>,
 }
 
 impl TieredExecutionDispatcher {
@@ -110,7 +111,26 @@ impl TieredExecutionDispatcher {
             technical_guard: TechnicalBreakoutGuard::default(),
             executable_verifier: ExecutableIdentityVerifier::new(),
             runtime_guard,
+            cage_engine: None,
         })
+    }
+
+    /// Attaches a shared [`crate::security::cage_governance::CageGovernanceEngine`] to this dispatcher.
+    #[must_use]
+    pub fn with_cage_engine(
+        mut self,
+        engine: Arc<crate::security::cage_governance::CageGovernanceEngine>,
+    ) -> Self {
+        self.cage_engine = Some(engine);
+        self
+    }
+
+    /// Returns the attached CAGE governance engine, if configured.
+    #[must_use]
+    pub fn cage_engine(
+        &self,
+    ) -> Option<&Arc<crate::security::cage_governance::CageGovernanceEngine>> {
+        self.cage_engine.as_ref()
     }
 
     pub fn with_runtime_guard(mut self, guard: Arc<AgentRuntimeGuard>) -> Self {
@@ -169,6 +189,47 @@ impl TieredExecutionDispatcher {
         req: &TieredToolRequest,
         mesh_context: Option<WasmMeshBridgeContext>,
     ) -> Result<TieredExecutionReceipt, OctopusSecurityError> {
+        if let Some(ref cage) = self.cage_engine {
+            let gov_req = crate::security::cage_governance::GovernanceRequest {
+                action_name: req.tool_name.clone(),
+                principal: req.agent_id.clone(),
+                resource: req.scratchpad_root.display().to_string(),
+                parameters: serde_json::json!({
+                    "tool_name": req.tool_name,
+                    "allow_scratch_write": req.allow_scratch_write,
+                    "native_command": req.native_command,
+                }),
+                caller_authority: 1,
+                confidence_score: 0.99,
+                consensus_score: 0.95,
+                fuel_cost: 0.0,
+                expected_policy_version: None,
+                execution_profile: Some(crate::security::cage_governance::Profile::Full),
+            };
+            let res = cage.validate_action(&gov_req).map_err(|e| {
+                OctopusSecurityError::CapabilityDenied(format!(
+                    "CAGE_GOVERNANCE_ERROR: failed closed before tiered dispatch: {e}"
+                ))
+            })?;
+            if !res.verdict.is_allowed_or_narrowed() {
+                return Err(OctopusSecurityError::CapabilityDenied(format!(
+                    "CAGE_GOVERNANCE_DENIED: tool '{}' blocked by CAGE ({:?})",
+                    req.tool_name, res.verdict
+                )));
+            }
+            let seal = res.seal.ok_or_else(|| {
+                OctopusSecurityError::CapabilityDenied(
+                    "CAGE_NODIRECTBIND_VIOLATION: missing routing seal before tiered dispatch"
+                        .to_string(),
+                )
+            })?;
+            cage.verify_and_consume_seal(&seal, &gov_req.action_name, &res.action_digest)
+                .map_err(|e| {
+                    OctopusSecurityError::CapabilityDenied(format!(
+                        "CAGE_SEAL_CONSUMPTION_FAILED: {e}"
+                    ))
+                })?;
+        }
         match Self::classify_tier(req) {
             ExecutionTier::Tier1InProcessWasm => self.dispatch_tier1_wasm(req, mesh_context),
             ExecutionTier::Tier2NativeWin32Confinement => self.dispatch_tier2_win32(req),

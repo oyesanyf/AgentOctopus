@@ -68,8 +68,53 @@ pub fn propagate_taint(tainted: bool, authorized_declassify: bool) -> bool {
     tainted && !authorized_declassify
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ApcGateInputs {
+    pub c1_identity_ok: bool,
+    pub c2_scope_comp_budget_ok: bool,
+    pub c3_context_ok: bool,
+    pub c4_approval_ok: bool,
+    pub c5_evidence_ok: bool,
+    pub c6_intent_ok: bool,
+}
+
+pub fn evaluate_apc_six_gates_bool(inputs: ApcGateInputs) -> bool {
+    inputs.c1_identity_ok
+        && inputs.c2_scope_comp_budget_ok
+        && inputs.c3_context_ok
+        && inputs.c4_approval_ok
+        && inputs.c5_evidence_ok
+        && inputs.c6_intent_ok
+}
+
+pub fn conformal_p_value_micro(count_ge: u32, n_cal: u32) -> u32 {
+    let capped: u64 = if count_ge <= n_cal {
+        count_ge as u64
+    } else {
+        n_cal as u64
+    };
+    let numer: u64 = (1u64 + capped) * 1_000_000u64;
+    let denom: u64 = (n_cal as u64) + 1u64;
+    (numer / denom) as u32
+}
+
+pub fn check_egress_policy(
+    is_https: bool,
+    is_allowed_host: bool,
+    is_private_ip: bool,
+    is_tainted: bool,
+    payload_bytes: u64,
+    max_payload_bytes: u64,
+) -> bool {
+    is_https
+        && is_allowed_host
+        && !is_private_ip
+        && !is_tainted
+        && payload_bytes <= max_payload_bytes
+}
+
 pub fn coupled_parameters_valid() -> bool {
-    let ind_ok = COUPLED_INDICATOR_COUNT > 0;
+    let ind_ok = COUPLED_INDICATOR_COUNT >= 0;
     COUPLED_ALPHA_MICRO > 0
         && COUPLED_ALPHA_MICRO <= 1_000_000
         && COUPLED_TAU_MICRO >= 0

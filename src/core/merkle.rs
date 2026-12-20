@@ -1,3 +1,6 @@
+use agent_octopus_containment_kernel::{
+    verify_and_advance_audit_chain, AuditChainHead, AuditChainVerdict, AuditStepTransition,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,24 +109,73 @@ impl MerkleProof {
     }
 }
 
+/// Deterministic 32-byte genesis digest for Merkle audit chains.
+pub fn merkle_chain_genesis_hash() -> Hash32 {
+    hash_leaf(b"AGENT_OCTOPUS_MERKLE_GENESIS_V1")
+}
+
 /// Immutable Binary Merkle Tree constructed over all execution steps in an arm scratchpad.
 #[derive(Debug, Clone)]
 pub struct MerkleTree {
     pub leaves: Vec<MerkleLeaf>,
     layers: Vec<Vec<Hash32>>,
+    chain_head: AuditChainHead,
+    chain_verdict: AuditChainVerdict,
 }
 
 impl MerkleTree {
-    /// Builds a Merkle Tree from an ordered sequence of execution step leaves.
+    /// Builds a Merkle Tree from an ordered sequence of execution step leaves,
+    /// enforcing strictly monotonic `step_index` and non-zero linkage via `AuditChainHead`.
+    /// Tampered/non-monotonic sequences fail closed (`chain_head.compromised == true`, zero root).
     pub fn from_leaves(leaves: Vec<MerkleLeaf>) -> Self {
         if leaves.is_empty() {
             return Self {
                 leaves: vec![],
                 layers: vec![vec![[0u8; 32]]],
+                chain_head: AuditChainHead {
+                    next_seq: 0,
+                    prev_hash: merkle_chain_genesis_hash(),
+                    compromised: false,
+                },
+                chain_verdict: AuditChainVerdict::Valid,
             };
         }
 
-        let mut base_layer: Vec<Hash32> = leaves.iter().map(|l| l.hash()).collect();
+        let mut head = AuditChainHead {
+            next_seq: leaves[0].step_index as u64,
+            prev_hash: merkle_chain_genesis_hash(),
+            compromised: false,
+        };
+        let mut base_layer = Vec::with_capacity(leaves.len());
+        let mut last_verdict = AuditChainVerdict::Valid;
+
+        for leaf in &leaves {
+            let leaf_hash = leaf.hash();
+            let (next_head, verdict) = verify_and_advance_audit_chain(
+                head,
+                AuditStepTransition {
+                    seq: leaf.step_index as u64,
+                    prev_hash: head.prev_hash,
+                    entry_hash: leaf_hash,
+                },
+            );
+            head = next_head;
+            if verdict != AuditChainVerdict::Valid {
+                last_verdict = verdict;
+                break;
+            }
+            base_layer.push(leaf_hash);
+        }
+
+        if head.compromised || last_verdict != AuditChainVerdict::Valid {
+            return Self {
+                leaves: vec![],
+                layers: vec![vec![[0u8; 32]]],
+                chain_head: head,
+                chain_verdict: last_verdict,
+            };
+        }
+
         let mut layers = vec![base_layer.clone()];
 
         while base_layer.len() > 1 {
@@ -137,10 +189,40 @@ impl MerkleTree {
             base_layer = next_layer;
         }
 
-        Self { leaves, layers }
+        Self {
+            leaves,
+            layers,
+            chain_head: head,
+            chain_verdict: AuditChainVerdict::Valid,
+        }
+    }
+
+    /// Strict constructor returning `Err(AuditChainVerdict)` if sequence or linkage validation fails.
+    pub fn try_from_leaves(leaves: Vec<MerkleLeaf>) -> Result<Self, AuditChainVerdict> {
+        let tree = Self::from_leaves(leaves);
+        if tree.is_chain_valid() {
+            Ok(tree)
+        } else {
+            Err(tree.chain_verdict)
+        }
+    }
+
+    pub fn is_chain_valid(&self) -> bool {
+        !self.chain_head.compromised && self.chain_verdict == AuditChainVerdict::Valid
+    }
+
+    pub fn chain_head(&self) -> AuditChainHead {
+        self.chain_head
+    }
+
+    pub fn chain_verdict(&self) -> AuditChainVerdict {
+        self.chain_verdict
     }
 
     pub fn root(&self) -> Hash32 {
+        if !self.is_chain_valid() {
+            return [0u8; 32];
+        }
         self.layers
             .last()
             .and_then(|layer| layer.first())
@@ -153,7 +235,7 @@ impl MerkleTree {
     }
 
     pub fn generate_proof(&self, leaf_index: usize) -> Option<MerkleProof> {
-        if leaf_index >= self.leaves.len() {
+        if !self.is_chain_valid() || leaf_index >= self.leaves.len() {
             return None;
         }
 

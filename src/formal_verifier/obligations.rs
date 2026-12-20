@@ -127,6 +127,8 @@ pub struct ProofObligationSet {
     pub ident_slug: String,
     pub rule_id: String,
     pub detector_status: String,
+    pub require_security_shell: bool,
+    pub active_profiles: Vec<String>,
     pub has_delegation_scope: bool,
     pub has_meet_method: bool,
     pub has_constant_time_check: bool,
@@ -140,16 +142,30 @@ pub struct ProofObligationSet {
 }
 
 impl ProofObligationSet {
+    pub fn has_profile(&self, name: &str) -> bool {
+        self.active_profiles.iter().any(|p| p == name)
+    }
+
     pub fn validate_coupling(&self) -> (bool, Vec<String>) {
         let mut errors = Vec::new();
-        if !self.has_delegation_scope || !self.has_meet_method {
-            errors.push("Missing DelegationScope/ScopeMask meet semilattice in module".to_string());
-        }
-        if !self.has_constant_time_check {
-            errors.push("Missing constant-time comparison (hmac.compare_digest / constant_time_eq)".to_string());
-        }
-        if self.indicator_count <= 0 && !self.allows_zero_indicators {
-            errors.push("MULTI_TOKEN_TECHNICAL_INDICATORS empty without behavioral/LLM-spec status".to_string());
+        if self.require_security_shell {
+            if !self.has_delegation_scope || !self.has_meet_method {
+                errors.push(
+                    "Missing DelegationScope/ScopeMask meet semilattice in module".to_string(),
+                );
+            }
+            if !self.has_constant_time_check {
+                errors.push(
+                    "Missing constant-time comparison (hmac.compare_digest / constant_time_eq)"
+                        .to_string(),
+                );
+            }
+            if self.indicator_count <= 0 && !self.allows_zero_indicators {
+                errors.push(
+                    "MULTI_TOKEN_TECHNICAL_INDICATORS empty without behavioral/LLM-spec status"
+                        .to_string(),
+                );
+            }
         }
         if self.alpha_micro_signed <= 0 || self.alpha_micro_signed > 1_000_000 {
             errors.push(format!(
@@ -199,7 +215,9 @@ pub fn clean_ident_slug(arxiv_id: &str) -> String {
 }
 
 fn parse_float_assignment(source: &str, names: &[&str]) -> Option<f64> {
+    let mut fallback: Option<f64> = None;
     for line in source.lines() {
+        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
@@ -220,24 +238,33 @@ fn parse_float_assignment(source: &str, names: &[&str]) -> Option<f64> {
                     }
                     let rhs_raw = after[eq_idx + 1..].trim();
                     let rhs_tok = rhs_raw
-                        .split(|c: char| c == ',' || c == ';' || c == ')' || c == '#' || c.is_whitespace())
+                        .split(|c: char| {
+                            c == ',' || c == ';' || c == ')' || c == '#' || c.is_whitespace()
+                        })
                         .next()
                         .unwrap_or("")
                         .replace('_', "");
                     if let Ok(val) = rhs_tok.parse::<f64>() {
                         if val.is_finite() {
-                            return Some(val);
+                            if is_top_level {
+                                return Some(val);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(val);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    None
+    fallback
 }
 
 fn parse_int_assignment(source: &str, names: &[&str]) -> Option<i64> {
+    let mut fallback: Option<i64> = None;
     for line in source.lines() {
+        let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
@@ -258,18 +285,25 @@ fn parse_int_assignment(source: &str, names: &[&str]) -> Option<i64> {
                     }
                     let rhs_raw = after[eq_idx + 1..].trim();
                     let rhs_tok = rhs_raw
-                        .split(|c: char| c == ',' || c == ';' || c == ')' || c == '#' || c.is_whitespace())
+                        .split(|c: char| {
+                            c == ',' || c == ';' || c == ')' || c == '#' || c.is_whitespace()
+                        })
                         .next()
                         .unwrap_or("")
                         .replace('_', "");
                     if let Ok(val) = rhs_tok.parse::<i64>() {
-                        return Some(val);
+                        if is_top_level {
+                            return Some(val);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(val);
+                        }
                     }
                 }
             }
         }
     }
-    None
+    fallback
 }
 
 fn count_multi_token_indicators(source: &str) -> i64 {
@@ -282,15 +316,15 @@ fn count_multi_token_indicators(source: &str) -> i64 {
         return 0;
     };
     let rest = &rest_after_name[eq_idx + 1..];
-    let open = rest
-        .find('(')
-        .into_iter()
-        .chain(rest.find('['))
-        .min();
+    let open = rest.find('(').into_iter().chain(rest.find('[')).min();
     let Some(open_idx) = open else {
         return 0;
     };
-    let close_ch = if rest.as_bytes()[open_idx] == b'(' { ')' } else { ']' };
+    let close_ch = if rest.as_bytes()[open_idx] == b'(' {
+        ')'
+    } else {
+        ']'
+    };
     let body_start = &rest[open_idx + 1..];
     let Some(close_idx) = body_start.find(close_ch) else {
         return 0;
@@ -415,15 +449,51 @@ pub fn extract_proof_obligations(source: &str, arxiv_id: &str) -> ProofObligatio
         || source.contains("ct_eq");
     let has_taint_tracking = source.contains("taint") || source.contains("Taint");
 
+    let require_security_shell = source.contains("ARXIV_RULE_ID")
+        || source.contains("DETECTOR_STATUS")
+        || source.contains("MULTI_TOKEN_TECHNICAL_INDICATORS")
+        || source.contains("struct ScopeMask64")
+        || source.contains("ArxivAlgorithmEngine_")
+        || (source.contains("class DelegationScope")
+            && (source.contains("data_domains") || source.contains("prohibited_compositions")));
+
+    let mut active_profiles: Vec<String> = Vec::new();
+    let lower = source.to_ascii_lowercase();
+    if clean_id == "2608.15888"
+        || lower.contains("evaluate_apc_six")
+        || lower.contains("budgetlimits6d")
+        || lower.contains("apc_scope")
+        || lower.contains("delegationscope")
+    {
+        active_profiles.push("apc_delegation_budget".to_string());
+    }
+    if clean_id == "2610.09167"
+        || lower.contains("conformal_p_value")
+        || lower.contains("persist_streak")
+        || lower.contains("persistdetector")
+    {
+        active_profiles.push("conformal_persist_risk".to_string());
+    }
+    if clean_id == "2503.00061"
+        || lower.contains("check_destination_egress")
+        || lower.contains("check_egress_policy")
+        || lower.contains("taintprovenancetag")
+    {
+        active_profiles.push("taint_egress_control".to_string());
+    }
+    if clean_id == "2511.10720" || lower.contains("no_detector_implemented") {
+        active_profiles.push("fail_closed_unimplemented".to_string());
+    }
+
     let allows_zero_indicators = matches!(
         detector_status.as_str(),
         "behavioral_controls_only"
             | "no_detector_implemented"
             | "llm_synthesized_from_spec"
             | "author_reference_adapted"
-    );
+    ) || !source.contains("MULTI_TOKEN_TECHNICAL_INDICATORS");
 
-    let obligation_ids = vec![
+    let mut obligation_ids = vec![
         "delegation_meet_monotone".to_string(),
         "delegation_meet_comm_assoc_idem".to_string(),
         "delegation_prohibitions_accumulate".to_string(),
@@ -437,12 +507,35 @@ pub fn extract_proof_obligations(source: &str, arxiv_id: &str) -> ProofObligatio
         "conformal_martingale_barrier_ge_one".to_string(),
         "indicator_or_control_non_vacuous".to_string(),
     ];
+    if active_profiles.iter().any(|p| p == "apc_delegation_budget") {
+        obligation_ids.push("apc_six_gate_conjunctive_zero_override".to_string());
+        obligation_ids.push("budget_6d_monotone_overflow_free".to_string());
+        obligation_ids.push("ktuple_composition_monotone".to_string());
+    }
+    if active_profiles
+        .iter()
+        .any(|p| p == "conformal_persist_risk")
+    {
+        obligation_ids.push("conformal_p_value_unit_bounds".to_string());
+        obligation_ids.push("persist_m_streak_reset_and_trigger".to_string());
+    }
+    if active_profiles.iter().any(|p| p == "taint_egress_control") {
+        obligation_ids.push("egress_denies_tainted_or_private_ip".to_string());
+    }
+    if active_profiles
+        .iter()
+        .any(|p| p == "fail_closed_unimplemented")
+    {
+        obligation_ids.push("unimplemented_fails_closed".to_string());
+    }
 
     ProofObligationSet {
         arxiv_id: clean_id,
         ident_slug,
         rule_id,
         detector_status,
+        require_security_shell,
+        active_profiles,
         has_delegation_scope,
         has_meet_method,
         has_constant_time_check,

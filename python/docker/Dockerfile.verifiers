@@ -58,6 +58,12 @@ RUN set -eu; \
         fi; \
     fi
 
+# Pre-build the AFP Bounded_Deducibility_Security session heap for fast (<15s) offline imports
+RUN set -eu; \
+    if [ "${INSTALL_AFP}" = "1" ] && [ -d /opt/afp/thys/Bounded_Deducibility_Security ]; then \
+        isabelle build -b Bounded_Deducibility_Security; \
+    fi
+
 WORKDIR /work
 ENTRYPOINT []
 CMD ["isabelle", "version"]
@@ -160,6 +166,17 @@ RUN set -eu; \
     printf 'module\npublic import Aeneas\n' > /tmp/AeneasSmoke.lean; \
     CI=1 lake env lean /tmp/AeneasSmoke.lean || (CI=1 lake build Aeneas && CI=1 lake env lean /tmp/AeneasSmoke.lean); \
     rm -f /tmp/AeneasSmoke.lean
+
+# 5. Hydrate CSLib v4.36.0 offline `.olean` cache (reusing cached Mathlib v4.36.0 packages)
+RUN set -eu; \
+    if [ -d "${HOME}/.cache/lean_pkgs/cslib" ] && [ -d "${HOME}/.cache/lean_pkgs/aeneas-lean/.lake/packages" ]; then \
+        mkdir -p "${HOME}/.cache/lean_pkgs/cslib/.lake"; \
+        if [ ! -e "${HOME}/.cache/lean_pkgs/cslib/.lake/packages" ]; then \
+            ln -s "${HOME}/.cache/lean_pkgs/aeneas-lean/.lake/packages" "${HOME}/.cache/lean_pkgs/cslib/.lake/packages"; \
+        fi; \
+        cd "${HOME}/.cache/lean_pkgs/cslib"; \
+        CI=1 lake build Cslib.Init Cslib.Foundations.Data.HasFresh Cslib.Foundations.Data.List.IsChainFromTo; \
+    fi
 
 WORKDIR /work
 CMD ["bash", "-lc", "kani --version && charon --version && aeneas --help | head -n 3 && lean --version"]

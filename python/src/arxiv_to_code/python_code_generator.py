@@ -2769,6 +2769,8 @@ def synthesize_algorithm_from_spec_with_llm(
     container_runner: Optional[str] = None,
     llm_router: Optional[Any] = None,
     llm_caller: Optional[Callable[[str, str, str, float], Tuple[Optional[Dict[str, Any]], str]]] = None,
+    verify_formal_gate: bool = True,
+    verify_formal_provers: bool = False,
 ) -> Dict[str, Any]:
     """Opt-in, verification-gated spec-driven LLM algorithm synthesis via local Ollama.
 
@@ -3208,6 +3210,30 @@ def synthesize_algorithm_from_spec_with_llm(
             meta["failure_reasons"].append(f"attempt {attempt}: " + "; ".join(diag))
             continue
 
+        # 4. Non-limiting formal obligation / prover gate feeding CEGAR counterexamples into retry diagnostics
+        if verify_formal_gate:
+            from .multi_prover_orchestrator import run_fast_formal_gate
+
+            fg = run_fast_formal_gate(
+                assembled_code,
+                arxiv_id=clean_id,
+                spec=spec,
+                enabled=True,
+                run_provers=verify_formal_provers,
+                allow_unsandboxed=allow_unsandboxed,
+                container_runner=runner_arg or None,
+                timeout_sec=35.0,
+            )
+            meta["formal_gate"] = {
+                k: v for k, v in fg.items() if k != "multi_prover_report"
+            }
+            if not bool(fg.get("passed", True)):
+                ce_txt = " | ".join(str(x) for x in (fg.get("counterexamples") or [fg.get("status", "formal_failed")])[:5])
+                diag.append(f"formal verification gate failed: {ce_txt}")
+                last_diagnostics = diag
+                meta["failure_reasons"].append(f"attempt {attempt}: " + "; ".join(diag))
+                continue
+
         # ALL gates passed!
         meta["status"] = "verified"
         meta["verified"] = True
@@ -3245,6 +3271,7 @@ def synthesize_production_python_code(
     container_runner: Optional[str] = None,
     llm_synth_router: Optional[Any] = None,
     llm_synth_caller: Optional[Callable[[str, str, str, float], Tuple[Optional[Dict[str, Any]], str]]] = None,
+    verify_formal_provers: bool = False,
 ) -> Dict[str, Any]:
     """
     Primary Paper-to-Python code generator driven by `PaperSpecification`.
@@ -3311,6 +3338,7 @@ def synthesize_production_python_code(
                 container_runner=container_runner,
                 llm_router=llm_synth_router,
                 llm_caller=llm_synth_caller,
+                verify_formal_provers=verify_formal_provers,
             )
             llm_synth_meta = dict(synth_res["metadata"])
             if synth_res.get("verified") and synth_res.get("assembled_code"):

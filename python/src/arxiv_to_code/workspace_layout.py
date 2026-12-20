@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -233,10 +234,25 @@ def write_organized_paper_artifacts(
             lean_spec_path_str = str(comp_root)
 
     multi_prover_report_path_str = ""
+    verified_oracles_saved: Dict[str, str] = {}
     if multi_prover_report is not None:
         mp_json_path = paper_dir / "multi_prover_report.json"
         mp_json_path.write_text(json.dumps(multi_prover_report, indent=2), encoding="utf-8")
         multi_prover_report_path_str = str(mp_json_path)
+        raw_oracles = multi_prover_report.get("verified_oracles")
+        if isinstance(raw_oracles, dict) and raw_oracles:
+            oracles_dir = paper_dir / "verified_oracles"
+            oracles_dir.mkdir(parents=True, exist_ok=True)
+            for label, src_p_str in raw_oracles.items():
+                try:
+                    src_p = Path(str(src_p_str))
+                    if src_p.is_file():
+                        dest_p = oracles_dir / src_p.name
+                        if src_p.resolve() != dest_p.resolve():
+                            shutil.copy2(src_p, dest_p)
+                        verified_oracles_saved[str(label)] = str(dest_p)
+                except OSError:
+                    pass
 
     # 4. Save metadata.json
     metadata_payload = {
@@ -282,6 +298,20 @@ def write_organized_paper_artifacts(
                 "outperforms_all_baselines": rl_report.get("empirical_benchmark_95ci", {}).get("outperforms_all_baselines"),
             }
             if rl_report is not None
+            else {}
+        ),
+        "multi_prover_summary": (
+            {
+                "passed": bool(multi_prover_report.get("passed", False)),
+                "status": multi_prover_report.get("status"),
+                "coverage_ratio": multi_prover_report.get("coverage_ratio"),
+                "verified_backends": list(multi_prover_report.get("verified_backends") or []),
+                "n_version_differential_consensus": multi_prover_report.get(
+                    "n_version_differential_consensus", {}
+                ),
+                "verified_oracles": verified_oracles_saved,
+            }
+            if multi_prover_report is not None
             else {}
         ),
         "artifacts": {
@@ -527,6 +557,10 @@ def write_organized_paper_artifacts(
         ),
         "multi_prover_verified": bool(multi_prover_report.get("passed")) if multi_prover_report else False,
         "multi_prover_backends": list(multi_prover_report.get("verified_backends", [])) if multi_prover_report else [],
+        "multi_prover_consensus": (
+            multi_prover_report.get("n_version_differential_consensus", {}) if multi_prover_report else {}
+        ),
+        "verified_oracles": verified_oracles_saved,
         "multi_prover_report": (
             f"{rel_folder}/multi_prover_report.json" if multi_prover_report_path_str else ""
         ),
@@ -598,6 +632,7 @@ def write_organized_paper_artifacts(
         "formal_papers_report": formal_papers_report_path_str,
         "lean_spec_dir": lean_spec_path_str,
         "multi_prover_report": multi_prover_report_path_str,
+        "verified_oracles_dir": str(paper_dir / "verified_oracles") if verified_oracles_saved else "",
         "spec_json": spec_path_str,
         "traceability_md": trace_path_str,
         "scorecards_json": scorecards_path_str,

@@ -67,6 +67,11 @@ name = "octopus-formal-verifier"
 path = "src/bin/octopus_formal_verifier.rs"
 test = false
 
+[[bin]]
+name = "octopus-guard-svc"
+path = "src/bin/octopus_guard_svc.rs"
+test = false
+
 [dependencies]
 tokio = { version = "1.38", features = ["full"] }
 tokio-util = "0.7"
@@ -101,6 +106,7 @@ aho-corasick = "1.1"
 memchr = "2.7"
 ndarray = { version = "0.16", features = ["serde"] }
 rand_distr = "0.4"
+agent_octopus_containment_kernel = { path = "formal/rust_kernel" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -115,6 +121,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Time",
     "Win32_System_Services",
     "Win32_System_LibraryLoader",
 ] }

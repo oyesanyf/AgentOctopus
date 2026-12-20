@@ -95,6 +95,8 @@ def run_langgraph_research_swarm(
     only_novel_enhancements: bool = True,
     evolve_mode: str = "hybrid",
     max_iterations: int = 10,
+    run_formal_provers: bool = False,
+    formal_backends: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Executes the 4-Arm sequential Python Research Swarm pipeline (deterministic
@@ -318,6 +320,8 @@ def run_langgraph_research_swarm(
             generations=3,
             num_islands=3,
             dynarot_decision=dynarot_decision,
+            run_formal_provers=run_formal_provers,
+            formal_backends=formal_backends,
         )
         evo_results.append(evo_res)
 
@@ -343,18 +347,45 @@ def run_langgraph_research_swarm(
         )
     )
 
-    # --- ARM 3 (Pass 2): Post-Evolution Invariant Verification ---
+    # --- ARM 3 (Pass 2): Post-Evolution Invariant + Non-Limiting Formal Verification ---
+    from .multi_prover_orchestrator import run_fast_formal_gate
+
     state["iteration"] += 1
     state["visited_nodes"].append("arm_3_python_code_synthesizer")
-    state["verification_completed"] = True
     all_tests_passed = bool(evo_results) and all(
         r["champion_metrics"].get("error") is None
         and r["champion_metrics"].get("tests_total", 0) > 0
         and r["champion_metrics"]["tests_passed"] == r["champion_metrics"]["tests_total"]
         for r in evo_results
     )
+    formal_gate_summaries: List[Dict[str, Any]] = []
+    all_formal_passed = True
+    for r in evo_results:
+        champ_src = str((r.get("champion_candidate") or {}).get("source_code") or "")
+        if not champ_src:
+            continue
+        fg = run_fast_formal_gate(
+            champ_src,
+            arxiv_id=str(r.get("arxiv_id", "custom")),
+            enabled=True,
+            run_provers=run_formal_provers,
+            backends=formal_backends,
+        )
+        formal_gate_summaries.append(
+            {
+                "arxiv_id": r.get("arxiv_id", "custom"),
+                "passed": bool(fg.get("passed", True)),
+                "status": fg.get("status", "unknown"),
+                "counterexamples": list(fg.get("counterexamples") or [])[:4],
+            }
+        )
+        if not bool(fg.get("passed", True)):
+            all_formal_passed = False
+
+    overall_post_evo_ok = all_tests_passed and all_formal_passed
+    state["verification_completed"] = overall_post_evo_ok
     state["stopping_reason"] = (
-        "Converged_PostEvolutionVerified" if all_tests_passed else "PostEvolutionVerificationFailed"
+        "Converged_PostEvolutionVerified" if overall_post_evo_ok else "PostEvolutionVerificationFailed"
     )
     state["tool_calls_log"].append(
         {
@@ -363,6 +394,8 @@ def run_langgraph_research_swarm(
             "iteration": state["iteration"],
             "post_evolution_pass": True,
             "all_tests_passed": all_tests_passed,
+            "all_formal_passed": all_formal_passed,
+            "formal_gate_results": formal_gate_summaries,
         }
     )
     state["edge_transitions"].append(
@@ -370,7 +403,7 @@ def run_langgraph_research_swarm(
             "arm_3_python_code_synthesizer",
             "END",
             state["iteration"],
-            f"evolution_completed and all_tests_passed={all_tests_passed} -> END",
+            f"evolution_completed and all_tests_passed={all_tests_passed} and all_formal_passed={all_formal_passed} -> END",
         )
     )
 

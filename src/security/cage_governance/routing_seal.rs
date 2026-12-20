@@ -27,10 +27,17 @@
 //! and thread-safe atomic single-use consumption to prevent replay attacks.
 
 use super::substrate_translator::SubstrateTranslator;
+use crate::security::cage_substrate::{base64url_decode_no_pad, base64url_encode_no_pad};
 use crate::security::identity::{constant_time_eq_hex, hmac_sha256};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,7 +48,14 @@ pub const ROUTING_SEAL_TTL_SECS: u64 = 30;
 /// Maximum allowable clock drift tolerance in seconds.
 pub const CLOCK_DRIFT_TOLERANCE_SECS: u64 = 5;
 
+fn default_seal_alg() -> String {
+    "HS256".to_string()
+}
+
 /// Evidence-Bound Cryptographic Routing Seal (CAGE Substrate §3).
+///
+/// Defaults to asymmetric Ed25519 (`alg = "EdDSA"`, `kid` matching `/.well-known/jwks.json`)
+/// with legacy `HS256` fallback when constructed with a raw symmetric secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CageRoutingSeal {
     /// Unique single-use seal identifier.
@@ -56,7 +70,13 @@ pub struct CageRoutingSeal {
     pub issued_at: u64,
     /// Expiration timestamp (`issued_at + 30`).
     pub expires_at: u64,
-    /// 64-hex lowercase HMAC-SHA256 cryptographic signature.
+    /// Signature algorithm: `"EdDSA"` (default asymmetric JWKS) or `"HS256"` (legacy HMAC).
+    #[serde(default = "default_seal_alg")]
+    pub alg: String,
+    /// JWKS Key ID (`kid`) when signed with Ed25519 (`EdDSA`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// Cryptographic signature: base64url Ed25519 signature (`EdDSA`) or 64-hex HMAC-SHA256 (`HS256`).
     pub signature: String,
 }
 
@@ -138,20 +158,74 @@ pub fn compute_action_digest(action_name: &str, params: &serde_json::Value) -> S
 }
 
 /// Signer and single-use verifier for evidence-bound routing seals.
+///
+/// Supports asymmetric Ed25519 (`EdDSA`, default when an Ed25519 keypair is attached or
+/// generated via `OsRng`) with legacy `HS256` fallback, plus optional disk-persisted
+/// replay journal so consumed seals cannot be replayed across process restarts.
 pub struct RoutingSealSigner {
     secret_key: Vec<u8>,
+    ed25519_signing_key: Option<SigningKey>,
+    ed25519_verifying_key: Option<VerifyingKey>,
+    ed25519_kid: Option<String>,
     policy_version_id: RwLock<String>,
     consumed_seals: Arc<RwLock<HashMap<String, u64>>>,
+    replay_journal_path: RwLock<Option<PathBuf>>,
     last_prune_time: Arc<AtomicU64>,
 }
 
 impl RoutingSealSigner {
-    /// Creates a new seal signer with the specified secret key and active policy version ID.
+    /// Creates a new Ed25519 (`EdDSA`) seal signer backed by a shared Ed25519 keypair
+    /// (typically shared with `CageSubstrateState` and published via `/.well-known/jwks.json`).
+    pub fn new_ed25519(
+        signing_key: SigningKey,
+        kid: impl Into<String>,
+        policy_version_id: &str,
+        legacy_hmac_key: Option<&[u8]>,
+    ) -> Self {
+        let verifying_key = signing_key.verifying_key();
+        let secret_key = match legacy_hmac_key {
+            Some(k) if !k.is_empty() => k.to_vec(),
+            _ => {
+                let mut k = [0u8; 32];
+                OsRng.fill_bytes(&mut k);
+                k.to_vec()
+            }
+        };
+        Self {
+            secret_key,
+            ed25519_signing_key: Some(signing_key),
+            ed25519_verifying_key: Some(verifying_key),
+            ed25519_kid: Some(kid.into()),
+            policy_version_id: RwLock::new(policy_version_id.to_string()),
+            consumed_seals: Arc::new(RwLock::new(HashMap::new())),
+            replay_journal_path: RwLock::new(None),
+            last_prune_time: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Creates a new Ed25519 (`EdDSA`) seal signer with a fresh `OsRng` keypair.
+    pub fn new_ed25519_ephemeral(policy_version_id: &str) -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = SigningKey::from_bytes(&seed);
+        let vk = sk.verifying_key();
+        let kid = format!(
+            "ao-cage-ed25519-{}",
+            &hex::encode(Sha256::digest(vk.as_bytes()))[..16]
+        );
+        Self::new_ed25519(sk, kid, policy_version_id, None)
+    }
+
+    /// Creates a new seal signer with the specified HMAC secret key (legacy `HS256`) and active policy version ID.
     pub fn new(secret_key: &[u8], policy_version_id: &str) -> Self {
         Self {
             secret_key: secret_key.to_vec(),
+            ed25519_signing_key: None,
+            ed25519_verifying_key: None,
+            ed25519_kid: None,
             policy_version_id: RwLock::new(policy_version_id.to_string()),
             consumed_seals: Arc::new(RwLock::new(HashMap::new())),
+            replay_journal_path: RwLock::new(None),
             last_prune_time: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -164,10 +238,93 @@ impl RoutingSealSigner {
     ) -> Self {
         Self {
             secret_key: secret_key.to_vec(),
+            ed25519_signing_key: None,
+            ed25519_verifying_key: None,
+            ed25519_kid: None,
             policy_version_id: RwLock::new(policy_version_id.to_string()),
             consumed_seals,
+            replay_journal_path: RwLock::new(None),
             last_prune_time: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Attaches a disk-persisted replay journal and reloads any unexpired consumed seal IDs.
+    pub fn attach_replay_journal(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Ok(file) = std::fs::File::open(&path) {
+            let reader = BufReader::new(file);
+            if let Ok(mut consumed) = self.consumed_seals.write() {
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if let Some((seal_id, exp_str)) = trimmed.split_once('\t') {
+                        if let Ok(exp) = exp_str.parse::<u64>() {
+                            if exp.saturating_add(CLOCK_DRIFT_TOLERANCE_SECS) >= now {
+                                consumed.insert(seal_id.to_string(), exp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut jp) = self.replay_journal_path.write() {
+            *jp = Some(path);
+        }
+    }
+
+    /// Returns the Ed25519 verifying key if this signer is configured for `EdDSA`.
+    pub fn ed25519_verifying_key(&self) -> Option<VerifyingKey> {
+        self.ed25519_verifying_key
+    }
+
+    /// Returns the JWKS Key ID (`kid`) if this signer is configured for `EdDSA`.
+    pub fn ed25519_kid(&self) -> Option<&str> {
+        self.ed25519_kid.as_deref()
+    }
+
+    /// Returns the canonical signing payload for a routing seal.
+    pub fn canonical_seal_payload(
+        seal_id: &str,
+        action_digest: &str,
+        policy_version_id: &str,
+        record_hash: &str,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            seal_id, action_digest, policy_version_id, record_hash, issued_at, expires_at
+        )
+    }
+
+    /// Verifies an `EdDSA` routing seal offline using only an Ed25519 public verifying key
+    /// (zero shared secret required).
+    pub fn verify_ed25519_with_public_key(
+        seal: &CageRoutingSeal,
+        verifying_key: &VerifyingKey,
+    ) -> bool {
+        if seal.alg != "EdDSA" {
+            return false;
+        }
+        let Ok(sig_bytes) = base64url_decode_no_pad(&seal.signature) else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        let signature = Signature::from_bytes(&sig_arr);
+        let payload = Self::canonical_seal_payload(
+            &seal.seal_id,
+            &seal.action_digest,
+            &seal.policy_version_id,
+            &seal.record_hash,
+            seal.issued_at,
+            seal.expires_at,
+        );
+        verifying_key.verify(payload.as_bytes(), &signature).is_ok()
     }
 
     /// Returns a reference-counted clone of the consumed seals map for cross-module sharing.
@@ -235,15 +392,33 @@ impl RoutingSealSigner {
         let version_id = self.active_policy_version();
         let expires_at = now + ROUTING_SEAL_TTL_SECS;
 
-        let signature = Self::compute_signature(
-            &self.secret_key,
-            &seal_id,
-            action_digest,
-            &version_id,
-            record_hash,
-            now,
-            expires_at,
-        );
+        let (alg, kid, signature) = if let Some(ref sk) = self.ed25519_signing_key {
+            let payload = Self::canonical_seal_payload(
+                &seal_id,
+                action_digest,
+                &version_id,
+                record_hash,
+                now,
+                expires_at,
+            );
+            let sig = sk.sign(payload.as_bytes());
+            (
+                "EdDSA".to_string(),
+                self.ed25519_kid.clone(),
+                base64url_encode_no_pad(&sig.to_bytes()),
+            )
+        } else {
+            let sig = Self::compute_signature(
+                &self.secret_key,
+                &seal_id,
+                action_digest,
+                &version_id,
+                record_hash,
+                now,
+                expires_at,
+            );
+            ("HS256".to_string(), None, sig)
+        };
 
         Ok(CageRoutingSeal {
             seal_id,
@@ -252,6 +427,8 @@ impl RoutingSealSigner {
             record_hash: record_hash.to_string(),
             issued_at: now,
             expires_at,
+            alg,
+            kid,
             signature,
         })
     }
@@ -269,18 +446,32 @@ impl RoutingSealSigner {
         self.issue_seal(action_digest, record_hash, now)
     }
 
-    /// Validates seal signature in constant time.
+    /// Validates seal signature (`EdDSA` via Ed25519 verifying key or legacy `HS256` constant-time HMAC).
     pub fn verify_signature(&self, seal: &CageRoutingSeal) -> bool {
-        let expected = Self::compute_signature(
-            &self.secret_key,
-            &seal.seal_id,
-            &seal.action_digest,
-            &seal.policy_version_id,
-            &seal.record_hash,
-            seal.issued_at,
-            seal.expires_at,
-        );
-        constant_time_eq_hex(&seal.signature, &expected)
+        if seal.alg == "EdDSA" {
+            let Some(ref vk) = self.ed25519_verifying_key else {
+                return false;
+            };
+            if let (Some(expected_kid), Some(seal_kid)) = (&self.ed25519_kid, &seal.kid) {
+                if expected_kid != seal_kid {
+                    return false;
+                }
+            }
+            return Self::verify_ed25519_with_public_key(seal, vk);
+        }
+        if seal.alg == "HS256" {
+            let expected = Self::compute_signature(
+                &self.secret_key,
+                &seal.seal_id,
+                &seal.action_digest,
+                &seal.policy_version_id,
+                &seal.record_hash,
+                seal.issued_at,
+                seal.expires_at,
+            );
+            return constant_time_eq_hex(&seal.signature, &expected);
+        }
+        false
     }
 
     /// Validates format, policy version, action digest, record hash, TTL window,
@@ -373,6 +564,19 @@ impl RoutingSealSigner {
             return Err(SealRejection::AlreadyConsumed(seal.seal_id.clone()));
         }
         consumed.insert(seal.seal_id.clone(), seal.expires_at);
+        drop(consumed);
+
+        if let Ok(jp) = self.replay_journal_path.read() {
+            if let Some(ref path) = *jp {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(file, "{}\t{}", seal.seal_id, seal.expires_at);
+                    let _ = file.flush();
+                }
+            }
+        }
 
         Ok(())
     }

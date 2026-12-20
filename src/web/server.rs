@@ -12,8 +12,10 @@ use super::api::{
     handle_anti_replicator_evaluate_exfil, handle_anti_replicator_evaluate_lateral,
     handle_anti_replicator_inspect_outbound, handle_anti_replicator_microvm_plan,
     handle_anti_replicator_persistence_scan, handle_anti_replicator_status,
+    handle_arxiv_continuous_run, handle_arxiv_continuous_status, handle_arxiv_continuous_toggle,
     handle_atlas_dynamic_tests, handle_atlas_status, handle_atlas_sync, handle_audit_log,
     handle_bend_evaluate, handle_bend_status, handle_breakout_guards_status,
+    handle_cage_approval_approve, handle_cage_approval_reject, handle_cage_approvals_pending,
     handle_cage_consume_seal, handle_cage_ingest_policy, handle_cage_policy_version,
     handle_cage_proof_status, handle_cage_trace_conformance,
     handle_cage_validate_action_with_version, handle_containment_ring_regenerate,
@@ -25,38 +27,42 @@ use super::api::{
     handle_dream_rsi_train, handle_dwm_analyze, handle_evaluate_cedar, handle_evolution_approve,
     handle_evolution_auto_fix, handle_evolution_candidates, handle_evolution_evaluate,
     handle_evolution_rollback, handle_evolution_start, handle_evolution_status,
-    handle_evolution_stop, handle_get_egress_domains, handle_glm_fusion_calibration,
-    handle_governor_inject_sample, handle_governor_reset, handle_governor_status,
-    handle_harness2_library, handle_harness2_run, handle_harness2_status,
-    handle_harness2_validate_tree, handle_kernel_patcher_apply, handle_kernel_patcher_perimeter,
-    handle_kernel_patcher_scan, handle_kernel_patcher_status, handle_kernel_stats,
-    handle_killswitch_disarm_with_peer, handle_killswitch_engage, handle_killswitch_protocols,
-    handle_killswitch_status, handle_live_tests, handle_merged_well_known_jwks,
+    handle_evolution_stop, handle_formal_signals_status, handle_formal_signals_verify,
+    handle_get_egress_domains, handle_glm_fusion_calibration, handle_governor_inject_sample,
+    handle_governor_reset, handle_governor_status, handle_harness2_library, handle_harness2_run,
+    handle_harness2_status, handle_harness2_validate_tree, handle_kernel_patcher_apply,
+    handle_kernel_patcher_perimeter, handle_kernel_patcher_scan, handle_kernel_patcher_status,
+    handle_kernel_stats, handle_killswitch_disarm_with_peer, handle_killswitch_engage,
+    handle_killswitch_protocols, handle_killswitch_status, handle_live_tests,
+    handle_merged_well_known_jwks, handle_orchestrator_status, handle_orchestrator_tick,
     handle_oshoosiclaw_containment_evaluate, handle_oshoosiclaw_containment_status,
     handle_oss_fuzz_burst, handle_oss_fuzz_sarif, handle_oss_fuzz_status, handle_osv_scanner_sarif,
     handle_osv_scanner_scan_now, handle_osv_scanner_status, handle_otel_sessions,
     handle_otel_spans, handle_pqc_audit_cbom, handle_pqc_decapsulate, handle_pqc_encapsulate,
     handle_pqc_generate_keypair, handle_pqc_sign, handle_pqc_status, handle_pqc_verify,
-    handle_protocol_analyzer_analyze, handle_protocol_analyzer_events,
-    handle_protocol_analyzer_status, handle_protocol_research_evaluate,
-    handle_protocol_research_hypotheses, handle_protocol_research_knowledge_base,
-    handle_protocol_research_status, handle_protocol_research_swarm_status,
-    handle_protocol_research_sync_rfc, handle_protocol_research_validate_arm106,
-    handle_rasp_create_canary, handle_rasp_intercept_memory, handle_rasp_intercept_prompt,
-    handle_rasp_intercept_tool, handle_rasp_set_mitigation_tier, handle_rasp_status,
-    handle_rasp_telemetry, handle_research_active_rules, handle_research_approve,
-    handle_research_clear, handle_research_ingest, handle_research_langgraph_swarm,
-    handle_research_novelty_check, handle_research_pending, handle_research_reject,
-    handle_research_schedule_get, handle_research_schedule_update, handle_research_search,
-    handle_research_status, handle_research_validate, handle_research_verify_accuracy,
-    handle_resilience_metrics, handle_rl_defense_latest_cycle, handle_rl_defense_status,
-    handle_rl_defense_train_cycle, handle_rl_evaluate_action, handle_rogue_bench_log,
-    handle_rogue_bench_summary, handle_runtime_activity_stream, handle_sentinel_reset_lockdown,
-    handle_sentinel_simulate_breach, handle_session_bootstrap_nonce, handle_siquery_edr_status,
-    handle_siquery_protect_sweep, handle_siquery_query, handle_siquery_tables, handle_status,
-    handle_update_egress_domains, handle_validate_sisyphean, handle_vassilev_proof,
-    is_kernel_scan_disabled, resolve_kernel_scan_initial_delay_secs,
-    resolve_kernel_scan_interval_secs, KernelScanSummary, WebState, ROGUE_BENCH_MAX_SUMMARY_BYTES,
+    handle_promotion_gate_receipts, handle_protocol_analyzer_analyze,
+    handle_protocol_analyzer_events, handle_protocol_analyzer_status,
+    handle_protocol_research_evaluate, handle_protocol_research_hypotheses,
+    handle_protocol_research_knowledge_base, handle_protocol_research_status,
+    handle_protocol_research_swarm_status, handle_protocol_research_sync_rfc,
+    handle_protocol_research_validate_arm106, handle_rasp_create_canary,
+    handle_rasp_intercept_memory, handle_rasp_intercept_prompt, handle_rasp_intercept_tool,
+    handle_rasp_set_mitigation_tier, handle_rasp_status, handle_rasp_telemetry,
+    handle_research_active_rules, handle_research_approve, handle_research_clear,
+    handle_research_ingest, handle_research_langgraph_swarm, handle_research_novelty_check,
+    handle_research_pending, handle_research_reject, handle_research_schedule_get,
+    handle_research_schedule_update, handle_research_search, handle_research_status,
+    handle_research_validate, handle_research_verify_accuracy, handle_resilience_metrics,
+    handle_rl_defense_latest_cycle, handle_rl_defense_status, handle_rl_defense_train_cycle,
+    handle_rl_evaluate_action, handle_rogue_bench_log, handle_rogue_bench_summary,
+    handle_runtime_activity_stream, handle_sentinel_reset_lockdown,
+    handle_sentinel_simulate_breach, handle_session_bootstrap_nonce, handle_siquery_collectors,
+    handle_siquery_edr_status, handle_siquery_events, handle_siquery_protect_sweep,
+    handle_siquery_query, handle_siquery_tables, handle_status, handle_stride_loop_run,
+    handle_stride_loop_status, handle_update_egress_domains, handle_validate_sisyphean,
+    handle_vassilev_proof, is_kernel_scan_disabled, resolve_kernel_scan_initial_delay_secs,
+    resolve_kernel_scan_interval_secs, KernelScanSummary, WebState, FORMAL_SIGNALS_MAX_BODY_BYTES,
+    ROGUE_BENCH_MAX_SUMMARY_BYTES,
 };
 use super::static_files::INDEX_HTML;
 use super::strict_http::{validate_complete_body, validate_header};
@@ -335,6 +341,129 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
                     let _ = bus.record_heartbeat(SignalSource::HostNetworkIsolation, now_secs, seq);
                 }
             }
+
+            // 24/7 Continuous Proof-Manifest Tamper Watchdog:
+            // Runs offline SHA-256 + escape hygiene every 4th tick (and tick 1) plus periodic
+            // live Tier 1 checks (`Bend2`, `Lean4`) every 16th tick inside bounded `spawn_blocking`.
+            if seq == 1 || seq % 4 == 0 {
+                let run_live = seq % 16 == 0;
+                let ws_root = state_auto.workspace_root.clone();
+                let outer_timeout_secs = if run_live { 60 } else { 25 };
+                let per_prover_timeout_secs = 20;
+                let watchdog_res = tokio::time::timeout(
+                    tokio::time::Duration::from_secs(outer_timeout_secs),
+                    tokio::task::spawn_blocking(move || {
+                        let formal_root =
+                            crate::security::formal_verification_signals::resolve_formal_root(
+                                &ws_root,
+                            );
+                        crate::security::formal_verification_signals::verify_formal_signals(
+                            &crate::security::formal_verification_signals::VerifySignalsRequest {
+                                live: run_live,
+                                provers: if run_live {
+                                    Some(vec![
+                                        crate::security::formal_verification_signals::ProverId::Bend2,
+                                        crate::security::formal_verification_signals::ProverId::Lean4,
+                                    ])
+                                } else {
+                                    None
+                                },
+                                include_stride: true,
+                                timeout_secs: Some(per_prover_timeout_secs),
+                                workspace_root: Some(formal_root),
+                            },
+                        )
+                    }),
+                )
+                .await;
+
+                let watchdog_now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+
+                match watchdog_res {
+                    Ok(Ok(formal_rep)) => {
+                        state_auto
+                            .formal_attestation
+                            .record_verify_outcome(&formal_rep, watchdog_now);
+                        let clean = formal_rep.passed
+                            && formal_rep.overall_status
+                                != crate::security::formal_verification_signals::OverallSignalStatus::FailedTampered
+                            && formal_rep.manifest_verified
+                            && formal_rep.zero_escapes;
+                        if let Ok(mut coord) = state_auto.adaptive_coordinator.lock() {
+                            use crate::security::observation_bus::{
+                                ObservationSignal, SignalKind, SignalSeverity, SignalSource,
+                            };
+                            let bus = coord.bus_mut();
+                            let _ =
+                                crate::security::formal_verification_signals::emit_formal_signals_to_bus(
+                                    &formal_rep,
+                                    bus,
+                                    watchdog_now,
+                                );
+                            if clean {
+                                bus.clear_watcher_faults(
+                                    SignalSource::FormalVerifier,
+                                    watchdog_now,
+                                );
+                                bus.clear_watcher_faults(SignalSource::BendGate, watchdog_now);
+                                let _ =
+                                    bus.record_heartbeat(SignalSource::BendGate, watchdog_now, seq);
+                            } else {
+                                bus.mark_watcher_tampered(SignalSource::FormalVerifier);
+                                bus.mark_watcher_tampered(SignalSource::BendGate);
+                                let _ = bus.push(ObservationSignal::new(
+                                    seq,
+                                    SignalSource::BendGate,
+                                    SignalKind::IntegrityTamper,
+                                    SignalSeverity::Critical,
+                                    "formal_proof_watchdog",
+                                    "24/7 proof watchdog detected manifest/proof failure; withholding FormalVerifier & BendGate heartbeats",
+                                    watchdog_now,
+                                ));
+                            }
+                        }
+                        if !clean {
+                            state_auto.audit_log.record_event(
+                                "FORMAL_PROOF_WATCHDOG_TAMPER",
+                                "proof_watchdog",
+                                &formal_rep.failure_reasons.join("; "),
+                                "QUARANTINE",
+                            );
+                        }
+                    }
+                    Ok(Err(join_err)) => {
+                        let reason = format!("24/7 proof watchdog task join error: {join_err}");
+                        state_auto
+                            .formal_attestation
+                            .trip_tamper(&reason, watchdog_now);
+                        if let Ok(mut coord) = state_auto.adaptive_coordinator.lock() {
+                            use crate::security::observation_bus::SignalSource;
+                            let bus = coord.bus_mut();
+                            bus.mark_watcher_tampered(SignalSource::FormalVerifier);
+                            bus.mark_watcher_tampered(SignalSource::BendGate);
+                            let _ = bus.sync_formal_attestation(watchdog_now);
+                        }
+                    }
+                    Err(_elapsed) => {
+                        let reason = format!(
+                            "24/7 proof watchdog verification timed out (>{outer_timeout_secs}s)"
+                        );
+                        state_auto
+                            .formal_attestation
+                            .trip_tamper(&reason, watchdog_now);
+                        if let Ok(mut coord) = state_auto.adaptive_coordinator.lock() {
+                            use crate::security::observation_bus::SignalSource;
+                            let bus = coord.bus_mut();
+                            bus.mark_watcher_tampered(SignalSource::FormalVerifier);
+                            bus.mark_watcher_tampered(SignalSource::BendGate);
+                            let _ = bus.sync_formal_attestation(watchdog_now);
+                        }
+                    }
+                }
+            }
         }
     });
 
@@ -342,6 +471,34 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
     let state_kernel = Arc::clone(&state);
     tokio::spawn(async move {
         run_periodic_kernel_scanner(state_kernel).await;
+    });
+
+    // Start bounded 24/7 OS Event Orchestrator background diff loop
+    state.os_event_orchestrator.set_running(true);
+    let state_orch = Arc::clone(&state);
+    tokio::spawn(async move {
+        let poll_interval_secs = state_orch
+            .os_event_orchestrator
+            .config()
+            .poll_interval_secs
+            .max(crate::security::os_event_orchestrator::MIN_ORCHESTRATOR_INTERVAL_SECS);
+        let mut interval =
+            tokio::time::interval(tokio::time::Duration::from_secs(poll_interval_secs));
+        loop {
+            interval.tick().await;
+            let state_tick = Arc::clone(&state_orch);
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                let deps = state_tick.orchestrator_deps();
+                let _ = state_tick.os_event_orchestrator.tick_once(&deps);
+            })
+            .await
+            {
+                tracing::warn!(
+                    "[OS-EVENT-ORCHESTRATOR] Background tick join error: {}",
+                    err
+                );
+            }
+        }
     });
 
     run_listener(first, state).await;
@@ -874,6 +1031,44 @@ async fn handle_connection(
 
         ("POST", "/governance/consume-seal") | ("POST", "/api/cage/consume-seal") => {
             let (status_code, json_body) = handle_cage_consume_seal(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+        ("GET", "/api/cage/approvals/pending") => {
+            let (status_code, json_body) = handle_cage_approvals_pending(&state);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+        ("POST", p) if p.starts_with("/api/cage/approvals/") && p.ends_with("/approve") => {
+            let approval_id = p
+                .strip_prefix("/api/cage/approvals/")
+                .and_then(|s| s.strip_suffix("/approve"))
+                .unwrap_or("");
+            let (status_code, json_body) = handle_cage_approval_approve(&state, approval_id, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+        ("POST", p) if p.starts_with("/api/cage/approvals/") && p.ends_with("/reject") => {
+            let approval_id = p
+                .strip_prefix("/api/cage/approvals/")
+                .and_then(|s| s.strip_suffix("/reject"))
+                .unwrap_or("");
+            let (status_code, json_body) = handle_cage_approval_reject(&state, approval_id, body);
             let response = format!(
                 "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_code,
@@ -1778,6 +1973,52 @@ async fn handle_connection(
             stream.write_all(response.as_bytes()).await?;
         }
 
+        ("GET", "/api/formal-signals/status") => {
+            let (status_code, json_body) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_formal_signals_status(&state)
+                })) {
+                    Ok(body) => ("200 OK", body),
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        api_error_payload(
+                            "INTERNAL_SERVER_ERROR",
+                            "Internal fault in /api/formal-signals/status",
+                        ),
+                    ),
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/formal-signals/verify") => {
+            let (status_code, json_body) = if body.len() > FORMAL_SIGNALS_MAX_BODY_BYTES {
+                (
+                    "413 Payload Too Large",
+                    api_error_payload(
+                        "PAYLOAD_TOO_LARGE",
+                        "Formal signals verify body exceeds 64 KiB limit",
+                    ),
+                )
+            } else {
+                handle_formal_signals_verify(&state, body).await
+            };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
         ("GET", "/api/anti-replicator/status") => {
             let json_body = handle_anti_replicator_status(&state);
             let response = format!(
@@ -1873,10 +2114,79 @@ async fn handle_connection(
             stream.write_all(response.as_bytes()).await?;
         }
 
-        ("GET", "/api/adaptive/status") => {
+        ("GET", "/api/adaptive/status") | ("GET", "/api/dwm/status") => {
             let json_body = handle_adaptive_status(&state);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/arxiv-continuous/status") => {
+            let json_body = handle_arxiv_continuous_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/arxiv-continuous/toggle") => {
+            let (status_code, json_body) = handle_arxiv_continuous_toggle(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/arxiv-continuous/run") => {
+            let (status_code, json_body) = handle_arxiv_continuous_run(&state, body).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/promotion-gate/receipts") => {
+            let json_body = handle_promotion_gate_receipts(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/stride-loop/status") => {
+            let json_body = handle_stride_loop_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/stride-loop/run") => {
+            let (status_code, json_body) = handle_stride_loop_run(&state, body).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
                 super::request_guard::SECURITY_HEADERS,
                 json_body.len(),
                 json_body
@@ -3678,6 +3988,91 @@ async fn handle_connection(
             stream.write_all(response.as_bytes()).await?;
         }
 
+        ("GET", "/api/siquery/collectors") => {
+            let (status_code, json_body) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_siquery_collectors(&state, Some(peer_addr), local_port)
+                })) {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        api_error_payload(
+                            "INTERNAL_SERVER_ERROR",
+                            "Internal fault in /api/siquery/collectors",
+                        ),
+                    ),
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/siquery/events") => {
+            let (status_code, json_body) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_siquery_events(&state, query, Some(peer_addr), local_port)
+                })) {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        api_error_payload(
+                            "INTERNAL_SERVER_ERROR",
+                            "Internal fault in /api/siquery/events",
+                        ),
+                    ),
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/orchestrator/status") => {
+            let (status_code, json_body) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_orchestrator_status(&state, Some(peer_addr), local_port)
+                })) {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        "500 Internal Server Error",
+                        api_error_payload(
+                            "INTERNAL_SERVER_ERROR",
+                            "Internal fault in /api/orchestrator/status",
+                        ),
+                    ),
+                };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/orchestrator/tick") => {
+            let (status_code, json_body) =
+                handle_orchestrator_tick(&state, body, Some(peer_addr), local_port).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
         ("GET", "/.well-known/openid-configuration") => {
             let (status_code, json_body) = handle_agentmesh_openid_config(&state);
             let response = format!(
@@ -4089,7 +4484,10 @@ pub fn resolve_workspace_root() -> std::path::PathBuf {
             .and_then(|p| p.parent())
             .unwrap_or(&exe_dir)
             .to_path_buf()
-    } else if exe_dir.join("bend").is_dir() || exe_dir.join("config").is_dir() {
+    } else if exe_dir.join("bend").is_dir()
+        || exe_dir.join("config").is_dir()
+        || exe_dir.join("formal").is_dir()
+    {
         exe_dir
     } else {
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -4193,6 +4591,7 @@ async fn handle_sse_test_stream(
         "lean_formal_coupling_tests" => 17,
         "ai_monitorability_bench" | "ai_monitorability_bench_tests" => 80,
         "bend_proof_gate_tests" => 14,
+        "formal_verification_signals_tests" => 10,
         "anti_replicator_hardening_tests" => 18,
         "dwm_adaptive_defense_tests" => 8,
         "rogue_bench_ui_integration_tests" => 13,
@@ -4702,6 +5101,7 @@ async fn handle_sse_test_stream(
                 "ai_monitorability_bench_tests"
             }
             "bend_proof_gate_tests" => "bend_proof_gate_tests",
+            "formal_verification_signals_tests" => "formal_verification_signals_tests",
             "anti_replicator_hardening_tests" => "anti_replicator_hardening_tests",
             "dwm_adaptive_defense_tests" => "dwm_adaptive_defense_tests",
             "rogue_bench_ui_integration_tests" => "rogue_bench_ui_integration_tests",

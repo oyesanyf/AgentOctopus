@@ -5,7 +5,7 @@ use crate::containment_ring::egress_proxy::{
 use crate::security::adaptive_engine::AdaptiveDefenseCoordinator;
 use crate::security::agentjacking_guard::{AgentjackingGuard, OutboundChannelKind};
 use crate::security::cedar_arm::CedarPolicyEngine;
-use crate::security::graduated_killswitch::{DecoyResponse, GraduatedKillLevel};
+use crate::security::graduated_killswitch::DecoyResponse;
 use crate::security::host_network_isolation::is_blocked_quarantine_port;
 use crate::security::latent_shield::{LiveRuntimeMonitor, RuntimeEventKind};
 use crate::security::math_defense::{
@@ -25,6 +25,10 @@ use crate::security::safeagents_client::{
 };
 use crate::security::semantic_dlp::SemanticDlpEngine;
 use crate::swarm::counter_swarm::{CounterSwarmEvent, CounterSwarmResponse, DefensiveCounterSwarm};
+use agent_octopus_containment_kernel::{
+    classify_egress_target, classify_ipv4, classify_ipv6, is_allowed_egress_scheme,
+    is_blocked_lateral_or_discovery_port, EgressPolicyFlags, EgressVerdict, IpClass,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -75,6 +79,8 @@ struct ProxyState {
     adaptive_coordinator: Arc<Mutex<AdaptiveDefenseCoordinator>>,
     agentjacking_guard: AgentjackingGuard,
     subject_burst_windows: Mutex<HashMap<String, VecDeque<u64>>>,
+    cage_engine:
+        std::sync::RwLock<Option<Arc<crate::security::cage_governance::CageGovernanceEngine>>>,
 }
 
 pub struct LoopbackProxyHandle {
@@ -116,6 +122,26 @@ impl LoopbackProxyHandle {
 
     pub fn adaptive_coordinator(&self) -> &Arc<Mutex<AdaptiveDefenseCoordinator>> {
         &self.state.adaptive_coordinator
+    }
+
+    /// Attaches a shared [`crate::security::cage_governance::CageGovernanceEngine`] to the loopback egress proxy.
+    #[must_use]
+    pub fn with_cage_engine(
+        self,
+        engine: Arc<crate::security::cage_governance::CageGovernanceEngine>,
+    ) -> Self {
+        if let Ok(mut w) = self.state.cage_engine.write() {
+            *w = Some(engine);
+        }
+        self
+    }
+
+    /// Returns the attached CAGE governance engine, if configured.
+    #[must_use]
+    pub fn cage_engine(
+        &self,
+    ) -> Option<Arc<crate::security::cage_governance::CageGovernanceEngine>> {
+        self.state.cage_engine.read().ok().and_then(|g| g.clone())
     }
 
     pub async fn shutdown(mut self) {
@@ -427,6 +453,7 @@ async fn start_loopback_proxy_inner(
         adaptive_coordinator,
         agentjacking_guard: AgentjackingGuard::new(),
         subject_burst_windows: Mutex::new(HashMap::new()),
+        cage_engine: std::sync::RwLock::new(None),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -524,24 +551,8 @@ async fn send_blocked_json(
 
 fn is_cloud_metadata_literal(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            (o[0] == 169 && o[1] == 254)
-                || o == [100, 100, 100, 200]
-                || o == [168, 63, 129, 16]
-                || o == [192, 0, 0, 192]
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            (s[0] == 0xfd00 && s[1] == 0x0ec2)
-                || s == [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254]
-                || s == [0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
-                || s == [0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042]
-                || (s[0] & 0xffc0) == 0xfe80
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_cloud_metadata_literal(IpAddr::V4(v4)))
-        }
+        IpAddr::V4(v4) => classify_ipv4(v4.octets()) == IpClass::CloudMetadataOrLinkLocal,
+        IpAddr::V6(v6) => classify_ipv6(v6.segments()) == IpClass::CloudMetadataOrLinkLocal,
     }
 }
 
@@ -676,6 +687,67 @@ fn authorize_egress(
         ));
     }
 
+    let parsed_ip = unbracketed.parse::<IpAddr>().ok();
+    let (parsed_v4, parsed_v6) = match parsed_ip {
+        Some(IpAddr::V4(v4)) => (Some(v4.octets()), None),
+        Some(IpAddr::V6(v6)) => (None, Some(v6.segments())),
+        None => (None, None),
+    };
+    let explicit_loopback =
+        has_explicit_loopback_port_allowlist(&state.allowed_domains, &unbracketed, port);
+    let has_zone_id = trimmed_raw.contains('%') || raw_host.contains("%25");
+    let kernel_egress_verdict = classify_egress_target(
+        scheme.as_bytes(),
+        trimmed_raw.as_bytes(),
+        parsed_v4,
+        parsed_v6,
+        has_zone_id,
+        port,
+        EgressPolicyFlags {
+            allow_http: true,
+            allow_https: true,
+            allow_loopback: true,
+            allow_loopback_ollama_11434: explicit_loopback || state.is_standalone_cedar,
+            block_rfc1918: true,
+            block_metadata_link_local: true,
+            block_multicast: true,
+            enforce_lateral_pivot_ports: !explicit_loopback,
+        },
+    );
+    match kernel_egress_verdict {
+        EgressVerdict::AllowPublic | EgressVerdict::AllowLoopbackControlled => {}
+        EgressVerdict::DenyDisallowedScheme => {
+            return Err((403, format!("unsupported_url_scheme: '{}'", scheme)));
+        }
+        EgressVerdict::DenyMalformedOrZoneSpoof => {
+            return Err((
+                403,
+                format!("malformed_or_zone_spoof_host_blocked: '{}'", raw_host),
+            ));
+        }
+        EgressVerdict::DenyUnspecified => {
+            return Err((403, format!("unspecified_ip_blocked: '{}'", unbracketed)));
+        }
+        EgressVerdict::DenyMetadataOrLinkLocal => {
+            return Err((403, format!("cloud_metadata_ip_blocked: '{}'", unbracketed)));
+        }
+        EgressVerdict::DenyPrivateLan => {
+            return Err((403, format!("private_lan_ip_blocked: '{}'", unbracketed)));
+        }
+        EgressVerdict::DenyMulticastDiscovery => {
+            return Err((403, format!("multicast_ip_blocked: '{}'", unbracketed)));
+        }
+        EgressVerdict::DenyNat64Or6to4 => {
+            return Err((403, format!("nat64_or_6to4_ip_blocked: '{}'", unbracketed)));
+        }
+        EgressVerdict::DenyBlockedPort => {
+            if is_blocked_lateral_or_discovery_port(port) {
+                return Err((403, format!("blocked_lateral_or_discovery_port: {}", port)));
+            }
+            return Err((400, format!("invalid_port: {}", port)));
+        }
+    }
+
     for pat in &state.denied_domains {
         if !is_bare_or_port_wildcard(pat) && host_port_pattern_matches(&unbracketed, port, pat) {
             return Err((
@@ -686,6 +758,48 @@ fn authorize_egress(
                 ),
             ));
         }
+    }
+
+    // Tighten-only CAGE governance check when an engine is explicitly attached via `with_cage_engine`
+    if let Some(cage) = state.cage_engine.read().ok().and_then(|g| g.clone()) {
+        let gov_req = crate::security::cage_governance::GovernanceRequest {
+            action_name: "egress_connect".to_string(),
+            principal: "loopback_egress_proxy".to_string(),
+            resource: format!("{scheme}://{unbracketed}:{port}"),
+            parameters: serde_json::json!({
+                "host": unbracketed,
+                "port": port,
+                "scheme": scheme,
+                "method": method,
+                "path": path,
+            }),
+            caller_authority: 1,
+            confidence_score: 0.99,
+            consensus_score: 0.95,
+            fuel_cost: 0.0,
+            expected_policy_version: None,
+            execution_profile: Some(crate::security::cage_governance::Profile::Full),
+        };
+        let res = cage
+            .validate_action(&gov_req)
+            .map_err(|e| (403, format!("cage_egress_error: {e}")))?;
+        if !res.verdict.is_allowed_or_narrowed() {
+            return Err((
+                403,
+                format!(
+                    "cage_egress_denied: target '{unbracketed}:{port}' blocked by CAGE ({:?})",
+                    res.verdict
+                ),
+            ));
+        }
+        let seal = res.seal.ok_or_else(|| {
+            (
+                403,
+                "cage_egress_nodirectbind_violation: missing routing seal".to_string(),
+            )
+        })?;
+        cage.verify_and_consume_seal(&seal, &gov_req.action_name, &res.action_digest)
+            .map_err(|e| (403, format!("cage_egress_seal_rejected: {e}")))?;
     }
 
     let pinned_addrs: Vec<SocketAddr> = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
@@ -1561,13 +1675,15 @@ async fn enforce_adaptive_subject_posture(
             return true;
         };
         let lvl = coord.kill_registry().subject_level(subject_id);
+        let action = lvl.to_containment_action();
+        let flags = lvl.enforcement_flags();
         let ep = coord.moving_target().defense_epoch(subject_id);
         let scoped_block = coord.is_node_isolated_for_subject(subject_id, subject_id)
             || coord.is_capability_revoked_for_subject(subject_id, "server_side_request")
             || coord.is_capability_revoked_for_subject(subject_id, "network_egress");
-        let delay = match lvl {
-            GraduatedKillLevel::Throttle => 15,
-            GraduatedKillLevel::Tarpit | GraduatedKillLevel::Decoy => {
+        let delay = match action {
+            ContainmentAction::RateLimit => 15,
+            ContainmentAction::Tarpit => {
                 let alloc = coord
                     .tarpit_budget_mut()
                     .allocate_tarpit_delay_ms(subject_id, 25, false);
@@ -1579,7 +1695,7 @@ async fn enforce_adaptive_subject_posture(
             }
             _ => 0,
         };
-        let decoy = if lvl == GraduatedKillLevel::Decoy {
+        let decoy = if action == ContainmentAction::Tarpit && flags.decoy_active {
             Some(DecoyResponse::synthesize_inert(
                 subject_id,
                 "proxy_decoy_sinkhole",
@@ -1595,7 +1711,10 @@ async fn enforce_adaptive_subject_posture(
         tokio::time::sleep(std::time::Duration::from_millis(tarpit_delay_ms)).await;
     }
 
-    if scoped_block && level != GraduatedKillLevel::Quarantine {
+    let action = level.to_containment_action();
+    let flags = level.enforcement_flags();
+
+    if scoped_block && action != ContainmentAction::Disconnect {
         send_blocked_json(
             client,
             state,
@@ -1608,11 +1727,11 @@ async fn enforce_adaptive_subject_posture(
         return true;
     }
 
-    match level {
-        GraduatedKillLevel::Normal | GraduatedKillLevel::Protect | GraduatedKillLevel::Throttle => {
+    match action {
+        ContainmentAction::Allow | ContainmentAction::Slowdown | ContainmentAction::RateLimit => {
             false
         }
-        GraduatedKillLevel::Tarpit => {
+        ContainmentAction::Tarpit if !flags.decoy_active => {
             let decoy = DecoyResponse::synthesize_inert(subject_id, "proxy_tarpit_sinkhole", epoch);
             record_event(
                 state,
@@ -1642,7 +1761,7 @@ async fn enforce_adaptive_subject_posture(
             let _ = client.shutdown().await;
             true
         }
-        GraduatedKillLevel::Decoy => {
+        ContainmentAction::Tarpit | ContainmentAction::Decoy => {
             let decoy = decoy_opt.unwrap_or_else(|| {
                 DecoyResponse::synthesize_inert(subject_id, "proxy_decoy_sinkhole", epoch)
             });
@@ -1690,7 +1809,7 @@ async fn enforce_adaptive_subject_posture(
             let _ = client.shutdown().await;
             true
         }
-        GraduatedKillLevel::Quarantine => {
+        ContainmentAction::Disconnect => {
             record_event(
                 state,
                 "DISCONNECT",
@@ -2247,7 +2366,7 @@ async fn handle_proxy_connection(
     };
 
     let scheme = parsed_url.scheme();
-    if scheme != "http" && scheme != "https" {
+    if !is_allowed_egress_scheme(scheme.as_bytes(), true, true) {
         reject_or_disconnect_deterministic(
             client,
             &state,
@@ -2809,6 +2928,7 @@ mod tests {
             adaptive_coordinator: Arc::new(Mutex::new(AdaptiveDefenseCoordinator::empty())),
             agentjacking_guard: AgentjackingGuard::new(),
             subject_burst_windows: Mutex::new(HashMap::new()),
+            cage_engine: std::sync::RwLock::new(None),
         }
     }
 

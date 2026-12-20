@@ -1088,7 +1088,7 @@ async fn test_adaptive_dwm_web_api_auth_bounds_and_ui_compliance() {
 
     let status_val: serde_json::Value =
         serde_json::from_str(&handle_adaptive_status(&state)).expect("valid status json");
-    assert_eq!(status_val["status"], "ACTIVE");
+    assert_eq!(status_val["status"], "ENFORCED_IN_PROCESS");
     assert_eq!(
         status_val["scoped_killswitch"]["host_integrity"]["scoped_only_no_global_host_killswitch"],
         true
@@ -1313,5 +1313,231 @@ async fn test_latest_continuous_cycle_seeds_28_deterministic_probes_with_d3qn_di
     assert!(
         !html.contains("RL Hardening ➔ Repeating"),
         "Stale RL Hardening flywheel loop label must be removed"
+    );
+}
+
+#[tokio::test]
+async fn test_siquery_and_orchestrator_web_api_auth_schemas_and_ui_parity() {
+    use agent_octopus::security::siquery::{
+        compute_domain_entropy, record_live_dns_event, record_live_file_event, DnsEventRecord,
+        FileEventRecord,
+    };
+    use agent_octopus::web::api::{
+        handle_adaptive_status, handle_orchestrator_status, handle_orchestrator_tick,
+        handle_runtime_activity_stream, handle_siquery_collectors, handle_siquery_events, WebState,
+    };
+    use agent_octopus::web::request_guard::{authorize_request, dashboard_token, GuardRequest};
+    use std::sync::Arc;
+
+    // 1. Embedded Web UI parity checks
+    for needle in [
+        r#"id="siquery-collector-health-bar""#,
+        r#"id="siquery-live-events-panel""#,
+        "54 Relational Tables",
+        "Siquery-DNS",
+        "OsEventOrchestrator",
+        r#"id="dwm-kpi-orchestrator""#,
+        "/api/siquery/collectors",
+        "/api/siquery/events",
+        "/api/orchestrator/tick",
+        "/api/adaptive/status",
+    ] {
+        assert!(
+            INDEX_HTML.contains(needle),
+            "Expected Web UI INDEX_HTML to contain `{needle}`"
+        );
+    }
+
+    // 2. Unauthenticated HTTP 401 vs token-authenticated authorization checks
+    let tok = dashboard_token();
+    for (method, path) in [
+        ("GET", "/api/siquery/collectors"),
+        ("GET", "/api/siquery/events"),
+        ("GET", "/api/orchestrator/status"),
+        ("POST", "/api/orchestrator/tick"),
+    ] {
+        let unauth_hdr = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:5050\r\n");
+        let unauth_req = GuardRequest {
+            method,
+            path,
+            query: "",
+            headers: &unauth_hdr,
+            local_port: 5050,
+        };
+        let err =
+            authorize_request(&unauth_req, tok).expect_err("missing token must fail with 401");
+        assert!(
+            err.status_line().starts_with("401"),
+            "Expected HTTP 401 for {method} {path}, got {}",
+            err.status_line()
+        );
+
+        let ok_hdr = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:5050\r\nX-Octopus-Token: {tok}\r\n"
+        );
+        let ok_req = GuardRequest {
+            method,
+            path,
+            query: "",
+            headers: &ok_hdr,
+            local_port: 5050,
+        };
+        assert!(
+            authorize_request(&ok_req, tok).is_ok(),
+            "Expected valid token to authorize {method} {path}"
+        );
+    }
+
+    // 3. Token-authenticated handler execution & JSON schema verification
+    record_live_dns_event(DnsEventRecord {
+        osquery_id: String::new(),
+        event_id: "ui-dns-1".to_string(),
+        domain: "api.github.com".to_string(),
+        record_type: "A".to_string(),
+        resolved_data: "140.82.113.6".to_string(),
+        ttl: 60,
+        flags: 0,
+        action: "NEW_DOMAIN".to_string(),
+        shannon_entropy: compute_domain_entropy("api.github.com"),
+        is_dga_suspect: false,
+        is_non_allowlisted: false,
+        timestamp_unix: 1_760_000_900,
+    });
+    record_live_file_event(FileEventRecord {
+        osquery_id: String::new(),
+        target_path: r"C:\workspace\ui_parity.txt".to_string(),
+        action: "READ_ALLOWED".to_string(),
+        pid: 1234,
+        process_name: "cargo.exe".to_string(),
+        sha256: "uiparitysha".to_string(),
+        time: 1_760_000_900,
+    });
+
+    let state = Arc::new(WebState::default().with_isolated_anti_replicator_guards());
+
+    let (tick_code, tick_body) = handle_orchestrator_tick(&state, "{}", None, 5050).await;
+    assert_eq!(tick_code, "200 OK");
+    let tick_val: serde_json::Value =
+        serde_json::from_str(&tick_body).expect("valid orchestrator tick json");
+    assert_eq!(tick_val["status"], "success");
+    assert_eq!(tick_val["report"]["global_host_killswitch_untouched"], true);
+    assert!(tick_val["report"]["watched_tables"].is_array());
+
+    let (orch_code, orch_body) = handle_orchestrator_status(&state, None, 5050);
+    assert_eq!(orch_code, "200 OK");
+    let orch_val: serde_json::Value =
+        serde_json::from_str(&orch_body).expect("valid orchestrator status json");
+    assert_eq!(orch_val["global_host_killswitch_untouched"], true);
+    assert!(orch_val["watched_tables"].is_array());
+    assert!(orch_val["watched_osquery_ids_count"].as_u64().unwrap_or(0) > 0);
+
+    let (coll_code, coll_body) = handle_siquery_collectors(&state, None, 5050);
+    assert_eq!(coll_code, "200 OK");
+    let coll_val: serde_json::Value =
+        serde_json::from_str(&coll_body).expect("valid siquery collectors json");
+    assert_eq!(coll_val["status"], "success");
+    assert!(coll_val["collectors"].is_array());
+    assert!(coll_val["degraded_count"].is_u64());
+    assert!(coll_val["unprivileged_count"].is_u64());
+
+    let (ev_code, ev_body) = handle_siquery_events(&state, "stream=all&limit=50", None, 5050);
+    assert_eq!(ev_code, "200 OK");
+    let ev_val: serde_json::Value =
+        serde_json::from_str(&ev_body).expect("valid siquery events json");
+    assert_eq!(ev_val["status"], "success");
+    let dns_arr = ev_val["dns_events"].as_array().expect("dns_events array");
+    assert!(!dns_arr.is_empty());
+    assert!(
+        !dns_arr[0]["osquery_id"].as_str().unwrap_or("").is_empty(),
+        "dns_events items must include non-empty osquery_id"
+    );
+    let file_arr = ev_val["file_events"].as_array().expect("file_events array");
+    assert!(!file_arr.is_empty());
+    assert!(
+        !file_arr[0]["osquery_id"].as_str().unwrap_or("").is_empty(),
+        "file_events items must include non-empty osquery_id"
+    );
+
+    let adaptive_val: serde_json::Value =
+        serde_json::from_str(&handle_adaptive_status(&state)).expect("valid adaptive status json");
+    assert_eq!(
+        adaptive_val["os_event_orchestrator"]["global_host_killswitch_untouched"],
+        true
+    );
+    assert!(adaptive_val["os_event_orchestrator"]["watched_tables"].is_array());
+
+    let activity_val: serde_json::Value =
+        serde_json::from_str(&handle_runtime_activity_stream(&state))
+            .expect("valid runtime activity stream json");
+    let items = activity_val["events"]
+        .as_array()
+        .expect("activity events array");
+    assert!(
+        items.iter().any(|item| {
+            matches!(
+                item["subsystem"].as_str(),
+                Some("Siquery-DNS" | "Siquery-File" | "OsEventOrchestrator")
+            ) && !item["osquery_id"].as_str().unwrap_or("").is_empty()
+        }),
+        "Runtime activity stream should expose Siquery/Orchestrator items with osquery_id"
+    );
+}
+
+#[test]
+fn test_web_ui_arxiv_continuous_tab_promotion_receipts_stride_and_honest_status() {
+    use agent_octopus::web::api::{
+        handle_arxiv_continuous_status, handle_promotion_gate_receipts, handle_status,
+        handle_stride_loop_status, WebState,
+    };
+
+    for needle in [
+        "📚 Arxiv-to-Code (Continuous)",
+        "/api/arxiv-continuous/status",
+        "/api/arxiv-continuous/toggle",
+        "/api/arxiv-continuous/run",
+        "/api/promotion-gate/receipts",
+        "/api/stride-loop/status",
+        "/api/stride-loop/run",
+    ] {
+        assert!(
+            INDEX_HTML.contains(needle),
+            "Expected Web UI INDEX_HTML to contain `{}`",
+            needle
+        );
+    }
+
+    let state = WebState::default().with_isolated_anti_replicator_guards();
+
+    let arxiv_val: serde_json::Value =
+        serde_json::from_str(&handle_arxiv_continuous_status(&state))
+            .expect("valid arxiv continuous status json");
+    assert_eq!(arxiv_val["schema_version"], "1.0");
+    assert!(arxiv_val["current_utc_year"].is_i64());
+    assert!(arxiv_val["active_rules"].is_array());
+
+    let receipts_val: serde_json::Value =
+        serde_json::from_str(&handle_promotion_gate_receipts(&state))
+            .expect("valid promotion gate receipts json");
+    assert!(receipts_val["attestation"].is_object());
+    assert!(receipts_val["receipts"].is_array());
+
+    let stride_val: serde_json::Value = serde_json::from_str(&handle_stride_loop_status(&state))
+        .expect("valid stride loop status json");
+    assert_eq!(stride_val["schema_version"], "1.0");
+    assert!(stride_val["architecture_node_count"].as_u64().unwrap_or(0) > 0);
+
+    let status_raw = handle_status(&state);
+    assert!(!status_raw.contains("RING-0 KERNEL CLAMPED"));
+    let status_val: serde_json::Value =
+        serde_json::from_str(&status_raw).expect("valid status json");
+    let tier = status_val["os_isolation"]["overall_tier"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        matches!(
+            tier,
+            "ENFORCED_OS" | "ENFORCED_IN_PROCESS" | "STANDBY_NEEDS_ELEVATION"
+        ),
+        "Unexpected EnforcementTierStatus in /api/status: `{tier}`"
     );
 }

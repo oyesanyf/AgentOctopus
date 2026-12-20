@@ -1228,6 +1228,8 @@ def run_dream_rsi_rl_optimization(
     enable_skill_coevolution: bool = False,
     export_dapo_jsonl_path: Optional[str] = None,
     dapo_config: Optional[DAPOConfig] = None,
+    verify_formal_gate: bool = True,
+    run_formal_provers: bool = False,
 ) -> Dict[str, Any]:
     """
     Executes the full Dream-RSI recursive self-improvement loop over generated Python code,
@@ -1503,6 +1505,46 @@ def run_dream_rsi_rl_optimization(
         )
 
     assert best_overall_node is not None and baseline_seed_metrics is not None
+    from .multi_prover_orchestrator import run_fast_formal_gate
+
+    rejected_formal_champions: List[Dict[str, Any]] = []
+    formal_champion_gate: Dict[str, Any] = {"passed": True, "skipped": True, "status": "not_checked"}
+    if verify_formal_gate:
+        all_nodes = [
+            nd
+            for w in pool.worlds
+            for nd in w.nodes.values()
+            if nd.source_code and nd.metrics.error is None and nd.metrics.tests_passed == nd.metrics.tests_total
+        ]
+        all_nodes.sort(
+            key=lambda nd: (float(nd.metrics.total_fitness), -float(nd.metrics.execution_time_us)),
+            reverse=True,
+        )
+        candidates_ordered = [best_overall_node] + [nd for nd in all_nodes if nd.node_id != best_overall_node.node_id]
+        chosen_node = best_overall_node
+        for cand_nd in candidates_ordered:
+            fg = run_fast_formal_gate(
+                cand_nd.source_code,
+                arxiv_id=arxiv_id,
+                enabled=True,
+                run_provers=run_formal_provers,
+                timeout_sec=35.0,
+            )
+            if bool(fg.get("passed", True)):
+                chosen_node = cand_nd
+                formal_champion_gate = {k: v for k, v in fg.items() if k != "multi_prover_report"}
+                break
+            rejected_formal_champions.append(
+                {
+                    "node_id": cand_nd.node_id,
+                    "operator": cand_nd.operator,
+                    "fitness": cand_nd.metrics.total_fitness,
+                    "status": fg.get("status", "failed"),
+                    "counterexamples": list(fg.get("counterexamples") or [])[:5],
+                }
+            )
+        best_overall_node = chosen_node
+
     champion_candidate = EvolutionCandidate(
         candidate_id=f"dream-rsi-{arxiv_id.replace('.', '_')}-{best_overall_node.node_id}",
         engine_origin="DreamRSI-NextGen-RL" if nextgen_active else "DreamRSI-RL",
@@ -1552,6 +1594,8 @@ def run_dream_rsi_rl_optimization(
         "cycle_history": cycle_history,
         "empirical_benchmark_95ci": empirical_benchmark,
         "champion_candidate": champion_candidate.to_dict(),
+        "formal_champion_gate": formal_champion_gate,
+        "rejected_formal_champions": rejected_formal_champions,
         "replay_worlds_serialized": [w.to_dict() for w in pool.worlds],
         "duration_ms": duration_ms,
     }
