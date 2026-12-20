@@ -1,0 +1,165 @@
+# Multi-target hardened formal verification images for ArXiv-to-Code.
+#
+# Provides reproducible, offline-capable (`--network=none`) Linux containers for:
+#   1. Target `rocq`      -> arxiv-to-code-verifiers:rocq
+#      Rocq Prover 9.3 + MathComp 2.6.0 + Opam + Dune + coqchk
+#   2. Target `isabelle`  -> arxiv-to-code-verifiers:isabelle
+#      Isabelle2026/HOL + Archive of Formal Proofs (AFP registered via `isabelle components -u`)
+#   3. Target `rust-lean` -> arxiv-to-code-verifiers:rust-lean
+#      Kani (CBMC) + Charon + Aeneas (-backend lean, prebuilt Aeneas Lean stdlib)
+#      + Lean 4 (elan v4.36.0 & v4.20.1) + CSLib (v4.36.0) + SciLean (v4.20.1 + OpenBLAS)
+#
+# Build examples:
+#   docker build --target rocq      -f docker/Dockerfile.verifiers -t arxiv-to-code-verifiers:rocq .
+#   docker build --target isabelle  -f docker/Dockerfile.verifiers -t arxiv-to-code-verifiers:isabelle .
+#   docker build --target rust-lean -f docker/Dockerfile.verifiers -t arxiv-to-code-verifiers:rust-lean .
+
+# =============================================================================
+# Target 1: Rocq 9.3 + MathComp 2.6.0 + Opam + Dune
+# =============================================================================
+FROM mathcomp/mathcomp:2.6.0-rocq-prover-9.3 AS rocq
+
+USER root
+RUN mkdir -p /work && chmod 0777 /work
+USER rocq
+
+RUN opam exec -- sh -ec 'command -v dune >/dev/null 2>&1 || opam install -y dune'
+
+WORKDIR /work
+ENTRYPOINT ["opam", "exec", "--"]
+CMD ["rocq", "-v"]
+
+
+# =============================================================================
+# Target 2: Isabelle/HOL + Archive of Formal Proofs (AFP)
+# =============================================================================
+FROM makarius/isabelle:Isabelle2026 AS isabelle
+
+ARG INSTALL_AFP=1
+ARG AFP_URL=https://isa-afp.org/release/afp-current.tar.gz
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl tar \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /work /opt/afp \
+    && chmod 0777 /work \
+    && chown -R isabelle:isabelle /opt/afp
+
+USER isabelle
+ENV PATH="/home/isabelle/Isabelle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+RUN set -eu; \
+    if [ "${INSTALL_AFP}" = "1" ]; then \
+        curl -fsSL "${AFP_URL}" -o /tmp/afp.tar.gz; \
+        tar -xzf /tmp/afp.tar.gz -C /opt/afp --strip-components=1; \
+        rm -f /tmp/afp.tar.gz; \
+        if [ -d /opt/afp/thys ]; then \
+            isabelle components -u /opt/afp/thys; \
+        fi; \
+    fi
+
+WORKDIR /work
+ENTRYPOINT []
+CMD ["isabelle", "version"]
+
+
+# =============================================================================
+# Target 3: Rust Verifiers (Kani, Charon, Aeneas) + Lean 4 (CSLib, SciLean + OpenBLAS)
+# =============================================================================
+FROM ubuntu:24.04 AS rust-lean
+
+ARG CHARON_TAG=nightly-2026.12.19
+ARG CHARON_RUST_TOOLCHAIN=nightly-2026-11-25
+ARG AENEAS_TAG=nightly-2026.12.19-ab0f217
+ARG LEAN_DEFAULT_TOOLCHAIN=leanprover/lean4:v4.36.0
+ARG CSLIB_TAG=v4.36.0
+ARG SCILEAN_TAG=v4.20.1
+ARG INSTALL_SCILEAN=1
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        curl \
+        git \
+        libgmp-dev \
+        libopenblas-dev \
+        libssl-dev \
+        pkg-config \
+        python3 \
+        tar \
+        unzip \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 verifier \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash verifier \
+    && mkdir -p /work \
+    && chmod 0777 /work
+
+USER verifier
+ENV HOME=/home/verifier \
+    CARGO_HOME=/home/verifier/.cargo \
+    RUSTUP_HOME=/home/verifier/.rustup \
+    ELAN_HOME=/home/verifier/.elan \
+    PATH="/home/verifier/.local/bin:/home/verifier/.cargo/bin:/home/verifier/.elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# 1. Rust stable + Kani (CBMC) + Charon nightly toolchain
+RUN mkdir -p "${HOME}/.local/bin" "${HOME}/.cache/lean_pkgs" \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable \
+    && cargo install --locked kani-verifier \
+    && cargo kani setup \
+    && rustup toolchain install "${CHARON_RUST_TOOLCHAIN}" --profile minimal --component rustc-dev --component llvm-tools --component rust-src
+
+# 2. Prebuilt Charon + Aeneas + Aeneas Lean 4 standard library & prebuilt .olean cache
+RUN set -eu; \
+    mkdir -p "${HOME}/.local/charon" "${HOME}/.local/aeneas"; \
+    curl -fsSL "https://github.com/AeneasVerif/charon/releases/download/${CHARON_TAG}/charon-linux-x86_64.tar.gz" -o /tmp/charon.tar.gz; \
+    tar -xzf /tmp/charon.tar.gz -C "${HOME}/.local/charon"; \
+    rm -f /tmp/charon.tar.gz; \
+    for b in $(find "${HOME}/.local/charon" -type f -executable); do \
+        ln -sf "$b" "${HOME}/.local/bin/$(basename "$b")"; \
+    done; \
+    curl -fsSL "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_TAG}/aeneas-linux-x86_64.tar.gz" -o /tmp/aeneas.tar.gz; \
+    tar -xzf /tmp/aeneas.tar.gz -C "${HOME}/.local/aeneas"; \
+    rm -f /tmp/aeneas.tar.gz; \
+    AENEAS_BIN="$(find "${HOME}/.local/aeneas" -type f -name aeneas | head -n 1)"; \
+    if [ -n "${AENEAS_BIN}" ]; then chmod +x "${AENEAS_BIN}" && ln -sf "${AENEAS_BIN}" "${HOME}/.local/bin/aeneas"; fi; \
+    git clone --depth 1 https://github.com/AeneasVerif/aeneas.git /tmp/aeneas-repo; \
+    cp -a /tmp/aeneas-repo/backends/lean "${HOME}/.cache/lean_pkgs/aeneas-lean"; \
+    rm -rf /tmp/aeneas-repo; \
+    curl -fsSL "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_TAG}/lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/aeneas-lean-build.tar.gz || true; \
+    if [ -s /tmp/aeneas-lean-build.tar.gz ]; then \
+        tar -xzf /tmp/aeneas-lean-build.tar.gz -C "${HOME}/.cache/lean_pkgs/aeneas-lean" || true; \
+        rm -f /tmp/aeneas-lean-build.tar.gz; \
+    fi
+
+# 3. Lean 4 (`elan`) + offline Lake clones for CSLib (v4.36.0) & SciLean (v4.20.1 + OpenBLAS)
+RUN set -eu; \
+    curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --no-modify-path --default-toolchain "${LEAN_DEFAULT_TOOLCHAIN}"; \
+    git clone --depth 1 --branch "${CSLIB_TAG}" https://github.com/leanprover/cslib.git "${HOME}/.cache/lean_pkgs/cslib"; \
+    if [ "${INSTALL_SCILEAN}" = "1" ]; then \
+        git clone --depth 1 --branch "${SCILEAN_TAG}" https://github.com/lecopivo/SciLean.git "${HOME}/.cache/lean_pkgs/scilean" || true; \
+        if [ -f "${HOME}/.cache/lean_pkgs/scilean/lean-toolchain" ]; then \
+            elan toolchain install "$(tr -d '\r\n' < "${HOME}/.cache/lean_pkgs/scilean/lean-toolchain")" || true; \
+        fi; \
+    fi
+
+# 4. Pre-install default Lean 4.36.0 toolchain & hydrate Aeneas + Mathlib offline `.olean` cache
+RUN set -eu; \
+    elan toolchain install "${LEAN_DEFAULT_TOOLCHAIN}"; \
+    elan default "${LEAN_DEFAULT_TOOLCHAIN}"; \
+    cd "${HOME}/.cache/lean_pkgs/aeneas-lean"; \
+    mkdir -p .lake/build; \
+    if [ -d ir ]; then cp -a ir .lake/build/; fi; \
+    if [ -d lib ]; then cp -a lib .lake/build/; fi; \
+    CI=1 lake exe cache get; \
+    printf 'module\npublic import Aeneas\n' > /tmp/AeneasSmoke.lean; \
+    CI=1 lake env lean /tmp/AeneasSmoke.lean || (CI=1 lake build Aeneas && CI=1 lake env lean /tmp/AeneasSmoke.lean); \
+    rm -f /tmp/AeneasSmoke.lean
+
+WORKDIR /work
+CMD ["bash", "-lc", "kani --version && charon --version && aeneas --help | head -n 3 && lean --version"]

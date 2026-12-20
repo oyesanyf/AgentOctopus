@@ -35,6 +35,8 @@ from .dynarot import DynaRotModelRouter, size_models_by_available_memory
 from .evolve_engine import evaluate_python_candidate, run_combined_shinka_openevolve
 from .eval_runner import CANONICAL_CONTROLS, run_dev_evaluation, run_heldout_evaluation
 from .formal_papers_verifier import verify_generated_code_with_formal_papers
+from .multi_prover_orchestrator import run_multi_ecosystem_verification
+from .verifier_provisioner import detect_all_verifiers, provision_verifiers
 from .langextract_engine import (
     AnnotatedDocument,
     CharInterval,
@@ -173,6 +175,8 @@ def normalize_cli_argv(argv: Optional[List[str]]) -> List[str]:
         "--provision-lean": "--install-lean",
         "--lean-install": "--install-lean",
         "--formal-paper": "--formal-papers",
+        "--install-verifiers": "--provision-verifiers",
+        "--formal-verify": "--verify-formal",
         "--dream-rsi": "--rl",
         "--dreamrsi": "--rl",
         "--use-rl": "--rl",
@@ -615,6 +619,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to local formal-papers-<period> checkout for existing paper checks",
     )
+    g_codegen.add_argument(
+        "--verify-formal",
+        action="store_true",
+        help=(
+            "Run multi-ecosystem formal verification & differential oracles across Lean 4 "
+            "(Mathlib/CSLib/SciLean/PaperLib), Rocq+MathComp+Dune, Isabelle/HOL+AFP, F*+Low*, "
+            "Dafny (+ translate py/rs differential oracle), Verus, Kani, and Charon+Aeneas->Lean 4"
+        ),
+    )
+    g_codegen.add_argument(
+        "--formal-profile",
+        type=str,
+        choices=["fast", "standard", "all", "exhaustive"],
+        default="fast",
+        help="Formal verification profile for --verify-formal (default: fast = lean4 + dafny)",
+    )
+    g_codegen.add_argument(
+        "--formal-backends",
+        type=str,
+        default=None,
+        help="Explicit comma-separated formal backends (e.g. lean4,rocq,isabelle,fstar,dafny,verus,kani,aeneas)",
+    )
+    g_codegen.add_argument(
+        "--require-all-verifiers",
+        action="store_true",
+        help="Fail closed if any selected formal verifier backend is unavailable/skipped",
+    )
+    g_codegen.add_argument(
+        "--use-rust-verifier",
+        "--rust-verifier",
+        dest="use_rust_verifier",
+        action="store_true",
+        help="Delegate --verify-formal execution to the compiled pure-Rust arxiv-verifier-engine binary",
+    )
 
     g_dynarot = parser.add_argument_group("4. ModelFusion DynaRot Hardware Sizing & Auto-Provisioning")
     g_dynarot.add_argument(
@@ -651,6 +689,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=DEFAULT_LEAN_TOOLCHAIN,
         help=f"Lean toolchain version for --install-lean (default: {DEFAULT_LEAN_TOOLCHAIN})",
+    )
+    g_dynarot.add_argument(
+        "--verifier-status",
+        action="store_true",
+        help="Probe and print availability, versions, libraries, and venues across all 8 formal verifiers",
+    )
+    g_dynarot.add_argument(
+        "--provision-verifiers",
+        action="store_true",
+        help=(
+            "Non-interactively provision formal verification ecosystems (Lean 4 + CSLib, Dafny + Z3, "
+            "F* + Z3, Verus + Z3, and hardened Docker images for Rocq+MathComp, Isabelle+AFP, Kani, Charon+Aeneas, SciLean)"
+        ),
     )
     g_dynarot.add_argument(
         "--auto-provision",
@@ -904,12 +955,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mcp-tools",
         dest="list_tools",
         action="store_true",
-        help="Print JSON catalog of all 14 registered Universal MCP Server tools and exit",
+        help="Print JSON catalog of all 16 registered Universal MCP Server tools and exit",
     )
     g_swarm.add_argument(
         "--mcp",
         action="store_true",
-        help="Start the ArXiv-to-Code Universal MCP Server over stdio JSON-RPC 2.0 (14 Tools)",
+        help="Start the ArXiv-to-Code Universal MCP Server over stdio JSON-RPC 2.0 (16 Tools)",
     )
     g_swarm.add_argument(
         "--test",
@@ -948,6 +999,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.status:
         print(asyncio.run(arxiv_to_code_status()))
         return 0
+
+    if args.verifier_status:
+        print(json.dumps(detect_all_verifiers(), indent=2), flush=True)
+        return 0
+
+    if args.provision_verifiers:
+        print("================================================================================", flush=True)
+        print("[FORMAL VERIFIER PROVISIONER] MULTI-ECOSYSTEM PROVER & SOLVER SETUP", flush=True)
+        print("================================================================================", flush=True)
+        v_prov = provision_verifiers(
+            backends=args.formal_backends or ("all",),
+            profile=args.formal_profile if args.formal_backends is None else None,
+        )
+        print(json.dumps(v_prov, indent=2), flush=True)
+        has_verifier_downstream = bool(
+            args.arxiv_id
+            or args.extract_doc
+            or args.evolve
+            or args.use_rl
+            or args.generate
+            or args.verify_formal
+            or args.formal_papers
+        )
+        if not has_verifier_downstream:
+            return 0 if v_prov.get("ready_count", 0) > 0 else 1
 
     if args.pytest:
         import tempfile
@@ -1858,6 +1934,44 @@ def main(argv: Optional[List[str]] = None) -> int:
                     flush=True,
                 )
 
+            multi_prover_report: Optional[dict] = None
+            if args.verify_formal:
+                _, _, mp_target_code = _select_best_candidate(include_repaired=repaired_code_to_save)
+                mp_allow = bool(args.allow_unsandboxed_exec) or bool(os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER", "").strip())
+                with spinner(
+                    f"Verifying arXiv:{code_bundle['clean_arxiv_id']} across formal ecosystems "
+                    f"(profile={args.formal_profile}, backends={args.formal_backends or 'profile'})",
+                    enabled=show_ui,
+                ):
+                    multi_prover_report = run_multi_ecosystem_verification(
+                        source_code=mp_target_code,
+                        arxiv_id=code_bundle["clean_arxiv_id"],
+                        spec=paper_spec,
+                        extractions=item["extractions"],
+                        backends=args.formal_backends,
+                        profile=args.formal_profile,
+                        output_dir=paper_paths["paper_dir"] / "formal_verifiers",
+                        formal_papers_dir=args.formal_papers_dir,
+                        allow_unsandboxed=mp_allow,
+                        require_all_selected=bool(args.require_all_verifiers),
+                        use_rust_engine=bool(args.use_rust_verifier),
+                    )
+                print("\n================================================================================", flush=True)
+                print(
+                    f"[MULTI-PROVER FORMAL VERIFIER] arXiv:{code_bundle['clean_arxiv_id']} | "
+                    f"Passed={multi_prover_report.get('passed')} | "
+                    f"Status={multi_prover_report.get('status')} | "
+                    f"Verified={multi_prover_report.get('verified_backends')}",
+                    flush=True,
+                )
+                print("================================================================================", flush=True)
+                for b_name, b_rep in (multi_prover_report.get("backends") or {}).items():
+                    print(
+                        f"  [{b_name:<8}] status={b_rep.get('status'):<21} venue={b_rep.get('venue'):<10} "
+                        f"coupled={b_rep.get('ast_coupling_passed')} ({b_rep.get('duration_ms')} ms)",
+                        flush=True,
+                    )
+
             # Optional separate held-out evaluation (aggregate-only; never fed back into search)
             heldout_eval_report: Optional[dict] = None
             if args.eval_heldout:
@@ -1912,6 +2026,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     traceability_markdown=trace_md,
                     dev_scorecard=dev_eval_report.get("scorecard") if dev_eval_report else None,
                     heldout_scorecard=heldout_eval_report,
+                    multi_prover_report=multi_prover_report,
                 )
 
             print("\n  [ORGANIZED OUTPUT ARTIFACTS]", flush=True)
@@ -1936,6 +2051,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"    Formal-Papers Rep  : {saved_artifacts['formal_papers_report']}", flush=True)
             if saved_artifacts.get("lean_spec_dir"):
                 print(f"    Lean 4 Spec Dir    : {saved_artifacts['lean_spec_dir']}", flush=True)
+            if saved_artifacts.get("multi_prover_report"):
+                print(f"    Multi-Prover Rep   : {saved_artifacts['multi_prover_report']}", flush=True)
             if saved_artifacts.get("llm_spec_test"):
                 print(f"    LLM Spec Tests     : {saved_artifacts['llm_spec_test']}", flush=True)
             print(f"    Workspace Index    : {saved_artifacts['index_md']}", flush=True)

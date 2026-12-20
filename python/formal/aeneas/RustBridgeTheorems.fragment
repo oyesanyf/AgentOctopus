@@ -1,0 +1,18 @@
+
+section ArxivRustToLeanProofs
+theorem rust_bridge_combine_taint (a b : Bool) (h : a = true ∨ b = true) :
+    arxiv_defense_kernel.combine_taint a b = Result.ok true := by
+  cases a <;> cases b <;> simp_all [arxiv_defense_kernel.combine_taint]
+
+theorem rust_bridge_propagate_taint_unauth :
+    arxiv_defense_kernel.propagate_taint true false = Result.ok true := by
+  rfl
+
+theorem rust_bridge_meet_dim_wildcard_left (b : arxiv_defense_kernel.DimMask64) :
+    arxiv_defense_kernel.meet_dim arxiv_defense_kernel.DimMask64.Wildcard b = Result.ok b := by
+  rfl
+
+theorem rust_bridge_meet_dim_wildcard_right (a : arxiv_defense_kernel.DimMask64) :
+    arxiv_defense_kernel.meet_dim a arxiv_defense_kernel.DimMask64.Wildcard = Result.ok a := by
+  cases a <;> rfl
+end ArxivRustToLeanProofs

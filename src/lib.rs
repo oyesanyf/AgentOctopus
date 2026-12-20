@@ -190,6 +190,7 @@ pub mod core;
 pub mod deterministic;
 pub mod edr_bench;
 pub mod enclave;
+pub mod formal_verifier;
 pub mod fprime_flight;
 pub mod harness;
 pub mod ledger;
@@ -204,6 +205,22 @@ pub mod telemetry;
 pub mod verify;
 pub mod web;
 
+pub use formal_verifier::discovery::{
+    detect_all_verifiers, BackendAvailability, VerifierEnvironment,
+};
+pub use formal_verifier::kernel::{
+    allows_dim, combine_taint, constant_time_eq, meet_dim, meet_scope, propagate_taint,
+    run_kernel_conformance_suite, saturating_risk_add, scope_allows, BoundedNonceStore, DimMask64,
+    KernelConformanceReport, ScopeMask64,
+};
+pub use formal_verifier::obligations::{
+    extract_proof_obligations, resolve_backends, Backend, ProofObligationSet, ProverStatus,
+    ProverVerificationResult, VerificationProfile,
+};
+pub use formal_verifier::orchestrator::{run_multi_prover_verification, MultiProverReport};
+pub use formal_verifier::soundness::{
+    scan_files as scan_prover_files, scan_source_str as scan_prover_source,
+};
 pub use harness::{
     audit_workspace_grounding, evaluate_antigravity_pre_tool_use_json, AgentHarness,
     GroundingCheckItem, HarnessAction, HarnessCheckpoint, HarnessConfig, HarnessDecision,

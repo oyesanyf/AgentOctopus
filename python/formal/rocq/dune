@@ -1,0 +1,4 @@
+(rocq.theory
+ (name ArxivSpec)
+ (theories Stdlib HB elpi mathcomp.boot)
+ (modules ArxivSpec AxiomAudit))

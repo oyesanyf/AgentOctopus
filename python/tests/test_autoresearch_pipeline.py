@@ -566,7 +566,7 @@ def test_06_mcp_tool_contract(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     """Verify autoresearch_paper_pipeline is listed (14 total tools) and executes cleanly into tmp_path."""
     mcp_main(["--list-tools"])
     catalog = json.loads(capsys.readouterr().out)
-    assert catalog["total_tools"] == 14
+    assert catalog["total_tools"] == 16
     tool_names = [t["name"] for t in catalog["tools"]]
     assert "autoresearch_paper_pipeline" in tool_names
 

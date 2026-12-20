@@ -15,6 +15,7 @@ exclude = [
     "vendor/formal-papers/**",
     "python/**/.pytest_cache/**",
     "python/generated/**",
+    "python/rust/**/target/**",
     "start.exe",
     "octopus.exe",
     "agent_octopus.exe",
@@ -59,6 +60,11 @@ test = false
 [[bin]]
 name = "octopus-r8-calibrate"
 path = "src/bin/octopus_r8_calibrate.rs"
+test = false
+
+[[bin]]
+name = "octopus-formal-verifier"
+path = "src/bin/octopus_formal_verifier.rs"
 test = false
 
 [dependencies]

@@ -214,6 +214,20 @@ from .spec_extractor import (
     fetch_and_parse_full_paper,
     render_traceability_markdown,
 )
+from .multi_prover_orchestrator import run_multi_ecosystem_verification
+from .proof_obligations import (
+    ProofObligationSet,
+    ProverVerificationResult,
+    extract_proof_obligations,
+    scan_prover_escape_hatches,
+)
+from .verifier_provisioner import (
+    CANONICAL_BACKENDS,
+    VERIFICATION_PROFILES,
+    detect_all_verifiers,
+    provision_verifiers,
+    resolve_requested_backends,
+)
 from .swarm import run_langgraph_research_swarm
 
 __all__ = [
@@ -223,6 +237,7 @@ __all__ = [
     "AuthorRepoInfo",
     "AutoRepairResult",
     "BREAKOUT_SIGNATURES",
+    "CANONICAL_BACKENDS",
     "CODEBASE_IMPLEMENTED_PAPERS",
     "CURATED_EDGE_CASE_PAPER",
     "CandidateScoreMetrics",
@@ -263,6 +278,8 @@ __all__ = [
     "PaperSpecification",
     "ParameterSpec",
     "PlaybookLesson",
+    "ProofObligationSet",
+    "ProverVerificationResult",
     "PythonSpecParameters",
     "REGISTERED_PAPER_EMITTERS",
     "RLVRGroup",
@@ -277,6 +294,7 @@ __all__ = [
     "SystemHardwareResources",
     "TraceEnv",
     "TraceReflector",
+    "VERIFICATION_PROFILES",
     "apply_deterministic_code_repairs",
     "assess_glm_for_panel",
     "assemble_verification_panel",
@@ -304,6 +322,7 @@ __all__ = [
     "create_random_policy",
     "derive_fusion_model_count",
     "derive_multi_token_indicators",
+    "detect_all_verifiers",
     "detect_dream_rsi_backend",
     "detect_lean_executables",
     "detect_live_hardware",
@@ -326,6 +345,7 @@ __all__ = [
     "extract_grounded_breakouts",
     "extract_paper_specification",
     "extract_paper_specification_with_llm",
+    "extract_proof_obligations",
     "extract_python_code_from_response",
     "extract_python_spec_parameters",
     "extract_text_from_document_path",
@@ -352,10 +372,12 @@ __all__ = [
     "probe_free_disk_gb",
     "probe_ollama_models",
     "propose_candidate_strategy",
+    "provision_verifiers",
     "pull_ollama_model_streaming",
     "rank_verification_report",
     "render_traceability_markdown",
     "resolve_container_runner",
+    "resolve_requested_backends",
     "replace_evolve_block",
     "request_ollama_code_patch",
     "resolve_formal_papers_root",
@@ -371,11 +393,13 @@ __all__ = [
     "run_heldout_evaluation",
     "run_langgraph_research_swarm",
     "run_model_panel_verification",
+    "run_multi_ecosystem_verification",
     "run_mypy_type_checker",
     "run_property_based_fuzzing",
     "run_static_code_linters",
     "safe_rmtree",
     "sanitize_model_tag",
+    "scan_prover_escape_hatches",
     "search_and_rank_articles",
     "search_breakout_papers",
     "select_dynamic_provision_targets",

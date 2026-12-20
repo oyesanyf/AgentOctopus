@@ -1,0 +1,22 @@
+[package]
+name = "arxiv-verifier-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency, #![forbid(unsafe_code)] Rust multi-prover formal verification engine across Lean 4, Rocq/MathComp, Isabelle/HOL+AFP, F*/Low*, Dafny, Verus, Kani, and Charon+Aeneas"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "arxiv_verifier_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arxiv-verifier-engine"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

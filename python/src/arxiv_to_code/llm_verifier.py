@@ -2120,6 +2120,7 @@ def evaluate_deterministic_hard_fail(
         or (not det_checks.get("fuzz_passed", True))
         or (not det_checks.get("pytest_passed", True))
         or (not det_checks.get("formal_papers_passed", True))
+        or (not det_checks.get("multi_prover_passed", True))
         or (not det_checks.get("zero_mock_single_token_indicators", False))
         or (not det_checks.get("constant_time_hmac_used", False))
         or (not det_checks.get("meet_semilattice_present", False))
@@ -2145,6 +2146,10 @@ def verify_generated_python_code(
     period_dir: Optional[Path | str] = None,
     check_remote_period: bool = False,
     precomputed_det_checks: Optional[Dict[str, Any]] = None,
+    verify_formal_backends: Optional[str | List[str]] = None,
+    formal_profile: Optional[str] = None,
+    formal_output_dir: Optional[Path] = None,
+    require_all_formal_backends: bool = False,
 ) -> CodeVerificationReport:
     """
     Verifies generated or evolved Python code using:
@@ -2192,6 +2197,37 @@ def verify_generated_python_code(
                     "category": "formal_verification",
                     "message": "Formal-Papers / Companion Lean 4 verification gate failed.",
                     "recommendation": "Inspect AST parameter coupling, source options, and Lean build output.",
+                }
+            )
+
+    # Layer 1c (Optional Multi-Ecosystem Formal Verification + Dafny/Lean Differential Oracles)
+    if verify_formal_backends is not None or formal_profile is not None:
+        from .multi_prover_orchestrator import run_multi_ecosystem_verification
+
+        mp_res = run_multi_ecosystem_verification(
+            source_code=source_code,
+            arxiv_id=clean_id,
+            extractions=extractions,
+            backends=verify_formal_backends,
+            profile=formal_profile or "fast",
+            output_dir=formal_output_dir,
+            formal_papers_dir=formal_papers_dir,
+            require_all_selected=require_all_formal_backends,
+        )
+        det_checks["multi_prover_verification"] = mp_res
+        det_checks["multi_prover_passed"] = bool(mp_res.get("passed"))
+        if not mp_res.get("passed"):
+            ce_preview = "; ".join((mp_res.get("cegar_counterexamples") or [])[:4])
+            det_checks["static_findings"].append(
+                {
+                    "severity": "HIGH",
+                    "category": "multi_prover_formal_verification",
+                    "message": (
+                        f"Multi-ecosystem formal verification failed "
+                        f"(failed={mp_res.get('failed_backends')}, status={mp_res.get('status')}). "
+                        f"{ce_preview}"
+                    ).strip(),
+                    "recommendation": "Satisfy 1-to-1 AST parameter bounds, DelegationScope.meet wildcard laws, and Dafny/Lean differential oracle invariants.",
                 }
             )
 

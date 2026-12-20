@@ -97,6 +97,50 @@ def validate_paper_with_formal_papers(
     return result
 
 
+def verify_paper_multi_prover(
+    paper: Dict[str, Any],
+    extractions: List[Dict[str, Any]],
+    *,
+    profile: str = "fast",
+    backends: Any = None,
+    require_all_selected: bool = False,
+    use_rust_engine: bool = False,
+    output_dir: Any = None,
+) -> Dict[str, Any]:
+    """
+    Runs the 8-ecosystem formal verification suite (Lean 4/CSLib/SciLean/PaperLib,
+    Rocq/MathComp, Isabelle/HOL+AFP, F*/Low*, Dafny+Z3, Verus, Kani, Charon+Aeneas)
+    on a Paper2Code defense synthesis for `AgentOctopus`.
+    """
+    _ensure_migrated_python_on_path()
+    try:
+        from arxiv_to_code.multi_prover_orchestrator import run_multi_ecosystem_verification
+        from arxiv_to_code.python_code_generator import synthesize_production_python_code
+        from arxiv_to_code.spec_extractor import extract_paper_specification
+        from arxiv_to_code.verifiers.rust_engine_bridge import detect_rust_verifier_engine
+    except Exception as exc:
+        return {"available": False, "passed": False, "reason": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+    fp_root = AGENT_OCTOPUS_ROOT / "vendor" / "formal-papers"
+    clean_id = str(paper.get("arxiv_id", "2608.15888")).split("v")[0].replace("arXiv:", "").strip()
+    spec = extract_paper_specification(paper, fetch_full_text=False)
+    py_bundle = synthesize_production_python_code(paper, extractions, spec=spec)
+    report = run_multi_ecosystem_verification(
+        source_code=py_bundle["production_python_code"],
+        arxiv_id=clean_id,
+        extractions=extractions,
+        spec=spec,
+        backends=backends,
+        profile=profile,
+        output_dir=Path(output_dir) if output_dir else None,
+        formal_papers_dir=fp_root if fp_root.is_dir() else None,
+        require_all_selected=require_all_selected,
+        use_rust_engine=use_rust_engine,
+    )
+    report["rust_verifier_engine"] = detect_rust_verifier_engine()
+    return report
+
+
 CANONICAL_MULTI_TOKEN_INDICATORS: Dict[str, str] = {
     "2608.15888": (
         "apc_scope_escalation | envelope_seal_tamper | composition_pairwise_exfil | "

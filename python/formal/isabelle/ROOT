@@ -1,0 +1,4 @@
+session ArxivSpec = HOL +
+  options [document = false]
+  theories
+    ArxivSpec

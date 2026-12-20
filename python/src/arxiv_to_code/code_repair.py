@@ -367,6 +367,16 @@ def build_defect_diagnostic_summary(report: CodeVerificationReport) -> Tuple[str
             f"RUNTIME_TESTS: Only {det.get('runtime_tests_passed')}/{det.get('runtime_tests_total')} invariants passed."
         )
 
+    mp_ver = det.get("multi_prover_verification")
+    if isinstance(mp_ver, dict) and not mp_ver.get("passed", True):
+        for ce in (mp_ver.get("cegar_counterexamples") or [])[:8]:
+            defects.append(f"FORMAL_CEGAR: {ce}")
+
+    fp_ver = det.get("formal_papers_verification")
+    if isinstance(fp_ver, dict) and not fp_ver.get("passed", True):
+        for ce in ((fp_ver.get("companion_spec") or {}).get("ast_coupling_errors") or [])[:4]:
+            defects.append(f"LEAN_COUPLING: {ce}")
+
     # Include Layer-2 LLM / Panel findings (especially CRITICAL/HIGH/MEDIUM)
     if report.llm_verified:
         for f in (report.llm_audit.get("findings") or [])[:8]:
@@ -571,8 +581,10 @@ def apply_deterministic_code_repairs(
         _try_apply(cand, "normalized_case_insensitive_indicator_scan")
 
     # Fix 6: Fix wildcard top-element meet-semilattice bug (`self.resources & narrower.resources`)
+    mp_ces = " ".join((det_checks.get("multi_prover_verification") or {}).get("cegar_counterexamples") or [])
     if (
         "semilattice_top_identity" in fuzz_props
+        or "dafny_oracle=" in mp_ces
         or (
             "class DelegationScope" in current
             and "self.resources & narrower.resources" in current
@@ -621,7 +633,22 @@ def apply_deterministic_code_repairs(
         if changed:
             _try_apply("".join(lines_list), "added_missing_return_type_annotations")
 
-    # Fix 8: Ensure `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` aren't accidentally duplicated or dropped
+    # Fix 8: Repair out-of-range coupled DEFAULT_ALPHA / DEFAULT_THRESHOLD_TAU flagged by formal CEGAR
+    if "alpha out of valid range" in mp_ces:
+        cand_alpha = re.sub(
+            r"(?m)^(\s*(?:DEFAULT_ALPHA|alpha)\s*(?::\s*float)?\s*=\s*)-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+            r"\g<1>0.01",
+            current,
+        )
+        _try_apply(cand_alpha, "repaired_out_of_range_coupled_alpha")
+    if "threshold_tau out of valid range" in mp_ces:
+        cand_tau = re.sub(
+            r"(?m)^(\s*(?:DEFAULT_THRESHOLD_TAU|threshold_tau)\s*(?::\s*float)?\s*=\s*)-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?",
+            r"\g<1>0.35",
+            current,
+        )
+        _try_apply(cand_tau, "repaired_out_of_range_coupled_threshold_tau")
+
     return current, fixes_applied
 
 

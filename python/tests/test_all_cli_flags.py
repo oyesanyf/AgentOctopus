@@ -226,7 +226,7 @@ def test_flag_09_audit_and_langgraph_and_status_and_list_tools(capsys) -> None:
     # --list-tools
     assert cli_main(["--list-tools"]) == 0
     out_tools = json.loads(capsys.readouterr().out)
-    assert out_tools["total_tools"] == 14
+    assert out_tools["total_tools"] == 16
     tool_names = {t["name"] for t in out_tools["tools"]}
     assert "verify_generated_python_code" in tool_names
     assert "optimize_code_with_dream_rsi_rl" in tool_names
@@ -234,6 +234,8 @@ def test_flag_09_audit_and_langgraph_and_status_and_list_tools(capsys) -> None:
     assert "autoresearch_paper_pipeline" in tool_names
     assert "run_nextgen_rl_rsi_optimization" in tool_names
     assert "export_rlvr_dapo_trajectories" in tool_names
+    assert "provision_formal_verifiers" in tool_names
+    assert "verify_code_multi_prover" in tool_names
 
 
 def test_flag_10_self_test_flag() -> None:

@@ -44,7 +44,7 @@ def test_cli_and_mcp_help_documentation(capsys) -> None:
     mcp_main(["--list-tools"])
     captured = capsys.readouterr().out
     catalog = json.loads(captured)
-    assert catalog["total_tools"] == 14
+    assert catalog["total_tools"] == 16
 
 
 def test_cli_flags_evolve_and_dynarot(tmp_path: Path) -> None:

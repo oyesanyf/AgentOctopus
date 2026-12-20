@@ -69,10 +69,15 @@ from .ollama_provisioner import (
     ensure_models_for_pipeline as _ensure_models_for_pipeline_impl,
 )
 from .panel_verifier import run_model_panel_verification as _run_model_panel_verification_impl
+from .multi_prover_orchestrator import run_multi_ecosystem_verification as _run_multi_ecosystem_verification_impl
 from .python_code_generator import synthesize_production_python_code
 from .sandbox_runner import ensure_exec_allowed
 from .spec_extractor import extract_paper_specification
 from .swarm import run_langgraph_research_swarm
+from .verifier_provisioner import (
+    detect_all_verifiers as _detect_all_verifiers_impl,
+    provision_verifiers as _provision_verifiers_impl,
+)
 
 # Ensure all logging goes strictly to stderr so MCP stdio JSON-RPC on stdout is never polluted
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -176,6 +181,7 @@ async def arxiv_to_code_status() -> str:
                 )
             ),
             "formal_papers_hub": FormalPapersHubIndex().inventory_summary(),
+            "formal_verifiers": _detect_all_verifiers_impl(),
         },
         indent=2,
     )
@@ -1191,20 +1197,112 @@ async def export_rlvr_dapo_trajectories(
         return json.dumps({"error": str(exc)}, indent=2)
 
 
+# =============================================================================
+# Tool 15: provision_formal_verifiers
+# =============================================================================
+
+@server.tool()
+async def provision_formal_verifiers(
+    backends: str = "all",
+    build_docker: bool = True,
+    install_afp: bool = True,
+    install_scilean: bool = True,
+    status_only: bool = False,
+) -> str:
+    """
+    Detect or non-interactively provision all 8 formal verification ecosystems
+    (Lean 4 + Lake + Mathlib/CSLib/SciLean/PaperLib, Rocq 9 + MathComp + Opam/Dune,
+    Isabelle/HOL + AFP, F* + Low*/HACL* + Z3, Dafny + Z3, Verus + Z3, Kani + CBMC,
+    and Charon + Aeneas -> Lean 4) strictly in user cache / local Docker images
+    without modifying Windows Registry or persistent PATH.
+    """
+    if status_only:
+        return json.dumps(_detect_all_verifiers_impl(), indent=2)
+    res = _provision_verifiers_impl(
+        backends=backends,
+        build_docker=bool(build_docker),
+        install_afp=bool(install_afp),
+        install_scilean=bool(install_scilean),
+    )
+    return json.dumps(res, indent=2)
+
+
+# =============================================================================
+# Tool 16: verify_code_multi_prover
+# =============================================================================
+
+@server.tool()
+async def verify_code_multi_prover(
+    arxiv_id: str = "2608.15888",
+    python_source_code: str = "",
+    rust_source_code: str = "",
+    profile: str = "fast",
+    backends: str = "",
+    require_all_selected: bool = False,
+    allow_unsandboxed: bool = False,
+    use_rust_engine: bool = False,
+    formal_papers_dir: str = "",
+) -> str:
+    """
+    Verify generated Python (and optional Rust) code across Lean 4 (Mathlib/CSLib/SciLean/PaperLib),
+    Rocq + MathComp + Dune + coqchk, Isabelle/HOL + AFP, F* + Low*, Dafny (+ translate py/rs
+    100-case differential equivalence oracle), Verus, Kani, and Charon + Aeneas -> Lean 4.
+    """
+    try:
+        clean_id = normalize_arxiv_id(arxiv_id) or "2608.15888"
+        paper = fetch_paper_by_id(clean_id) or {
+            "arxiv_id": clean_id,
+            "title": f"Custom Module ({clean_id})",
+            "summary": "",
+        }
+        extractions, _ = extract_grounded_breakouts(paper)
+        paper_spec = extract_paper_specification(paper, fetch_full_text=False)
+        if not python_source_code.strip():
+            bundle = synthesize_production_python_code(paper, extractions, spec=paper_spec)
+            python_source_code = bundle["production_python_code"]
+
+        container_runner = os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER", "").strip() or None
+        if allow_unsandboxed or container_runner:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                allow_unsandboxed=bool(allow_unsandboxed),
+                container_runner=container_runner,
+                operation="verify_code_multi_prover",
+            )
+
+        report = _run_multi_ecosystem_verification_impl(
+            source_code=python_source_code,
+            arxiv_id=clean_id,
+            spec=paper_spec,
+            extractions=extractions,
+            backends=backends.strip() or None,
+            profile=profile,
+            formal_papers_dir=formal_papers_dir.strip() or None,
+            rust_source_override=rust_source_code.strip() or None,
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=container_runner,
+            require_all_selected=bool(require_all_selected),
+            use_rust_engine=bool(use_rust_engine),
+        )
+        return json.dumps(report, indent=2)
+    except Exception as exc:
+        return json.dumps({"error": f"{type(exc).__name__}: {exc}", "passed": False}, indent=2)
+
+
 def build_mcp_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arxiv-to-code-mcp",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "ArXiv-to-Code Universal MCP Server (stdio JSON-RPC 2.0)\n"
-            "Exposes 14 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
+            "Exposes 16 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
             "grounding, Paper-to-Python code synthesis, ModelFusion DynaRot hardware-aware routing,\n"
             "combined ShinkaEvolve + OpenEvolve evolutionary search, Dream-RSI + Next-Gen RL/RSI\n"
             "(Experience-Handoff + R^2 Flow/RSIPO + DAPO/Dr.GRPO RLVR), LLM/Panel code verification,\n"
             "Lean 4 / google-deepmind/formal-papers validation, and autonomous paper pipeline ratchet."
         ),
         epilog=(
-            "Registered MCP Tools (14 Tools):\n"
+            "Registered MCP Tools (16 Tools):\n"
             "  1. arxiv_to_code_status              : Health, versions, active DynaRot tier & ranking weights\n"
             "  2. dynarot_hardware_route_and_install: Live free RAM/VRAM probe, Pareto knee-point & ollama pull\n"
             "  3. search_and_rank_arxiv_papers      : Search arXiv, 3-class LangExtract grounding & Python codegen\n"
@@ -1219,12 +1317,14 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
             " 12. autoresearch_paper_pipeline       : Local autonomous ratchet for grounding, ranking & synthesis policy\n"
             " 13. run_nextgen_rl_rsi_optimization   : Dream-RSI + Experience-Handoff + R^2 Flow/RSIPO + 6-policy 95% CI\n"
             " 14. export_rlvr_dapo_trajectories     : Export DAPO / Dr. GRPO RLVR dynamic-sampled trajectory dataset\n"
+            " 15. provision_formal_verifiers        : Detect/provision all 8 formal verification & solver ecosystems\n"
+            " 16. verify_code_multi_prover          : Multi-ecosystem formal proof + Dafny/Lean differential oracle gate\n"
         ),
     )
     parser.add_argument(
         "--list-tools",
         action="store_true",
-        help="Print JSON catalog of all 14 registered MCP tools and exit",
+        help="Print JSON catalog of all 16 registered MCP tools and exit",
     )
     parser.add_argument(
         "-V",
@@ -1255,12 +1355,14 @@ def main(argv: Optional[List[str]] = None) -> None:
             {"name": "autoresearch_paper_pipeline", "description": (autoresearch_paper_pipeline.__doc__ or "").strip()},
             {"name": "run_nextgen_rl_rsi_optimization", "description": (run_nextgen_rl_rsi_optimization.__doc__ or "").strip()},
             {"name": "export_rlvr_dapo_trajectories", "description": (export_rlvr_dapo_trajectories.__doc__ or "").strip()},
+            {"name": "provision_formal_verifiers", "description": (provision_formal_verifiers.__doc__ or "").strip()},
+            {"name": "verify_code_multi_prover", "description": (verify_code_multi_prover.__doc__ or "").strip()},
         ]
-        print(json.dumps({"server": "arxiv-to-code", "total_tools": 14, "tools": tools_catalog}, indent=2))
+        print(json.dumps({"server": "arxiv-to-code", "total_tools": 16, "tools": tools_catalog}, indent=2))
         return
 
     sys.stderr.write(
-        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI/NextGen RL + Panel + Lean Verifier + Autoresearch MCP Server on stdio (14 Tools Registered)...\n"
+        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI/NextGen RL + Panel + Multi-Prover Formal Verifier + Autoresearch MCP Server on stdio (16 Tools Registered)...\n"
     )
     sys.stderr.flush()
     server.run(transport="stdio")

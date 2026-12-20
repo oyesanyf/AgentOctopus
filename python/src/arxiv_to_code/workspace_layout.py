@@ -94,6 +94,7 @@ def write_organized_paper_artifacts(
     traceability_markdown: Optional[str] = None,
     dev_scorecard: Optional[Dict[str, Any]] = None,
     heldout_scorecard: Optional[Dict[str, Any]] = None,
+    multi_prover_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Writes all organized paper artifacts (`src/`, `eval/`, `evolved/`, `metadata.json`,
@@ -230,6 +231,12 @@ def write_organized_paper_artifacts(
         comp_root = (formal_papers_report.get("companion_spec") or {}).get("spec_root", "")
         if comp_root and Path(comp_root).is_dir():
             lean_spec_path_str = str(comp_root)
+
+    multi_prover_report_path_str = ""
+    if multi_prover_report is not None:
+        mp_json_path = paper_dir / "multi_prover_report.json"
+        mp_json_path.write_text(json.dumps(multi_prover_report, indent=2), encoding="utf-8")
+        multi_prover_report_path_str = str(mp_json_path)
 
     # 4. Save metadata.json
     metadata_payload = {
@@ -518,6 +525,11 @@ def write_organized_paper_artifacts(
         "lean_spec_dir": (
             f"{rel_folder}/lean_spec" if lean_spec_path_str else ""
         ),
+        "multi_prover_verified": bool(multi_prover_report.get("passed")) if multi_prover_report else False,
+        "multi_prover_backends": list(multi_prover_report.get("verified_backends", [])) if multi_prover_report else [],
+        "multi_prover_report": (
+            f"{rel_folder}/multi_prover_report.json" if multi_prover_report_path_str else ""
+        ),
         "updated_at": round(time.time(), 2),
     }
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -585,6 +597,7 @@ def write_organized_paper_artifacts(
         "repaired_module": repaired_module_path_str,
         "formal_papers_report": formal_papers_report_path_str,
         "lean_spec_dir": lean_spec_path_str,
+        "multi_prover_report": multi_prover_report_path_str,
         "spec_json": spec_path_str,
         "traceability_md": trace_path_str,
         "scorecards_json": scorecards_path_str,
