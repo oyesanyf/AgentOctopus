@@ -167,3 +167,24 @@ RUN set -eu; \
 WORKDIR /work
 ENTRYPOINT []
 CMD ["isabelle", "version"]
+
+# ---------------------------------------------------------------------------
+# Stage 5: Optional Experimental Rattle + AnTT (x86-64 Linux Bazel Sidecar)
+# Additive, strictly monotonic (tighten-only) research oracle. Never replaces
+# Rust/Verus/Lean4/Kani/Bend2 containment authority.
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04 AS rattle-experimental
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        build-essential \
+        python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /work/formal/rattle_containment
+
+WORKDIR /work
+COPY formal/rattle_containment /work/formal/rattle_containment
+CMD ["sh", "-c", "ls -la /work/formal/rattle_containment/antt /work/formal/rattle_containment/src"]

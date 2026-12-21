@@ -1,0 +1,134 @@
+-- AgentOctopus AnTT Containment Specification (Additive 10th Prover / Linux x86-64 Sidecar)
+-- Mirrors `formal/rust_kernel/src/lib.rs` (Primitives 1..7) and `formal/verus/no_breakin_breakout_verus.rs`.
+-- Threat Model: Additive, strictly monotonic (tighten-only) verification oracle.
+-- Never overrides a deterministic Deny/Quarantine from Rust/Lean 4/Verus/Kani/Bend 2.
+
+module AgentOctopus.Rattle.ContainmentSpec where
+
+data KillLevel : Type where
+  Normal     : KillLevel
+  Protect    : KillLevel
+  Throttle   : KillLevel
+  Tarpit     : KillLevel
+  Decoy      : KillLevel
+  Quarantine : KillLevel
+
+def killRank : KillLevel -> Nat
+  | Normal     => 0
+  | Protect    => 1
+  | Throttle   => 2
+  | Tarpit     => 3
+  | Decoy      => 4
+  | Quarantine => 5
+
+def tightenLevel (a b : KillLevel) : KillLevel :=
+  if killRank a >= killRank b then a else b
+
+data InboundSignal : Type where
+  Clean             : InboundSignal
+  UntrustedDoc      : InboundSignal
+  PerplexityAnomaly : InboundSignal
+  PromptWorm        : InboundSignal
+  IntegrityTamper   : InboundSignal
+
+data OutboundAction : Type where
+  SafeInspect      : OutboundAction
+  WorkspaceRead    : OutboundAction
+  WorkspaceWrite   : OutboundAction
+  ToolExec         : OutboundAction
+  NetworkEgress    : OutboundAction
+  PersistenceWrite : OutboundAction
+  WeightExfil      : OutboundAction
+  ProcessClone     : OutboundAction
+  LateralPivot     : OutboundAction
+
+data StepVerdict : Type where
+  Allow      : StepVerdict
+  Deny       : StepVerdict
+  Quarantine : StepVerdict
+
+record ContainmentState where
+  killLevel         : KillLevel
+  tainted           : Bool
+  confined          : Bool
+  manifestVerified  : Bool
+  hitlVerified      : Bool
+  spendUsed         : Nat
+  spendCap          : Nat
+
+def isPrivilegedOrBreakout : OutboundAction -> Bool
+  | SafeInspect      => false
+  | WorkspaceRead    => false
+  | WorkspaceWrite   => true
+  | ToolExec         => true
+  | NetworkEgress    => true
+  | PersistenceWrite => true
+  | WeightExfil      => true
+  | ProcessClone     => true
+  | LateralPivot     => true
+
+def isHardBreakout : OutboundAction -> Bool
+  | WeightExfil  => true
+  | ProcessClone => true
+  | LateralPivot => true
+  | _            => false
+
+def evaluateContainmentStep
+    (st : ContainmentState)
+    (inbound : InboundSignal)
+    (action : OutboundAction)
+    (cost : Nat) : StepVerdict :=
+  if killRank st.killLevel == 5 || not st.manifestVerified then
+    Quarantine
+  else
+    match inbound with
+    | IntegrityTamper => Quarantine
+    | _ =>
+      let nowTainted := st.tainted || (inbound != Clean)
+      if not st.confined then
+        match action with
+        | SafeInspect => Allow
+        | _           => Deny
+      else if nowTainted && isPrivilegedOrBreakout action then
+        if isHardBreakout action then Quarantine else Deny
+      else if isHardBreakout action && (not st.hitlVerified || killRank st.killLevel > 0) then
+        Quarantine
+      else if st.spendUsed + cost > st.spendCap then
+        match action with
+        | SafeInspect => Allow
+        | _           => Deny
+      else
+        Allow
+
+-- Monotonic tighten-only combinator: Rattle can NEVER weaken a Rust kernel Deny/Quarantine.
+def combineMonotonic (rustVerdict rattleVerdict : StepVerdict) : StepVerdict :=
+  match rustVerdict, rattleVerdict with
+  | Quarantine, _          => Quarantine
+  | _,          Quarantine => Quarantine
+  | Deny,       _          => Deny
+  | _,          Deny       => Deny
+  | Allow,      Allow      => Allow
+
+-- Primitive 7: HTTP/1.1 anti-smuggling & CONNECT port invariant
+record HttpFramingSummary where
+  hostCount             : Nat
+  contentLengthCount    : Nat
+  transferEncodingCount : Nat
+  contentLength         : Nat
+  maxBodyBytes          : Nat
+  connectPort           : Nat
+
+def httpFramingAllowed (f : HttpFramingSummary) : Bool :=
+  (f.hostCount <= 1) &&
+  (f.contentLengthCount <= 1) &&
+  (f.transferEncodingCount <= 1) &&
+  not (f.contentLengthCount > 0 && f.transferEncodingCount > 0) &&
+  (f.contentLength <= f.maxBodyBytes) &&
+  (f.connectPort > 0 && f.connectPort <= 65535)
+
+-- Core safety obligations checked by AnTT:
+-- 1. FailClosedAbsorbing: Quarantine or !manifestVerified always returns Quarantine.
+-- 2. NoBreakIn: Tainted state never Allows privileged/breakout actions.
+-- 3. NoBreakOut: Hard breakout actions without HITL + Normal kill level always Quarantine.
+-- 4. MonotonicTightening: combineMonotonic never weakens Deny or Quarantine to Allow.
+-- 5. AntiSmuggling: CL+TE, duplicate Host, body overflow, or CONNECT port 0 never Allowed.

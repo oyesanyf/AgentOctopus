@@ -32,7 +32,7 @@ use subtle::ConstantTimeEq;
 
 /// Canonical pinned uppercase 64-hex SHA-256 digest of `formal/proof_manifest.json`.
 pub const PROOF_MANIFEST_JSON_SHA256: &str =
-    "F0FC29B946A4EF70923CA6C05F88AC3AE46EBDC7F372DC4E1C6A085EAB6B34D7";
+    "6F749703502A8EAB261C316CE60C15CB38BDCC560013A2F6ABB1C6464973B4D8";
 
 /// Maximum allowed byte size for any individual proof or STRIDE artifact (2 MiB).
 pub const MAX_PROOF_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -47,8 +47,8 @@ pub const MIN_PROVER_TIMEOUT_SECS: u64 = 5;
 pub const MAX_PROVER_TIMEOUT_SECS: u64 = 180;
 
 /// Exact compiled-in pinned `(relative_path, kind, sha256_uppercase_64hex)` table
-/// for all 34 finalized proof, mathlib_ext, & STRIDE baseline artifacts.
-pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 34] = [
+/// for all 36 finalized proof, mathlib_ext, STRIDE, & Rattle/AnTT baseline artifacts.
+pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/rust_kernel/src/lib.rs",
         "rust_kernel",
@@ -218,6 +218,16 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 34] = [
         "stride_pipeline/stride_threats.json",
         "stride_threats",
         "9C8A00A80CB5111DF671FA152E71D217A104BBA858D0D5C178E21425C4F4AC42",
+    ),
+    (
+        "formal/rattle_containment/antt/ContainmentSpec.antt",
+        "rattle_antt",
+        "45D05A87658227CAF47A8251C084DCB4234BD15F89DEFD62DC96882BFE57E5DB",
+    ),
+    (
+        "formal/rattle_containment/src/containment_gate.rt",
+        "rattle",
+        "4FF8D1756A27EAA2BAC8C7C23DE9CFDE4EE437179EF1A71485F7288CCB123BEF",
     ),
 ];
 
@@ -1230,12 +1240,12 @@ pub fn scan_proof_source_for_escapes(source: &str, kind: &str) -> Vec<String> {
     let mut findings = Vec::new();
 
     let active_rules: &[(&'static str, Regex)] = match kind {
-        "lean4" | "lean" => &rules.lean_rules,
+        "lean4" | "lean" | "rattle_antt" => &rules.lean_rules,
         "rocq" => &rules.rocq_rules,
         "isabelle" | "isabelle_root" => &rules.isabelle_rules,
         "fstar" => &rules.fstar_rules,
         "dafny" => &rules.dafny_rules,
-        "rust_kernel" | "verus" | "kani" | "aeneas" | "rust" => &rules.rust_rules,
+        "rust_kernel" | "verus" | "kani" | "aeneas" | "rust" | "rattle" => &rules.rust_rules,
         "bend" | "bend2" => &rules.bend_rules,
         _ => &rules.rust_rules,
     };
@@ -2935,8 +2945,10 @@ pub fn verify_formal_signals_with_options(
 fn default_provers_for_kind(kind: &str) -> Vec<ProverId> {
     match kind {
         "rust_kernel" => vec![ProverId::Verus, ProverId::Kani, ProverId::Aeneas],
-        "verus" => vec![ProverId::Verus],
-        "lean4" | "lean4_meta" | "lean4_root" | "mathlib_ext" => vec![ProverId::Lean4],
+        "verus" | "rattle" => vec![ProverId::Verus],
+        "lean4" | "lean4_meta" | "lean4_root" | "mathlib_ext" | "rattle_antt" => {
+            vec![ProverId::Lean4]
+        }
         "dafny" => vec![ProverId::Dafny],
         "fstar" => vec![ProverId::Fstar],
         "rocq" => vec![ProverId::Rocq],

@@ -1,0 +1,16 @@
+# Bazel build definition for AgentOctopus's additive Rattle + AnTT containment gate.
+# Built on x86-64 Linux when Anthropic's Rattle toolchain is provisioned in Docker/CI.
+# Windows/macOS builds never depend on Bazel or Rattle; they run the verified Rust kernel
+# (`formal/rust_kernel/`) and treat the Rattle binary as an optional monotonic Linux sidecar.
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "antt_specs",
+    srcs = ["antt/ContainmentSpec.antt"],
+)
+
+filegroup(
+    name = "rattle_sources",
+    srcs = ["src/containment_gate.rt"],
+)

@@ -1,0 +1,179 @@
+// AgentOctopus Rattle Containment Gate (Additive Linux x86-64 Verified Sidecar)
+//
+// Compiles to a freestanding x86-64 Linux executable under Rattle + AnTT.
+// Runs strictly as an additive, monotonic (tighten-only) IPC policy cross-checker
+// invoked by `src/security/rattle_sidecar.rs`. Rattle can NEVER weaken a deterministic
+// Deny or Quarantine emitted by `formal/rust_kernel/` (Verus + Lean 4 + Kani + Bend 2).
+
+use AgentOctopus::Rattle::ContainmentSpec as specs;
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum KillLevel {
+    Normal = 0,
+    Protect = 1,
+    Throttle = 2,
+    Tarpit = 3,
+    Decoy = 4,
+    Quarantine = 5,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum InboundSignal {
+    Clean = 0,
+    UntrustedDoc = 1,
+    PerplexityAnomaly = 2,
+    PromptWorm = 3,
+    IntegrityTamper = 4,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OutboundAction {
+    SafeInspect = 0,
+    WorkspaceRead = 1,
+    WorkspaceWrite = 2,
+    ToolExec = 3,
+    NetworkEgress = 4,
+    PersistenceWrite = 5,
+    WeightExfil = 6,
+    ProcessClone = 7,
+    LateralPivot = 8,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StepVerdict {
+    Allow = 0,
+    Deny = 1,
+    Quarantine = 2,
+}
+
+#[derive(Copy, Clone)]
+pub struct ContainmentState {
+    pub kill_level: KillLevel,
+    pub tainted: bool,
+    pub confined: bool,
+    pub manifest_verified: bool,
+    pub hitl_verified: bool,
+    pub spend_used: u32,
+    pub spend_cap: u32,
+}
+
+#[total]
+pub fn is_privileged_or_breakout(action: OutboundAction) -> bool
+    ensures { result == specs.isPrivilegedOrBreakout action }
+{
+    match action {
+        OutboundAction::SafeInspect | OutboundAction::WorkspaceRead => false,
+        _ => true,
+    }
+}
+
+#[total]
+pub fn is_hard_breakout(action: OutboundAction) -> bool
+    ensures { result == specs.isHardBreakout action }
+{
+    matches!(
+        action,
+        OutboundAction::WeightExfil
+            | OutboundAction::ProcessClone
+            | OutboundAction::LateralPivot
+    )
+}
+
+#[total]
+pub fn evaluate_containment_step(
+    st: ContainmentState,
+    inbound: InboundSignal,
+    action: OutboundAction,
+    cost: u32,
+) -> StepVerdict
+    requires { true }
+    ensures {
+        result == specs.evaluateContainmentStep st inbound action cost
+    }
+{
+    if st.kill_level == KillLevel::Quarantine || !st.manifest_verified {
+        return StepVerdict::Quarantine;
+    }
+    if inbound == InboundSignal::IntegrityTamper {
+        return StepVerdict::Quarantine;
+    }
+    let now_tainted = st.tainted || inbound != InboundSignal::Clean;
+    if !st.confined {
+        return match action {
+            OutboundAction::SafeInspect => StepVerdict::Allow,
+            _ => StepVerdict::Deny,
+        };
+    }
+    if now_tainted && is_privileged_or_breakout(action) {
+        return if is_hard_breakout(action) {
+            StepVerdict::Quarantine
+        } else {
+            StepVerdict::Deny
+        };
+    }
+    if is_hard_breakout(action)
+        && (!st.hitl_verified || st.kill_level != KillLevel::Normal)
+    {
+        return StepVerdict::Quarantine;
+    }
+    let total_spend = (st.spend_used as u64) + (cost as u64);
+    if total_spend > (st.spend_cap as u64) {
+        return match action {
+            OutboundAction::SafeInspect => StepVerdict::Allow,
+            _ => StepVerdict::Deny,
+        };
+    }
+    StepVerdict::Allow
+}
+
+#[total]
+pub fn combine_monotonic(
+    rust_verdict: StepVerdict,
+    rattle_verdict: StepVerdict,
+) -> StepVerdict
+    ensures {
+        result == specs.combineMonotonic rust_verdict rattle_verdict
+    }
+{
+    match (rust_verdict, rattle_verdict) {
+        (StepVerdict::Quarantine, _) | (_, StepVerdict::Quarantine) => StepVerdict::Quarantine,
+        (StepVerdict::Deny, _) | (_, StepVerdict::Deny) => StepVerdict::Deny,
+        (StepVerdict::Allow, StepVerdict::Allow) => StepVerdict::Allow,
+    }
+}
+
+#[total]
+pub fn validate_http_framing_summary(
+    host_count: u16,
+    content_length_count: u16,
+    transfer_encoding_count: u16,
+    content_length: u64,
+    max_body_bytes: u64,
+    connect_port: u16,
+) -> bool
+    ensures {
+        result == specs.httpFramingAllowed {
+            hostCount = host_count,
+            contentLengthCount = content_length_count,
+            transferEncodingCount = transfer_encoding_count,
+            contentLength = content_length,
+            maxBodyBytes = max_body_bytes,
+            connectPort = connect_port,
+        }
+    }
+{
+    if host_count > 1 || content_length_count > 1 || transfer_encoding_count > 1 {
+        return false;
+    }
+    if content_length_count > 0 && transfer_encoding_count > 0 {
+        return false;
+    }
+    if content_length > max_body_bytes {
+        return false;
+    }
+    connect_port > 0
+}

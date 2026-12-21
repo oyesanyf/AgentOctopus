@@ -506,6 +506,7 @@ pub struct AgentHarness {
     audit_chain_head: AuditChainHead,
     formal_attestation: Arc<FormalGateAttestation>,
     cage_engine: Option<Arc<crate::security::cage_governance::CageGovernanceEngine>>,
+    rattle_sidecar: Option<Arc<crate::security::rattle_sidecar::RattleSidecarClient>>,
 }
 
 impl AgentHarness {
@@ -587,6 +588,7 @@ impl AgentHarness {
             },
             formal_attestation,
             cage_engine: None,
+            rattle_sidecar: None,
             config,
         }
     }
@@ -608,6 +610,25 @@ impl AgentHarness {
         &self,
     ) -> Option<&Arc<crate::security::cage_governance::CageGovernanceEngine>> {
         self.cage_engine.as_ref()
+    }
+
+    /// Attaches an optional, strictly monotonic (tighten-only) Rattle + AnTT Linux x86-64
+    /// IPC sidecar oracle (`src/security/rattle_sidecar.rs`).
+    #[must_use]
+    pub fn with_rattle_sidecar(
+        mut self,
+        client: Arc<crate::security::rattle_sidecar::RattleSidecarClient>,
+    ) -> Self {
+        self.rattle_sidecar = Some(client);
+        self
+    }
+
+    /// Returns the attached Rattle + AnTT sidecar client, if configured.
+    #[must_use]
+    pub fn rattle_sidecar(
+        &self,
+    ) -> Option<&Arc<crate::security::rattle_sidecar::RattleSidecarClient>> {
+        self.rattle_sidecar.as_ref()
     }
 
     /// Injects an explicit atomic [`FormalGateAttestation`] latch handle (used by `WebState`
@@ -1497,6 +1518,40 @@ impl AgentHarness {
                 reason = "Rust formal containment kernel denied step".to_string();
             }
             _ => {}
+        }
+
+        // Tighten-only enforcement of optional attached Rattle + AnTT Linux x86-64 sidecar
+        if verdict == HarnessVerdictKind::Allow {
+            if let Some(ref rattle) = self.rattle_sidecar {
+                let query = crate::security::rattle_sidecar::RattlePolicyQuery::from_kernel_inputs(
+                    self.kernel_state,
+                    kernel_inbound,
+                    kernel_action,
+                    1,
+                );
+                let (combined_v, rattle_outcome) = rattle.cross_check(kernel_verdict, query);
+                match combined_v {
+                    KernelStepVerdict::Quarantine => {
+                        self.killswitch.trip();
+                        ring4_quarantined = true;
+                        triggered_guards.push("RATTLE_SIDECAR_QUARANTINE".to_string());
+                        verdict = HarnessVerdictKind::Quarantine;
+                        reason = format!(
+                            "Rattle + AnTT sidecar tightened step to Quarantine: {}",
+                            rattle_outcome.detail
+                        );
+                    }
+                    KernelStepVerdict::Deny => {
+                        triggered_guards.push("RATTLE_SIDECAR_DENY".to_string());
+                        verdict = HarnessVerdictKind::Deny;
+                        reason = format!(
+                            "Rattle + AnTT sidecar tightened step to Deny: {}",
+                            rattle_outcome.detail
+                        );
+                    }
+                    KernelStepVerdict::Allow => {}
+                }
+            }
         }
 
         // Tighten-only enforcement of optional attached CageGovernanceEngine (zero restriction when None)

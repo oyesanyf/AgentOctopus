@@ -55,6 +55,7 @@ pub mod openshell;
 pub mod oss_fuzz_arm;
 pub mod osv_scanner_arm;
 pub mod rasp;
+pub mod rattle_sidecar;
 pub mod research_arms;
 pub mod rl_defense;
 pub mod safeagents_client;

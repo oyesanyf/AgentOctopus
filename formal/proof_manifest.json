@@ -323,6 +323,24 @@
                         "kind":  "stride_threats",
                         "max_bytes":  2097152,
                         "sha256":  "9C8A00A80CB5111DF671FA152E71D217A104BBA858D0D5C178E21425C4F4AC42"
+                    },
+                    {
+                        "path":  "formal/rattle_containment/antt/ContainmentSpec.antt",
+                        "provers":  [
+                                        "lean4"
+                                    ],
+                        "kind":  "rattle_antt",
+                        "max_bytes":  2097152,
+                        "sha256":  "45D05A87658227CAF47A8251C084DCB4234BD15F89DEFD62DC96882BFE57E5DB"
+                    },
+                    {
+                        "path":  "formal/rattle_containment/src/containment_gate.rt",
+                        "provers":  [
+                                        "verus"
+                                    ],
+                        "kind":  "rattle",
+                        "max_bytes":  2097152,
+                        "sha256":  "4FF8D1756A27EAA2BAC8C7C23DE9CFDE4EE437179EF1A71485F7288CCB123BEF"
                     }
                 ]
 }
