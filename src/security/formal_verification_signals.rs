@@ -32,7 +32,7 @@ use subtle::ConstantTimeEq;
 
 /// Canonical pinned uppercase 64-hex SHA-256 digest of `formal/proof_manifest.json`.
 pub const PROOF_MANIFEST_JSON_SHA256: &str =
-    "8070339FB25B271D62FA950CD6F66EA5AB47C6311956315285DEADD913C319E4";
+    "F0FC29B946A4EF70923CA6C05F88AC3AE46EBDC7F372DC4E1C6A085EAB6B34D7";
 
 /// Maximum allowed byte size for any individual proof or STRIDE artifact (2 MiB).
 pub const MAX_PROOF_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -52,12 +52,12 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 34] = [
     (
         "formal/rust_kernel/src/lib.rs",
         "rust_kernel",
-        "A17D49863EC24D970637D832E727E8D182A3DC015871D8150977843F1369D540",
+        "9F48A121A5E73C9D884CEB9923AEDD187B82D5627B513D72B4EDFFD851674B75",
     ),
     (
         "formal/verus/no_breakin_breakout_verus.rs",
         "verus",
-        "09E60EC20617CBE5F4F16996C5D6F81D1849A18237CCE9345F2007C3EFFBEF4C",
+        "BEC7944BE6E4EE19DB5F956502DEDF646DE11B537B257B27DF9100AB8962A641",
     ),
     (
         "formal/AgentOctopusFormal.lean",
@@ -77,12 +77,12 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 34] = [
     (
         "formal/AgentOctopusFormal/AeneasContainment.lean",
         "lean4",
-        "77B31F27C1CDE0D05FD362971D8EBA6D70BA8E01F60DC4E0F91CA6B59875DCB4",
+        "10C3C5755541F5251B8EDEA697299710D8CCB5A8CBAECCE8FF442E25F149106A",
     ),
     (
         "formal/AgentOctopusFormal/AxiomAudit.lean",
         "lean4",
-        "4D2FC4724BA0EEB50D8F2E076F2FF8DABBC5A0EE96537C830E7942474CCB989E",
+        "670A2F03B122777F710954B8B6AF4CE8EFBD9708AAB1147490F28BB9B35239BF",
     ),
     (
         "formal/AgentOctopusFormal/CageNoDirectBind.lean",

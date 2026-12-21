@@ -142,6 +142,7 @@ import AgentOctopusFormal.NoBreakInNoBreakOutSignals
 #print axioms AgentOctopusFormal.AeneasContainment.validate_sandbox_path_blocks_escapes
 #print axioms AgentOctopusFormal.AeneasContainment.wasm_resource_caps_and_absorbing_trap
 #print axioms AgentOctopusFormal.AeneasContainment.audit_chain_monotonic_and_tamper_latching
+#print axioms AgentOctopusFormal.AeneasContainment.http_framing_anti_smuggling_and_connect_port
 
 -- Multi-Prover Verification Signal Soundness & Coupling (NoBreakInNoBreakOutSignals)
 #print axioms AgentOctopusFormal.NoBreakInNoBreakOutSignals.verified_clean_requires_all_provers_and_hashes

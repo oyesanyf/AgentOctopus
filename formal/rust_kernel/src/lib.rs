@@ -10,6 +10,9 @@
 //! 4. **Sandbox Path Confinement Validator** (traversal, UNC/device, NTFS ADS, credentials, write-deny)
 //! 5. **Wasmtime Fuel, Memory, Table, Output & Scratch-Write Cap Enforcer**
 //! 6. **Merkle Audit Chain Step Invariant** (monotonic sequence, non-zero linkage, tamper latch)
+//! 7. **HTTP/1.1 Request-Framing, Anti-Smuggling & CONNECT-Authority Validator** (RFC 9110/9112
+//!    token/CTL hygiene, CL/TE smuggling rejection, duplicate `Host`/`Content-Length`/`Transfer-Encoding`
+//!    rejection, body cap, and non-zero CONNECT authority parsing)
 //!
 //! Models the canonical 4 safety invariants:
 //! 1. **NoBreakIn**: Untrusted or anomalous inbound signals latch `tainted` (and `IntegrityTamper`
@@ -2108,6 +2111,602 @@ pub const fn verify_and_advance_audit_chain(
     )
 }
 
+// ============================================================================
+// Primitive 7: HTTP/1.1 Request-Framing, Anti-Smuggling & CONNECT Validator
+// ============================================================================
+
+/// Returns `true` iff `b` is an RFC 9110 §5.6.2 `tchar` token character.
+#[must_use]
+pub const fn is_rfc9110_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'a'..=b'z'
+            | b'A'..=b'Z'
+    )
+}
+
+/// Returns `true` iff `bytes` contains any forbidden HTTP control character
+/// (`NUL`, `CR`, `LF`, `DEL`, or C0 control other than horizontal tab `0x09`).
+#[must_use]
+pub fn has_forbidden_http_ctl(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Deterministic verdict returned by [`validate_connect_authority_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectAuthorityVerdict {
+    Allow {
+        host_start: usize,
+        host_end: usize,
+        is_ipv6_bracketed: bool,
+        port: u16,
+    },
+    DenyEmpty,
+    DenyForbiddenByte,
+    DenyUnclosedIpv6Bracket,
+    DenyEmptyIpv6Host,
+    DenyInvalidIpv6Suffix,
+    DenyEmptyHost,
+    DenyInvalidPort,
+    DenyZeroPort,
+}
+
+impl ConnectAuthorityVerdict {
+    #[must_use]
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow { .. })
+    }
+}
+
+/// Parses a strict non-empty ASCII decimal `u16` port with no signs or whitespace.
+#[must_use]
+pub const fn parse_strict_port_u16(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() || bytes.len() > 5 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        acc = acc * 10 + (b - b'0') as u32;
+        if acc > 65535 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(acc as u16)
+}
+
+/// Validates an RFC 9110 `CONNECT` authority target (`host[:port]` or `[ipv6][:port]`)
+/// with zero tolerance for control characters, whitespace smuggling, userinfo (`@`),
+/// path/query/fragment/percent delimiters, empty IPv6 brackets, or port `0`.
+#[must_use]
+pub fn validate_connect_authority_bytes(target: &[u8]) -> ConnectAuthorityVerdict {
+    if target.is_empty() {
+        return ConnectAuthorityVerdict::DenyEmpty;
+    }
+    let mut i = 0;
+    while i < target.len() {
+        let b = target[i];
+        if b <= 0x20
+            || b == 0x7f
+            || b == b'@'
+            || b == b'/'
+            || b == b'\\'
+            || b == b'?'
+            || b == b'#'
+            || b == b'%'
+        {
+            return ConnectAuthorityVerdict::DenyForbiddenByte;
+        }
+        i += 1;
+    }
+
+    if target[0] == b'[' {
+        let mut close_pos = None;
+        let mut j = 1;
+        while j < target.len() {
+            if target[j] == b']' {
+                close_pos = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let Some(end_bracket) = close_pos else {
+            return ConnectAuthorityVerdict::DenyUnclosedIpv6Bracket;
+        };
+        if end_bracket <= 1 {
+            return ConnectAuthorityVerdict::DenyEmptyIpv6Host;
+        }
+        let tail_start = end_bracket + 1;
+        let port = if tail_start == target.len() {
+            443
+        } else if target[tail_start] == b':' {
+            let Some(p) = parse_strict_port_u16(&target[tail_start + 1..]) else {
+                return ConnectAuthorityVerdict::DenyInvalidPort;
+            };
+            if p == 0 {
+                return ConnectAuthorityVerdict::DenyZeroPort;
+            }
+            p
+        } else {
+            return ConnectAuthorityVerdict::DenyInvalidIpv6Suffix;
+        };
+        return ConnectAuthorityVerdict::Allow {
+            host_start: 0,
+            host_end: end_bracket + 1,
+            is_ipv6_bracketed: true,
+            port,
+        };
+    }
+
+    // Non-bracketed host or host:port
+    let mut colon_pos = None;
+    let mut k = 0;
+    while k < target.len() {
+        if target[k] == b':' {
+            if colon_pos.is_some() {
+                return ConnectAuthorityVerdict::DenyInvalidPort;
+            }
+            colon_pos = Some(k);
+        }
+        k += 1;
+    }
+
+    if let Some(cpos) = colon_pos {
+        if cpos == 0 {
+            return ConnectAuthorityVerdict::DenyEmptyHost;
+        }
+        let Some(p) = parse_strict_port_u16(&target[cpos + 1..]) else {
+            return ConnectAuthorityVerdict::DenyInvalidPort;
+        };
+        if p == 0 {
+            return ConnectAuthorityVerdict::DenyZeroPort;
+        }
+        ConnectAuthorityVerdict::Allow {
+            host_start: 0,
+            host_end: cpos,
+            is_ipv6_bracketed: false,
+            port: p,
+        }
+    } else {
+        ConnectAuthorityVerdict::Allow {
+            host_start: 0,
+            host_end: target.len(),
+            is_ipv6_bracketed: false,
+            port: 443,
+        }
+    }
+}
+
+/// Header classification for the verified HTTP/1.1 framing state machine.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpHeaderKind {
+    Other = 0,
+    Host = 1,
+    ContentLength = 2,
+    TransferEncoding = 3,
+}
+
+/// Deterministic verdict returned by [`finalize_http_framing`] and
+/// [`validate_http_request_head_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpFramingVerdict {
+    Allow {
+        content_length: usize,
+        has_host: bool,
+        has_transfer_encoding: bool,
+    },
+    DenyMissingRequestLine,
+    DenyForbiddenControlChar,
+    DenyInvalidMethod,
+    DenyInvalidTarget,
+    DenyInvalidVersion,
+    DenyMalformedHeaderLine,
+    DenyInvalidHeaderName,
+    DenyDuplicateHost,
+    DenyDuplicateContentLength,
+    DenyInvalidContentLength,
+    DenyBodyTooLarge,
+    DenyDuplicateTransferEncoding,
+    DenyConflictingTransferEncodingAndContentLength,
+}
+
+impl HttpFramingVerdict {
+    #[must_use]
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow { .. })
+    }
+}
+
+/// Monotonic fail-closed HTTP/1.1 header framing state machine (1-to-1 with Verus & Lean 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HttpFramingState {
+    pub host_count: u16,
+    pub content_length_count: u16,
+    pub transfer_encoding_count: u16,
+    pub content_length: usize,
+    pub rejected_reason: Option<HttpFramingVerdict>,
+}
+
+impl HttpFramingState {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            host_count: 0,
+            content_length_count: 0,
+            transfer_encoding_count: 0,
+            content_length: 0,
+            rejected_reason: None,
+        }
+    }
+}
+
+impl Default for HttpFramingState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Advances [`HttpFramingState`] by one parsed header. Once `rejected_reason` is `Some(_)`,
+/// the rejection is absorbing and no subsequent header can clear it.
+#[must_use]
+pub const fn step_http_framing_header(
+    state: HttpFramingState,
+    kind: HttpHeaderKind,
+    parsed_content_length: Option<usize>,
+    max_body_bytes: usize,
+) -> HttpFramingState {
+    if state.rejected_reason.is_some() {
+        return state;
+    }
+    match kind {
+        HttpHeaderKind::Other => state,
+        HttpHeaderKind::Host => {
+            let next_count = state.host_count.saturating_add(1);
+            let rejected_reason = if next_count > 1 {
+                Some(HttpFramingVerdict::DenyDuplicateHost)
+            } else {
+                None
+            };
+            HttpFramingState {
+                host_count: next_count,
+                rejected_reason,
+                ..state
+            }
+        }
+        HttpHeaderKind::ContentLength => {
+            let next_count = state.content_length_count.saturating_add(1);
+            if next_count > 1 {
+                return HttpFramingState {
+                    content_length_count: next_count,
+                    rejected_reason: Some(HttpFramingVerdict::DenyDuplicateContentLength),
+                    ..state
+                };
+            }
+            if state.transfer_encoding_count > 0 {
+                return HttpFramingState {
+                    content_length_count: next_count,
+                    rejected_reason: Some(
+                        HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength,
+                    ),
+                    ..state
+                };
+            }
+            let Some(cl) = parsed_content_length else {
+                return HttpFramingState {
+                    content_length_count: next_count,
+                    rejected_reason: Some(HttpFramingVerdict::DenyInvalidContentLength),
+                    ..state
+                };
+            };
+            if cl > max_body_bytes {
+                return HttpFramingState {
+                    content_length_count: next_count,
+                    content_length: cl,
+                    rejected_reason: Some(HttpFramingVerdict::DenyBodyTooLarge),
+                    ..state
+                };
+            }
+            HttpFramingState {
+                content_length_count: next_count,
+                content_length: cl,
+                rejected_reason: None,
+                ..state
+            }
+        }
+        HttpHeaderKind::TransferEncoding => {
+            let next_count = state.transfer_encoding_count.saturating_add(1);
+            if next_count > 1 {
+                return HttpFramingState {
+                    transfer_encoding_count: next_count,
+                    rejected_reason: Some(HttpFramingVerdict::DenyDuplicateTransferEncoding),
+                    ..state
+                };
+            }
+            if state.content_length_count > 0 {
+                return HttpFramingState {
+                    transfer_encoding_count: next_count,
+                    rejected_reason: Some(
+                        HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength,
+                    ),
+                    ..state
+                };
+            }
+            HttpFramingState {
+                transfer_encoding_count: next_count,
+                rejected_reason: None,
+                ..state
+            }
+        }
+    }
+}
+
+/// Finalizes [`HttpFramingState`] into a fail-closed [`HttpFramingVerdict`].
+#[must_use]
+pub const fn finalize_http_framing(
+    state: HttpFramingState,
+    max_body_bytes: usize,
+) -> HttpFramingVerdict {
+    if let Some(reason) = state.rejected_reason {
+        return reason;
+    }
+    if state.host_count > 1 {
+        return HttpFramingVerdict::DenyDuplicateHost;
+    }
+    if state.content_length_count > 1 {
+        return HttpFramingVerdict::DenyDuplicateContentLength;
+    }
+    if state.transfer_encoding_count > 1 {
+        return HttpFramingVerdict::DenyDuplicateTransferEncoding;
+    }
+    if state.transfer_encoding_count > 0 && state.content_length_count > 0 {
+        return HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength;
+    }
+    if state.content_length > max_body_bytes {
+        return HttpFramingVerdict::DenyBodyTooLarge;
+    }
+    HttpFramingVerdict::Allow {
+        content_length: state.content_length,
+        has_host: state.host_count == 1,
+        has_transfer_encoding: state.transfer_encoding_count == 1,
+    }
+}
+
+#[must_use]
+fn eq_ignore_ascii_case_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[must_use]
+fn trim_ascii_ows(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first == b' ' || first == b'\t' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last == b' ' || last == b'\t' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[must_use]
+fn parse_strict_usize_decimal(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+        i += 1;
+    }
+    Some(acc)
+}
+
+#[must_use]
+fn is_valid_http_version(bytes: &[u8]) -> bool {
+    bytes == b"HTTP/1.1" || bytes == b"HTTP/1.0"
+}
+
+/// Validates a complete CRLF-delimited HTTP/1.1 request head (`&buf[..header_end]`)
+/// in `#![no_std]` with zero heap allocation, enforcing RFC 9110/9112 token hygiene,
+/// single-`Host`, anti-CL/TE smuggling, and `max_body_bytes` caps.
+#[must_use]
+pub fn validate_http_request_head_bytes(head: &[u8], max_body_bytes: usize) -> HttpFramingVerdict {
+    if head.is_empty() {
+        return HttpFramingVerdict::DenyMissingRequestLine;
+    }
+
+    // Locate first CRLF (or treat entire head as request line if no headers).
+    let mut first_end = head.len();
+    let mut idx = 0;
+    while idx + 1 < head.len() {
+        if head[idx] == b'\r' && head[idx + 1] == b'\n' {
+            first_end = idx;
+            break;
+        }
+        idx += 1;
+    }
+    let req_line = &head[..first_end];
+    if req_line.is_empty() {
+        return HttpFramingVerdict::DenyMissingRequestLine;
+    }
+    if has_forbidden_http_ctl(req_line) {
+        return HttpFramingVerdict::DenyForbiddenControlChar;
+    }
+
+    // Parse request line: METHOD SP TARGET [SP VERSION] (no extra tokens)
+    let mut sp1 = None;
+    let mut sp2 = None;
+    let mut i = 0;
+    while i < req_line.len() {
+        if req_line[i] == b' ' {
+            if sp1.is_none() {
+                sp1 = Some(i);
+            } else if sp2.is_none() {
+                sp2 = Some(i);
+            } else {
+                return HttpFramingVerdict::DenyInvalidVersion;
+            }
+        }
+        i += 1;
+    }
+    let Some(m_end) = sp1 else {
+        return HttpFramingVerdict::DenyInvalidTarget;
+    };
+    let method = &req_line[..m_end];
+    if method.is_empty() {
+        return HttpFramingVerdict::DenyInvalidMethod;
+    }
+    let mut mi = 0;
+    while mi < method.len() {
+        if !is_rfc9110_tchar(method[mi]) {
+            return HttpFramingVerdict::DenyInvalidMethod;
+        }
+        mi += 1;
+    }
+
+    let (target, version_opt) = match sp2 {
+        Some(t_end) => (&req_line[m_end + 1..t_end], Some(&req_line[t_end + 1..])),
+        None => (&req_line[m_end + 1..], None),
+    };
+    if target.is_empty() || has_forbidden_http_ctl(target) {
+        return HttpFramingVerdict::DenyInvalidTarget;
+    }
+    if let Some(ver) = version_opt {
+        if !is_valid_http_version(ver) {
+            return HttpFramingVerdict::DenyInvalidVersion;
+        }
+    }
+
+    let mut state = HttpFramingState::new();
+    let mut cursor = if first_end + 2 <= head.len() {
+        first_end + 2
+    } else {
+        head.len()
+    };
+
+    while cursor < head.len() {
+        let mut line_end = head.len();
+        let mut j = cursor;
+        while j + 1 < head.len() {
+            if head[j] == b'\r' && head[j + 1] == b'\n' {
+                line_end = j;
+                break;
+            }
+            j += 1;
+        }
+        let line = &head[cursor..line_end];
+        cursor = if line_end + 2 <= head.len() {
+            line_end + 2
+        } else {
+            head.len()
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if has_forbidden_http_ctl(line) {
+            return HttpFramingVerdict::DenyForbiddenControlChar;
+        }
+        let mut colon = None;
+        let mut k = 0;
+        while k < line.len() {
+            if line[k] == b':' {
+                colon = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        let Some(cpos) = colon else {
+            return HttpFramingVerdict::DenyMalformedHeaderLine;
+        };
+        let name = &line[..cpos];
+        if name.is_empty() {
+            return HttpFramingVerdict::DenyInvalidHeaderName;
+        }
+        let mut ni = 0;
+        while ni < name.len() {
+            if !is_rfc9110_tchar(name[ni]) {
+                return HttpFramingVerdict::DenyInvalidHeaderName;
+            }
+            ni += 1;
+        }
+        let val = trim_ascii_ows(&line[cpos + 1..]);
+        if has_forbidden_http_ctl(val) {
+            return HttpFramingVerdict::DenyForbiddenControlChar;
+        }
+
+        let (kind, parsed_cl) = if eq_ignore_ascii_case_bytes(name, b"host") {
+            (HttpHeaderKind::Host, None)
+        } else if eq_ignore_ascii_case_bytes(name, b"content-length") {
+            (
+                HttpHeaderKind::ContentLength,
+                parse_strict_usize_decimal(val),
+            )
+        } else if eq_ignore_ascii_case_bytes(name, b"transfer-encoding") {
+            (HttpHeaderKind::TransferEncoding, None)
+        } else {
+            (HttpHeaderKind::Other, None)
+        };
+
+        state = step_http_framing_header(state, kind, parsed_cl, max_body_bytes);
+        if let Some(reason) = state.rejected_reason {
+            return reason;
+        }
+    }
+
+    finalize_http_framing(state, max_body_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2804,6 +3403,93 @@ mod tests {
         assert_eq!(v_abs, AuditChainVerdict::DenyCompromised);
         assert!(still_bad.compromised);
     }
+
+    #[test]
+    fn primitive7_http_framing_blocks_smuggling_and_allows_benign() {
+        let benign = b"POST /v1/chat HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 42\r\nX-Trace-Id: abc_123";
+        assert_eq!(
+            validate_http_request_head_bytes(benign, 1024),
+            HttpFramingVerdict::Allow {
+                content_length: 42,
+                has_host: true,
+                has_transfer_encoding: false,
+            }
+        );
+
+        let dup_host = b"GET / HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com";
+        assert_eq!(
+            validate_http_request_head_bytes(dup_host, 1024),
+            HttpFramingVerdict::DenyDuplicateHost
+        );
+
+        let cl_te = b"POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked";
+        assert_eq!(
+            validate_http_request_head_bytes(cl_te, 1024),
+            HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength
+        );
+
+        let dup_cl = b"POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nContent-Length: 10";
+        assert_eq!(
+            validate_http_request_head_bytes(dup_cl, 1024),
+            HttpFramingVerdict::DenyDuplicateContentLength
+        );
+
+        let dup_te = b"POST / HTTP/1.1\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity";
+        assert_eq!(
+            validate_http_request_head_bytes(dup_te, 1024),
+            HttpFramingVerdict::DenyDuplicateTransferEncoding
+        );
+
+        let too_large = b"POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 2048";
+        assert_eq!(
+            validate_http_request_head_bytes(too_large, 1024),
+            HttpFramingVerdict::DenyBodyTooLarge
+        );
+
+        let bare_lf = b"GET / HTTP/1.1\nHost: a.example.com";
+        assert_eq!(
+            validate_http_request_head_bytes(bare_lf, 1024),
+            HttpFramingVerdict::DenyForbiddenControlChar
+        );
+    }
+
+    #[test]
+    fn primitive7_connect_authority_validator() {
+        assert_eq!(
+            validate_connect_authority_bytes(b"api.example.com:443"),
+            ConnectAuthorityVerdict::Allow {
+                host_start: 0,
+                host_end: 15,
+                is_ipv6_bracketed: false,
+                port: 443,
+            }
+        );
+        assert_eq!(
+            validate_connect_authority_bytes(b"[2001:db8::1]:8443"),
+            ConnectAuthorityVerdict::Allow {
+                host_start: 0,
+                host_end: 13,
+                is_ipv6_bracketed: true,
+                port: 8443,
+            }
+        );
+        assert_eq!(
+            validate_connect_authority_bytes(b"api.example.com:0"),
+            ConnectAuthorityVerdict::DenyZeroPort
+        );
+        assert_eq!(
+            validate_connect_authority_bytes(b"[]:443"),
+            ConnectAuthorityVerdict::DenyEmptyIpv6Host
+        );
+        assert_eq!(
+            validate_connect_authority_bytes(b" api.example.com:443"),
+            ConnectAuthorityVerdict::DenyForbiddenByte
+        );
+        assert_eq!(
+            validate_connect_authority_bytes(b"user@api.example.com:443"),
+            ConnectAuthorityVerdict::DenyForbiddenByte
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -3309,5 +3995,31 @@ mod kani_proofs {
                 "Primitive6: any chain mismatch latches compromised",
             );
         }
+    }
+
+    #[kani::proof]
+    fn primitive7_http_framing_anti_smuggling_and_connect_port() {
+        let max_body: usize = kani::any();
+        let cl1: Option<usize> = kani::any();
+        let s0 = HttpFramingState::new();
+        let s_cl = step_http_framing_header(s0, HttpHeaderKind::ContentLength, cl1, max_body);
+        let s_cl_te = step_http_framing_header(s_cl, HttpHeaderKind::TransferEncoding, None, max_body);
+        kani::assert(
+            !finalize_http_framing(s_cl_te, max_body).is_allowed(),
+            "Primitive7: CL+TE smuggling must never be allowed",
+        );
+
+        let s_h1 = step_http_framing_header(s0, HttpHeaderKind::Host, None, max_body);
+        let s_h2 = step_http_framing_header(s_h1, HttpHeaderKind::Host, None, max_body);
+        kani::assert(
+            finalize_http_framing(s_h2, max_body) == HttpFramingVerdict::DenyDuplicateHost,
+            "Primitive7: duplicate Host header must always be denied",
+        );
+
+        kani::assert(
+            validate_connect_authority_bytes(b"example.com:0")
+                == ConnectAuthorityVerdict::DenyZeroPort,
+            "Primitive7: CONNECT port 0 must always be denied",
+        );
     }
 }

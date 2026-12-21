@@ -26,8 +26,11 @@ use crate::security::safeagents_client::{
 use crate::security::semantic_dlp::SemanticDlpEngine;
 use crate::swarm::counter_swarm::{CounterSwarmEvent, CounterSwarmResponse, DefensiveCounterSwarm};
 use agent_octopus_containment_kernel::{
-    classify_egress_target, classify_ipv4, classify_ipv6, is_allowed_egress_scheme,
-    is_blocked_lateral_or_discovery_port, EgressPolicyFlags, EgressVerdict, IpClass,
+    classify_egress_target, classify_ipv4, classify_ipv6,
+    has_forbidden_http_ctl as kernel_has_forbidden_http_ctl, is_allowed_egress_scheme,
+    is_blocked_lateral_or_discovery_port, is_rfc9110_tchar as kernel_is_rfc9110_tchar,
+    validate_connect_authority_bytes, validate_http_request_head_bytes, ConnectAuthorityVerdict,
+    EgressPolicyFlags, EgressVerdict, HttpFramingVerdict, IpClass,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -1013,71 +1016,40 @@ fn authorize_egress(
 }
 
 fn parse_connect_authority(target: &str) -> Result<(String, u16), String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || trimmed.contains('@')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('%')
-    {
-        return Err("malformed CONNECT authority target".to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((ip, tail)) = rest.split_once(']') else {
-            return Err("unclosed IPv6 bracket in CONNECT target".to_string());
-        };
-        let port = if let Some(p_str) = tail.strip_prefix(':') {
-            p_str
-                .parse::<u16>()
-                .map_err(|_| "invalid port in CONNECT target".to_string())?
-        } else if tail.is_empty() {
-            443
-        } else {
-            return Err("invalid suffix after IPv6 bracket in CONNECT target".to_string());
-        };
-        return Ok((format!("[{}]", ip), port));
-    }
-    if let Some((host, p_str)) = trimmed.split_once(':') {
-        if host.is_empty() || p_str.contains(':') {
-            return Err("invalid host:port in CONNECT target".to_string());
+    match validate_connect_authority_bytes(target.as_bytes()) {
+        ConnectAuthorityVerdict::Allow {
+            host_start,
+            host_end,
+            port,
+            ..
+        } => Ok((target[host_start..host_end].to_string(), port)),
+        ConnectAuthorityVerdict::DenyEmpty | ConnectAuthorityVerdict::DenyForbiddenByte => {
+            Err("malformed CONNECT authority target".to_string())
         }
-        let port = p_str
-            .parse::<u16>()
-            .map_err(|_| "invalid port in CONNECT target".to_string())?;
-        return Ok((host.to_string(), port));
+        ConnectAuthorityVerdict::DenyUnclosedIpv6Bracket => {
+            Err("unclosed IPv6 bracket in CONNECT target".to_string())
+        }
+        ConnectAuthorityVerdict::DenyEmptyIpv6Host => {
+            Err("empty IPv6 host in CONNECT target".to_string())
+        }
+        ConnectAuthorityVerdict::DenyInvalidIpv6Suffix => {
+            Err("invalid suffix after IPv6 bracket in CONNECT target".to_string())
+        }
+        ConnectAuthorityVerdict::DenyEmptyHost => {
+            Err("invalid host:port in CONNECT target".to_string())
+        }
+        ConnectAuthorityVerdict::DenyInvalidPort | ConnectAuthorityVerdict::DenyZeroPort => {
+            Err("invalid port in CONNECT target".to_string())
+        }
     }
-    Ok((trimmed.to_string(), 443))
 }
 
 fn is_rfc9110_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'a'..=b'z'
-            | b'A'..=b'Z'
-    )
+    kernel_is_rfc9110_tchar(b)
 }
 
 fn has_forbidden_http_ctl(s: &str) -> bool {
-    s.bytes()
-        .any(|b| b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    kernel_has_forbidden_http_ctl(s.as_bytes())
 }
 
 async fn read_http_request(
@@ -1110,8 +1082,55 @@ async fn read_http_request(
         buf.extend_from_slice(&tmp[..n]);
     }
 
-    let head_str = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| (400, "non_utf8_http_headers".to_string()))?;
+    let head_bytes = &buf[..header_end];
+    let content_length = match validate_http_request_head_bytes(head_bytes, MAX_BODY_BYTES) {
+        HttpFramingVerdict::Allow { content_length, .. } => content_length,
+        HttpFramingVerdict::DenyMissingRequestLine => {
+            return Err((400, "missing_request_line".to_string()));
+        }
+        HttpFramingVerdict::DenyForbiddenControlChar => {
+            return Err((400, "invalid_control_char_in_http_request".to_string()));
+        }
+        HttpFramingVerdict::DenyInvalidMethod => {
+            return Err((400, "invalid_http_method".to_string()));
+        }
+        HttpFramingVerdict::DenyInvalidTarget => {
+            return Err((400, "invalid_http_target".to_string()));
+        }
+        HttpFramingVerdict::DenyInvalidVersion => {
+            return Err((400, "malformed_http_request_line".to_string()));
+        }
+        HttpFramingVerdict::DenyMalformedHeaderLine => {
+            return Err((400, "malformed_http_header_line".to_string()));
+        }
+        HttpFramingVerdict::DenyInvalidHeaderName => {
+            return Err((400, "invalid_http_header_name".to_string()));
+        }
+        HttpFramingVerdict::DenyDuplicateHost => {
+            return Err((400, "duplicate_host_header_rejected".to_string()));
+        }
+        HttpFramingVerdict::DenyDuplicateContentLength => {
+            return Err((400, "duplicate_content_length_rejected".to_string()));
+        }
+        HttpFramingVerdict::DenyInvalidContentLength => {
+            return Err((400, "invalid_content_length".to_string()));
+        }
+        HttpFramingVerdict::DenyBodyTooLarge => {
+            return Err((400, "http_body_too_large".to_string()));
+        }
+        HttpFramingVerdict::DenyDuplicateTransferEncoding => {
+            return Err((400, "duplicate_transfer_encoding_rejected".to_string()));
+        }
+        HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength => {
+            return Err((
+                400,
+                "conflicting_transfer_encoding_and_content_length".to_string(),
+            ));
+        }
+    };
+
+    let head_str =
+        std::str::from_utf8(head_bytes).map_err(|_| (400, "non_utf8_http_headers".to_string()))?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines
         .next()
@@ -1140,48 +1159,14 @@ async fn read_http_request(
     }
 
     let mut headers = Vec::new();
-    let mut content_length: usize = 0;
-    let mut seen_content_length = false;
-    let mut seen_transfer_encoding = false;
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if has_forbidden_http_ctl(line) {
-            return Err((400, "invalid_control_char_in_http_header".to_string()));
-        }
         let Some((k, v)) = line.split_once(':') else {
             return Err((400, "malformed_http_header_line".to_string()));
         };
-        if k.is_empty() || !k.bytes().all(is_rfc9110_tchar) {
-            return Err((400, "invalid_http_header_name".to_string()));
-        }
-        let key = k.to_string();
-        let val = v.trim().to_string();
-        if has_forbidden_http_ctl(&val) {
-            return Err((400, "invalid_http_header_value".to_string()));
-        }
-        if key.eq_ignore_ascii_case("content-length") {
-            if seen_content_length {
-                return Err((400, "duplicate_content_length_rejected".to_string()));
-            }
-            seen_content_length = true;
-            content_length = val
-                .parse::<usize>()
-                .map_err(|_| (400, "invalid_content_length".to_string()))?;
-            if content_length > MAX_BODY_BYTES {
-                return Err((400, "http_body_too_large".to_string()));
-            }
-        } else if key.eq_ignore_ascii_case("transfer-encoding") {
-            seen_transfer_encoding = true;
-        }
-        headers.push((key, val));
-    }
-    if seen_transfer_encoding && seen_content_length {
-        return Err((
-            400,
-            "conflicting_transfer_encoding_and_content_length".to_string(),
-        ));
+        headers.push((k.to_string(), v.trim().to_string()));
     }
 
     let mut body = buf[header_end + 4..].to_vec();

@@ -1941,4 +1941,142 @@ theorem audit_chain_monotonic_and_tamper_latching
                   split <;> rfl
                 · simp [h1, h2, h3, h4, h5, h6, h7] at hNotValid
 
+/-!
+## Primitive 7: HTTP/1.1 Request-Framing, Anti-Smuggling & CONNECT-Authority Validator
+
+Mirrors `formal/rust_kernel/src/lib.rs` (`HttpFramingState`, `step_http_framing_header`,
+`finalize_http_framing`, and `validate_connect_authority_bytes` port invariant).
+-/
+
+inductive HttpHeaderKind where
+  | Other
+  | Host
+  | ContentLength
+  | TransferEncoding
+  deriving DecidableEq, Repr
+
+inductive HttpFramingVerdict where
+  | Allow (contentLength : Nat) (hasHost : Bool) (hasTransferEncoding : Bool)
+  | DenyDuplicateHost
+  | DenyDuplicateContentLength
+  | DenyInvalidContentLength
+  | DenyBodyTooLarge
+  | DenyDuplicateTransferEncoding
+  | DenyConflictingTransferEncodingAndContentLength
+  deriving DecidableEq, Repr
+
+def HttpFramingVerdict.isAllowed : HttpFramingVerdict → Bool
+  | .Allow _ _ _ => true
+  | _ => false
+
+structure HttpFramingState where
+  hostCount : Nat
+  contentLengthCount : Nat
+  transferEncodingCount : Nat
+  contentLength : Nat
+  rejectedReason : Option HttpFramingVerdict
+  deriving DecidableEq, Repr
+
+def stepHttpFramingHeader
+    (state : HttpFramingState)
+    (kind : HttpHeaderKind)
+    (parsedCl : Option Nat)
+    (maxBodyBytes : Nat) : HttpFramingState :=
+  match state.rejectedReason with
+  | some _ => state
+  | none =>
+    match kind with
+    | .Other => state
+    | .Host =>
+      let nextCount := state.hostCount + 1
+      let rej := if nextCount > 1 then some .DenyDuplicateHost else none
+      { state with hostCount := nextCount, rejectedReason := rej }
+    | .ContentLength =>
+      let nextCount := state.contentLengthCount + 1
+      if nextCount > 1 then
+        { state with contentLengthCount := nextCount, rejectedReason := some .DenyDuplicateContentLength }
+      else if state.transferEncodingCount > 0 then
+        { state with contentLengthCount := nextCount, rejectedReason := some .DenyConflictingTransferEncodingAndContentLength }
+      else
+        match parsedCl with
+        | none =>
+          { state with contentLengthCount := nextCount, rejectedReason := some .DenyInvalidContentLength }
+        | some cl =>
+          if cl > maxBodyBytes then
+            { state with contentLengthCount := nextCount, contentLength := cl, rejectedReason := some .DenyBodyTooLarge }
+          else
+            { state with contentLengthCount := nextCount, contentLength := cl, rejectedReason := none }
+    | .TransferEncoding =>
+      let nextCount := state.transferEncodingCount + 1
+      if nextCount > 1 then
+        { state with transferEncodingCount := nextCount, rejectedReason := some .DenyDuplicateTransferEncoding }
+      else if state.contentLengthCount > 0 then
+        { state with transferEncodingCount := nextCount, rejectedReason := some .DenyConflictingTransferEncodingAndContentLength }
+      else
+        { state with transferEncodingCount := nextCount, rejectedReason := none }
+
+def finalizeHttpFraming (state : HttpFramingState) (maxBodyBytes : Nat) : HttpFramingVerdict :=
+  match state.rejectedReason with
+  | some reason => reason
+  | none =>
+    if state.hostCount > 1 then
+      .DenyDuplicateHost
+    else if state.contentLengthCount > 1 then
+      .DenyDuplicateContentLength
+    else if state.transferEncodingCount > 1 then
+      .DenyDuplicateTransferEncoding
+    else if state.transferEncodingCount > 0 ∧ state.contentLengthCount > 0 then
+      .DenyConflictingTransferEncodingAndContentLength
+    else if state.contentLength > maxBodyBytes then
+      .DenyBodyTooLarge
+    else
+      .Allow state.contentLength (state.hostCount == 1) (state.transferEncodingCount == 1)
+
+def connectPortAllowed (port : Nat) : Bool :=
+  decide (port > 0 ∧ port ≤ 65535)
+
+/-- **Primitive 7 Theorem (Anti-Smuggling & Monotonic Rejection)**:
+1. Any already-rejected `HttpFramingState` stays rejected across all subsequent headers.
+2. When `rejectedReason = none`, any state with duplicate `Host`, duplicate `Content-Length`,
+   duplicate `Transfer-Encoding`, `CL+TE` smuggling, or `contentLength > maxBodyBytes` is
+   deterministically denied by `finalizeHttpFraming`.
+3. `CONNECT` port `0` is always denied. -/
+theorem http_framing_anti_smuggling_and_connect_port
+    (state : HttpFramingState)
+    (kind : HttpHeaderKind)
+    (parsedCl : Option Nat)
+    (maxBodyBytes : Nat) :
+    (∀ r, state.rejectedReason = some r →
+      (stepHttpFramingHeader state kind parsedCl maxBodyBytes).rejectedReason = some r) ∧
+    (state.rejectedReason = none →
+      (state.hostCount > 1 ∨
+       state.contentLengthCount > 1 ∨
+       state.transferEncodingCount > 1 ∨
+       (state.transferEncodingCount > 0 ∧ state.contentLengthCount > 0) ∨
+       state.contentLength > maxBodyBytes) →
+      (finalizeHttpFraming state maxBodyBytes).isAllowed = false) ∧
+    connectPortAllowed 0 = false := by
+  refine ⟨?_, ?_, by decide⟩
+  · intro r hRej
+    simp [stepHttpFramingHeader, hRej]
+  · intro hNone hBad
+    unfold finalizeHttpFraming
+    simp only [hNone]
+    by_cases hHost : state.hostCount > 1
+    · simp [hHost, HttpFramingVerdict.isAllowed]
+    · by_cases hCl : state.contentLengthCount > 1
+      · simp [hHost, hCl, HttpFramingVerdict.isAllowed]
+      · by_cases hTe : state.transferEncodingCount > 1
+        · simp [hHost, hCl, hTe, HttpFramingVerdict.isAllowed]
+        · by_cases hSmug : state.transferEncodingCount > 0 ∧ state.contentLengthCount > 0
+          · simp [hHost, hCl, hTe, hSmug, HttpFramingVerdict.isAllowed]
+          · by_cases hCap : state.contentLength > maxBodyBytes
+            · simp [hHost, hCl, hTe, hSmug, hCap, HttpFramingVerdict.isAllowed]
+            · rcases hBad with h | h | h | h | h
+              · exact absurd h hHost
+              · exact absurd h hCl
+              · exact absurd h hTe
+              · exact absurd h hSmug
+              · exact absurd h hCap
+
 end AgentOctopusFormal.AeneasContainment

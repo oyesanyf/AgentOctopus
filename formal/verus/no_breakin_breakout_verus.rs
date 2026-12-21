@@ -2262,6 +2262,256 @@ pub proof fn lemma_quorum_disjunction_impossible(
 {
 }
 
+// ============================================================================
+// Primitive 7: HTTP/1.1 Request-Framing, Anti-Smuggling & CONNECT Port Proofs
+// ============================================================================
+
+#[derive(PartialEq, Eq)]
+pub enum HttpHeaderKind {
+    Other,
+    Host,
+    ContentLength,
+    TransferEncoding,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum HttpFramingVerdict {
+    Allow {
+        content_length: u64,
+        has_host: bool,
+        has_transfer_encoding: bool,
+    },
+    DenyDuplicateHost,
+    DenyDuplicateContentLength,
+    DenyInvalidContentLength,
+    DenyBodyTooLarge,
+    DenyDuplicateTransferEncoding,
+    DenyConflictingTransferEncodingAndContentLength,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct HttpFramingState {
+    pub host_count: u16,
+    pub content_length_count: u16,
+    pub transfer_encoding_count: u16,
+    pub content_length: u64,
+    pub rejected: bool,
+    pub reject_verdict: HttpFramingVerdict,
+}
+
+pub open spec fn framing_verdict_is_allowed_spec(v: HttpFramingVerdict) -> bool {
+    match v {
+        HttpFramingVerdict::Allow { .. } => true,
+        _ => false,
+    }
+}
+
+pub open spec fn step_http_framing_header_spec(
+    state: HttpFramingState,
+    kind: HttpHeaderKind,
+    has_valid_cl: bool,
+    parsed_cl: u64,
+    max_body_bytes: u64,
+) -> HttpFramingState {
+    if state.rejected {
+        state
+    } else {
+        match kind {
+            HttpHeaderKind::Other => state,
+            HttpHeaderKind::Host => {
+                let next_count: u16 = if state.host_count < 65535u16 {
+                    (state.host_count + 1) as u16
+                } else {
+                    65535u16
+                };
+                if next_count > 1u16 {
+                    HttpFramingState {
+                        host_count: next_count,
+                        rejected: true,
+                        reject_verdict: HttpFramingVerdict::DenyDuplicateHost,
+                        ..state
+                    }
+                } else {
+                    HttpFramingState {
+                        host_count: next_count,
+                        ..state
+                    }
+                }
+            }
+            HttpHeaderKind::ContentLength => {
+                let next_count: u16 = if state.content_length_count < 65535u16 {
+                    (state.content_length_count + 1) as u16
+                } else {
+                    65535u16
+                };
+                if next_count > 1u16 {
+                    HttpFramingState {
+                        content_length_count: next_count,
+                        rejected: true,
+                        reject_verdict: HttpFramingVerdict::DenyDuplicateContentLength,
+                        ..state
+                    }
+                } else if state.transfer_encoding_count > 0u16 {
+                    HttpFramingState {
+                        content_length_count: next_count,
+                        rejected: true,
+                        reject_verdict:
+                            HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength,
+                        ..state
+                    }
+                } else if !has_valid_cl {
+                    HttpFramingState {
+                        content_length_count: next_count,
+                        rejected: true,
+                        reject_verdict: HttpFramingVerdict::DenyInvalidContentLength,
+                        ..state
+                    }
+                } else if parsed_cl > max_body_bytes {
+                    HttpFramingState {
+                        content_length_count: next_count,
+                        content_length: parsed_cl,
+                        rejected: true,
+                        reject_verdict: HttpFramingVerdict::DenyBodyTooLarge,
+                        ..state
+                    }
+                } else {
+                    HttpFramingState {
+                        content_length_count: next_count,
+                        content_length: parsed_cl,
+                        ..state
+                    }
+                }
+            }
+            HttpHeaderKind::TransferEncoding => {
+                let next_count: u16 = if state.transfer_encoding_count < 65535u16 {
+                    (state.transfer_encoding_count + 1) as u16
+                } else {
+                    65535u16
+                };
+                if next_count > 1u16 {
+                    HttpFramingState {
+                        transfer_encoding_count: next_count,
+                        rejected: true,
+                        reject_verdict: HttpFramingVerdict::DenyDuplicateTransferEncoding,
+                        ..state
+                    }
+                } else if state.content_length_count > 0u16 {
+                    HttpFramingState {
+                        transfer_encoding_count: next_count,
+                        rejected: true,
+                        reject_verdict:
+                            HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength,
+                        ..state
+                    }
+                } else {
+                    HttpFramingState {
+                        transfer_encoding_count: next_count,
+                        ..state
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub open spec fn finalize_http_framing_spec(
+    state: HttpFramingState,
+    max_body_bytes: u64,
+) -> HttpFramingVerdict {
+    if state.rejected {
+        state.reject_verdict
+    } else if state.host_count > 1u16 {
+        HttpFramingVerdict::DenyDuplicateHost
+    } else if state.content_length_count > 1u16 {
+        HttpFramingVerdict::DenyDuplicateContentLength
+    } else if state.transfer_encoding_count > 1u16 {
+        HttpFramingVerdict::DenyDuplicateTransferEncoding
+    } else if state.transfer_encoding_count > 0u16 && state.content_length_count > 0u16 {
+        HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength
+    } else if state.content_length > max_body_bytes {
+        HttpFramingVerdict::DenyBodyTooLarge
+    } else {
+        HttpFramingVerdict::Allow {
+            content_length: state.content_length,
+            has_host: state.host_count == 1u16,
+            has_transfer_encoding: state.transfer_encoding_count == 1u16,
+        }
+    }
+}
+
+pub open spec fn connect_port_allowed_spec(port: u16) -> bool {
+    port > 0u16
+}
+
+pub proof fn proof_http_framing_rejects_cl_te_smuggling(
+    state: HttpFramingState,
+    max_body_bytes: u64,
+)
+    requires
+        state.content_length_count > 0u16,
+        state.transfer_encoding_count > 0u16,
+        !framing_verdict_is_allowed_spec(state.reject_verdict),
+    ensures
+        !framing_verdict_is_allowed_spec(finalize_http_framing_spec(state, max_body_bytes)),
+{
+}
+
+pub proof fn proof_http_framing_rejects_duplicate_host(
+    state: HttpFramingState,
+    max_body_bytes: u64,
+)
+    requires
+        state.host_count > 1u16,
+        !framing_verdict_is_allowed_spec(state.reject_verdict),
+    ensures
+        !framing_verdict_is_allowed_spec(finalize_http_framing_spec(state, max_body_bytes)),
+{
+}
+
+pub proof fn proof_http_framing_rejects_duplicate_cl(
+    state: HttpFramingState,
+    max_body_bytes: u64,
+)
+    requires
+        state.content_length_count > 1u16,
+        !framing_verdict_is_allowed_spec(state.reject_verdict),
+    ensures
+        !framing_verdict_is_allowed_spec(finalize_http_framing_spec(state, max_body_bytes)),
+{
+}
+
+pub proof fn proof_http_framing_rejects_body_overflow(
+    state: HttpFramingState,
+    max_body_bytes: u64,
+)
+    requires
+        state.content_length > max_body_bytes,
+        !framing_verdict_is_allowed_spec(state.reject_verdict),
+    ensures
+        !framing_verdict_is_allowed_spec(finalize_http_framing_spec(state, max_body_bytes)),
+{
+}
+
+pub proof fn proof_http_framing_rejection_absorbing(
+    state: HttpFramingState,
+    kind: HttpHeaderKind,
+    has_valid_cl: bool,
+    parsed_cl: u64,
+    max_body_bytes: u64,
+)
+    requires
+        state.rejected,
+    ensures
+        step_http_framing_header_spec(state, kind, has_valid_cl, parsed_cl, max_body_bytes).rejected,
+{
+}
+
+pub proof fn proof_connect_port_zero_denied()
+    ensures
+        !connect_port_allowed_spec(0u16),
+{
+}
+
 } // verus!
 
 fn main() {}
