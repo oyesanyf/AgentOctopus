@@ -718,3 +718,38 @@ mod tests {
         assert_eq!(ledger.active_reservation_count(), 1);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_cbf_evaluate_step_safety() {
+        let gamma: f64 = kani::any();
+        let b_min: f64 = kani::any();
+        let current_budget: f64 = kani::any();
+        let cost: f64 = kani::any();
+        let current_h: f64 = kani::any();
+
+        kani::assume(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0);
+        kani::assume(b_min.is_finite() && b_min >= 0.0 && b_min <= 1_000_000.0);
+        kani::assume(
+            current_budget.is_finite()
+                && current_budget >= -1_000_000.0
+                && current_budget <= 1_000_000.0,
+        );
+        kani::assume(cost.is_finite() && cost >= 0.0 && cost <= 1_000_000.0);
+        kani::assume(
+            current_h.is_finite() && current_h >= -1_000_000.0 && current_h <= 1_000_000.0,
+        );
+
+        let cbf = CbfSafetyEngine::new(gamma, b_min).unwrap();
+        if let Ok(h_next) = cbf.evaluate_step(current_budget, cost, current_h) {
+            assert!(!h_next.is_nan());
+            assert!(current_h >= -CBF_EPSILON);
+            assert!(h_next >= -CBF_EPSILON);
+            let h_min_allowed = (1.0 - gamma) * current_h;
+            assert!(h_next + CBF_EPSILON >= h_min_allowed);
+        }
+    }
+}

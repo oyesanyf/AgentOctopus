@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Agent Octopus
+GenericName=Zero-Trust Agent Containment Gateway
+Comment=Launch Agent Octopus Zero-Trust Wasm, Kernel Patcher, Formal Verification & AgentMesh Gateway
+Exec=/usr/bin/start
+Icon=agent-octopus
+Terminal=false
+Categories=Security;System;Development;
+Keywords=security;wasm;cedar;sandbox;containment;octopus;
+StartupNotify=true

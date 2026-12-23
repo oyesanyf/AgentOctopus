@@ -5,6 +5,8 @@
 //! agent execution loop. Monitors supervisor liveness, checks worker termination deadlines,
 //! detects unauthorized egress, and enforces emergency system lockdown or process termination.
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use agent_octopus::containment_ring::sentinel::{
     OctopusSentinelRing, SentinelAction, SentinelConfig, SentinelObservation,
 };

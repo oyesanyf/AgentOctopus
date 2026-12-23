@@ -979,3 +979,74 @@ pub fn validate_resolved_socket_addr(
     }
     Ok(())
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[kani::proof]
+    fn verify_restricted_ipv4_ssrf_completeness() {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let c: u8 = kani::any();
+        let d: u8 = kani::any();
+        let ip = IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let restricted = is_restricted_rebinding_ip(&ip);
+
+        let must_block = a == 0
+            || a == 10
+            || a == 127
+            || (a == 100 && (b & 0xC0) == 64)
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || a >= 224;
+
+        if must_block {
+            assert!(restricted);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_restricted_ipv6_ssrf_completeness() {
+        let s0: u16 = kani::any();
+        let s1: u16 = kani::any();
+        let s2: u16 = kani::any();
+        let s3: u16 = kani::any();
+        let s4: u16 = kani::any();
+        let s5: u16 = kani::any();
+        let s6: u16 = kani::any();
+        let s7: u16 = kani::any();
+        let ip = IpAddr::V6(Ipv6Addr::new(s0, s1, s2, s3, s4, s5, s6, s7));
+        let restricted = is_restricted_rebinding_ip(&ip);
+
+        let is_unspec = [s0, s1, s2, s3, s4, s5, s6, s7] == [0; 8];
+        let is_loopback = [s0, s1, s2, s3, s4, s5, s6, s7] == [0, 0, 0, 0, 0, 0, 0, 1];
+        let is_ula = (s0 & 0xFE00) == 0xFC00;
+        let is_link_local = (s0 & 0xFFC0) == 0xFE80;
+        let is_multicast = (s0 & 0xFF00) == 0xFF00;
+        let is_v4_mapped_restricted = s0 == 0
+            && s1 == 0
+            && s2 == 0
+            && s3 == 0
+            && s4 == 0
+            && s5 == 0xFFFF
+            && is_restricted_rebinding_ip(&IpAddr::V4(Ipv4Addr::new(
+                (s6 >> 8) as u8,
+                (s6 & 0xFF) as u8,
+                (s7 >> 8) as u8,
+                (s7 & 0xFF) as u8,
+            )));
+
+        if is_unspec
+            || is_loopback
+            || is_ula
+            || is_link_local
+            || is_multicast
+            || is_v4_mapped_restricted
+        {
+            assert!(restricted);
+        }
+    }
+}

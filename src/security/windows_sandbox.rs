@@ -3449,6 +3449,7 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
     const SE_GROUP_ENABLED: u32 = 0x0000_0004;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 
     let (container_name, sid_str, psid, loopback_exempt_added, loopback_exempt_active) =
@@ -4044,7 +4045,10 @@ pub fn spawn_appcontainer_in_job_with_io_prepared(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             1, // bInheritHandles = TRUE for stdio streaming
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
             env_block.as_mut_ptr() as *mut std::ffi::c_void,
             wide_cwd.as_ptr(),
             &si_ex as *const _ as *const std::ffi::c_void,

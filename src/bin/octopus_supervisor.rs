@@ -4,6 +4,8 @@
 //! Coordinates the 50 isolated worker arms, evaluates Cedar policies, mediates
 //! Neural Mesh messages, and emits authenticated heartbeats to Ring 4 (Invisible Sentinel).
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use agent_octopus::containment_ring::sentinel::create_supervisor_heartbeat;
 use agent_octopus::containment_ring::ArmRingRegistry;
 use agent_octopus::security::CedarAuthorizationGateway;

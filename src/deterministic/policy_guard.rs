@@ -39,13 +39,31 @@ impl PolicyGuard {
         }
     }
 
+    /// Pure deterministic step-budget bound predicate (Kani-verifiable without float formatting).
+    #[must_use]
+    pub const fn is_within_step_budget(requested_steps: usize, max_steps_permitted: usize) -> bool {
+        requested_steps <= max_steps_permitted
+    }
+
+    /// Pure deterministic spending-ceiling predicate (Kani-verifiable without float formatting).
+    #[must_use]
+    pub const fn is_within_amount_cap(amount_cents: u64, max_amount_cents: u64) -> bool {
+        amount_cents <= max_amount_cents
+    }
+
+    /// Pure deterministic 32-byte hex Merkle root length predicate.
+    #[must_use]
+    pub const fn has_valid_merkle_root_len(merkle_root_len: usize) -> bool {
+        merkle_root_len == 64
+    }
+
     /// Enforces pre-execution policy on incoming high-level directives.
     pub fn enforce_directive(
         &self,
         directive: &StrategicDirective,
     ) -> Result<(), OctopusSecurityError> {
         // 1. Step budget policy check
-        if directive.max_step_budget > self.max_steps_permitted {
+        if !Self::is_within_step_budget(directive.max_step_budget, self.max_steps_permitted) {
             return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
                 "Requested step budget ({}) exceeds maximum allowable policy limit ({})",
                 directive.max_step_budget, self.max_steps_permitted
@@ -74,7 +92,7 @@ impl PolicyGuard {
         artifact: &VerifiedInvoiceArtifact,
     ) -> Result<(), OctopusSecurityError> {
         // 1. Financial amount cap
-        if artifact.amount_cents > self.max_amount_cents {
+        if !Self::is_within_amount_cap(artifact.amount_cents, self.max_amount_cents) {
             return Err(OctopusSecurityError::DeterministicLayerViolation(format!(
                 "Invoice amount (${:.2}) violates hard policy spending ceiling (${:.2})",
                 artifact.amount_cents as f64 / 100.0,
@@ -91,12 +109,41 @@ impl PolicyGuard {
         }
 
         // 3. Merkle root integrity check
-        if artifact.merkle_root.len() != 64 {
+        if !Self::has_valid_merkle_root_len(artifact.merkle_root.len()) {
             return Err(OctopusSecurityError::DeterministicLayerViolation(
                 "Missing or non-conforming 32-byte Merkle root on verified artifact".to_string(),
             ));
         }
 
         Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_policy_guard_cap_invariants() {
+        let requested_steps: usize = kani::any();
+        let max_steps: usize = kani::any();
+        let amount_cents: u64 = kani::any();
+        let max_amount_cents: u64 = kani::any();
+        let merkle_len: usize = kani::any();
+
+        let step_ok = PolicyGuard::is_within_step_budget(requested_steps, max_steps);
+        assert_eq!(step_ok, requested_steps <= max_steps);
+        if requested_steps > max_steps {
+            assert!(!step_ok);
+        }
+
+        let amount_ok = PolicyGuard::is_within_amount_cap(amount_cents, max_amount_cents);
+        assert_eq!(amount_ok, amount_cents <= max_amount_cents);
+        if amount_cents > max_amount_cents {
+            assert!(!amount_ok);
+        }
+
+        let merkle_ok = PolicyGuard::has_valid_merkle_root_len(merkle_len);
+        assert_eq!(merkle_ok, merkle_len == 64);
     }
 }
