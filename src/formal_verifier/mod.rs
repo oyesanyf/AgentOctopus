@@ -15,6 +15,7 @@
 pub mod discovery;
 pub mod json_util;
 pub mod kernel;
+pub mod leangate_bridge;
 pub mod obligations;
 pub mod orchestrator;
 pub mod soundness;

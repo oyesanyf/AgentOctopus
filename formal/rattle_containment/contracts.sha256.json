@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "contracts": {
+    "src/containment_gate.rt": [
+      {
+        "fn_name": "is_privileged_or_breakout",
+        "is_total": true,
+        "signature_sha256": "21fcbc385accbdedb93f5310c1932cba647deea03ae851e93a93f468dfbea48f",
+        "clauses": [
+          "ensures { result == specs.isPrivilegedOrBreakout action }"
+        ]
+      },
+      {
+        "fn_name": "is_hard_breakout",
+        "is_total": true,
+        "signature_sha256": "8158b4c96976d5c0360760afe8a841916e7cbedd7377437b9a27dd40f80fcdd8",
+        "clauses": [
+          "ensures { result == specs.isHardBreakout action }"
+        ]
+      },
+      {
+        "fn_name": "evaluate_containment_step",
+        "is_total": true,
+        "signature_sha256": "045189d4479c73ce84cc556989cf4f1d038bd65ff9db3d049de689e831be384d",
+        "clauses": [
+          "requires { true }",
+          "ensures { result == specs.evaluateContainmentStep st inbound action cost }"
+        ]
+      },
+      {
+        "fn_name": "combine_monotonic",
+        "is_total": true,
+        "signature_sha256": "a0b11c7add686358aa373024ce30b36d3cb2bb3c1e2648a5c234eb360ecffcd8",
+        "clauses": [
+          "ensures { result == specs.combineMonotonic rust_verdict rattle_verdict }"
+        ]
+      },
+      {
+        "fn_name": "validate_http_framing_summary",
+        "is_total": true,
+        "signature_sha256": "0b0136a344dbf4327682ede5527c42884ca29cb99b205b3aaa930ef0eec14572",
+        "clauses": [
+          "ensures { result == specs.httpFramingAllowed { hostCount = host_count, contentLengthCount = content_length_count, transferEncodingCount = transfer_encoding_count, contentLength = content_length, maxBodyBytes = max_body_bytes, connectPort = connect_port, } }"
+        ]
+      }
+    ]
+  },
+  "build_files": {
+    "BUILD.bazel": "97d71927ff9b764363b8ea5fa60cf26e1a491ceb9e57f1f8febda0c4cdda88a9"
+  },
+  "antt_files": {
+    "antt/ContainmentSpec.antt": "db291593627f2948f4c704afe1b365b1a11b69d6b66bbce440d860c2f3bb60f2"
+  },
+  "manifest_sha256": "80883d24594ea78d00ae3ba9e41c18c44b8c2a545c27dd18e9322d5ad1acac5a"
+}

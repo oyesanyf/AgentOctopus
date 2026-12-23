@@ -1,0 +1,27 @@
+{
+  "rust_crate_dir": "./rust_kernel",
+  "lean_project_dir": ".",
+  "llbc_output": "./.lake/leangate_extract/agent_octopus_containment_kernel.llbc",
+  "aeneas_output_dir": "./.lake/leangate_extract/lean",
+  "spec_file": "./AgentOctopusFormal/AeneasContainment.lean",
+  "spec_hash_file": "./AgentOctopusFormal/AeneasContainment.lean.sha256",
+  "theorem_module": "AgentOctopusFormal.AeneasContainment",
+  "headline_theorem": "AgentOctopusFormal.AeneasContainment.no_break_in",
+  "axiom_audit_file": "./AgentOctopusFormal/AxiomAudit.lean",
+  "exclude_lean_dirs": ["mathlib_ext"],
+  "skip_extract": true,
+  "use_wsl": true,
+  "strict_hygiene": true,
+  "run_cargo_audit": false,
+  "backend": "lean4",
+  "rattle": {
+    "enabled": false,
+    "advisory_research_preview": true,
+    "rattle_project_dir": "./rattle_containment",
+    "contract_lock_file": "./rattle_containment/contracts.sha256.json",
+    "use_wsl": true,
+    "isolated_cache_dir": null,
+    "require_total": true,
+    "allow_unsafe": false
+  }
+}
