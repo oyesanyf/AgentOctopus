@@ -151,8 +151,7 @@ fn is_smart_app_control_block(
     stdout: &str,
     stderr: &str,
 ) -> bool {
-    cfg!(windows)
-        && is_smart_app_control_indicator(raw_os_err, err_text, exit_code, stdout, stderr)
+    cfg!(windows) && is_smart_app_control_indicator(raw_os_err, err_text, exit_code, stdout, stderr)
 }
 
 /// Strict zero-dependency RFC 8259 JSON object validator so raw `verification_json`
@@ -626,7 +625,10 @@ fn discover_native_leangate(opts: &LeanGateRunOptions) -> DiscoveredBinary {
 
     if !cfg!(windows) {
         let home = user_home_dir();
-        for dir in [home.join(".local").join("bin"), home.join(".cargo").join("bin")] {
+        for dir in [
+            home.join(".local").join("bin"),
+            home.join(".cargo").join("bin"),
+        ] {
             let cand = dir.join("leangate");
             if cand.is_file() {
                 return DiscoveredBinary::Discovered {
@@ -762,7 +764,8 @@ fn run_wsl_leangate(
         Ok(p) => p,
         Err(e) => {
             let unavailable = e.to_ascii_lowercase().contains("spawn error:")
-                || e.to_ascii_lowercase().contains("has no installed distributions");
+                || e.to_ascii_lowercase()
+                    .contains("has no installed distributions");
             return LeanGateBridgeReport {
                 available: !unavailable,
                 status: if unavailable {
@@ -945,8 +948,7 @@ pub fn run_leangate_verification(opts: &LeanGateRunOptions) -> LeanGateBridgeRep
             stderr,
             timed_out,
         } => {
-            if !timed_out
-                && is_smart_app_control_block(None, "", Some(exit_code), &stdout, &stderr)
+            if !timed_out && is_smart_app_control_block(None, "", Some(exit_code), &stdout, &stderr)
             {
                 let note = format!(
                     "Native `{}` blocked by Windows Smart App Control (exit_code={exit_code}); falling back to WSL2",
@@ -988,13 +990,7 @@ mod tests {
 
     #[test]
     fn detects_smart_app_control_indicators() {
-        assert!(is_smart_app_control_indicator(
-            Some(4551),
-            "",
-            None,
-            "",
-            ""
-        ));
+        assert!(is_smart_app_control_indicator(Some(4551), "", None, "", ""));
         assert!(is_smart_app_control_indicator(
             None,
             "An Application Control policy has blocked this file. (os error 4551)",
@@ -1028,7 +1024,9 @@ mod tests {
     #[test]
     fn strips_windows_verbatim_prefixes() {
         assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\D:\harfile\AgentOctopus\formal\leangate.json")),
+            strip_verbatim_prefix(Path::new(
+                r"\\?\D:\harfile\AgentOctopus\formal\leangate.json"
+            )),
             r"D:\harfile\AgentOctopus\formal\leangate.json"
         );
         assert_eq!(

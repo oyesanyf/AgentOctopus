@@ -143,8 +143,7 @@ fn send_and_recv(
     let mut resp = String::new();
     let n = reader.read_line(&mut resp).expect("read jsonrpc response");
     assert!(n > 0, "unexpected EOF waiting for response to `{line}`");
-    serde_json::from_str(&resp)
-        .unwrap_or_else(|e| panic!("invalid JSON response `{resp}`: {e}"))
+    serde_json::from_str(&resp).unwrap_or_else(|e| panic!("invalid JSON response `{resp}`: {e}"))
 }
 
 #[test]
@@ -157,10 +156,16 @@ fn formal_leangate_config_targets_rust_kernel_and_expected_policy() {
     assert_eq!(cfg["rust_crate_dir"], "./rust_kernel");
     assert_ne!(cfg["rust_crate_dir"], ".");
     assert_ne!(cfg["rust_crate_dir"], "..");
-    assert!(formal_dir().join("rust_kernel").join("Cargo.toml").is_file());
+    assert!(formal_dir()
+        .join("rust_kernel")
+        .join("Cargo.toml")
+        .is_file());
 
     assert_eq!(cfg["lean_project_dir"], ".");
-    assert_eq!(cfg["spec_file"], "./AgentOctopusFormal/AeneasContainment.lean");
+    assert_eq!(
+        cfg["spec_file"],
+        "./AgentOctopusFormal/AeneasContainment.lean"
+    );
     assert_eq!(
         cfg["spec_hash_file"],
         "./AgentOctopusFormal/AeneasContainment.lean.sha256"
@@ -219,7 +224,11 @@ fn formal_lock_files_and_36_entry_proof_manifest_are_intact() {
     let contracts = rattle_lock["contracts"]["src/containment_gate.rt"]
         .as_array()
         .expect("pinned contracts for src/containment_gate.rt");
-    assert_eq!(contracts.len(), 5, "expected all 5 #[total] Rattle contracts");
+    assert_eq!(
+        contracts.len(),
+        5,
+        "expected all 5 #[total] Rattle contracts"
+    );
     let expected_fns: BTreeSet<&str> = [
         "is_privileged_or_breakout",
         "is_hard_breakout",
@@ -428,7 +437,10 @@ fn leangate_mcp_on_formal_config_exposes_only_five_read_verify_tools() {
         "leangate_rattle_lock",
         "leangate_provision",
     ] {
-        assert!(!names.contains(forbidden), "forbidden MCP tool `{forbidden}`");
+        assert!(
+            !names.contains(forbidden),
+            "forbidden MCP tool `{forbidden}`"
+        );
     }
 
     let sec = send_and_recv(
@@ -475,7 +487,11 @@ fn leangate_backend_both_reports_advisory_rattle_and_preserves_lean4_axioms() {
         timeout_secs: 180,
     };
     let rep = run_leangate_verification(&opts);
-    assert!(rep.available, "leangate should be available: {}", rep.to_json());
+    assert!(
+        rep.available,
+        "leangate should be available: {}",
+        rep.to_json()
+    );
     let ver_raw = rep
         .verification_json
         .as_deref()
@@ -500,9 +516,7 @@ fn leangate_backend_both_reports_advisory_rattle_and_preserves_lean4_axioms() {
         assert_eq!(ver_json["stage_reached"], "complete");
     } else {
         assert_eq!(ver_json["stage_reached"], "rattle:toolchain_discovery");
-        let rattle_msg = ver_json["rattle_report"]["message"]
-            .as_str()
-            .unwrap_or("");
+        let rattle_msg = ver_json["rattle_report"]["message"].as_str().unwrap_or("");
         assert!(
             rattle_msg.contains("rattle binary missing")
                 || rattle_msg.contains("antt_project_config_missing"),

@@ -229,11 +229,6 @@ pub use console_defense::{
     open_url_in_default_browser_no_console, CommandConsoleExt, CREATE_NO_WINDOW,
     ENABLE_EXTENDED_FLAGS, ENABLE_INSERT_MODE, ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE,
 };
-pub use scope_gatekeeper::{
-    contains_kernel_breakout_flag, evaluate_bridge_request, prefix_len_to_mask,
-    prefix_len_to_mask_v6, ScopeActionRequest, ScopeActionRequestV6, ScopeBridgeRequest,
-    ScopeBridgeResponse, ScopeDenialReason, ScopePolicy, ScopePolicyV6,
-};
 pub use dlp_lineage::{
     ArtifactKey, ClassificationLattice, DlpBaggage, DlpLineageEngine, PolicyLattice,
     ProcessInstanceKey,
@@ -253,6 +248,11 @@ pub use mercury_guard::{
 };
 pub use rl_defense::{
     ConfidenceInterval95, CyberBattleBenchmarkReport, PolicyBenchmarkMetrics, PolicyBenchmarkReport,
+};
+pub use scope_gatekeeper::{
+    contains_kernel_breakout_flag, evaluate_bridge_request, prefix_len_to_mask,
+    prefix_len_to_mask_v6, ScopeActionRequest, ScopeActionRequestV6, ScopeBridgeRequest,
+    ScopeBridgeResponse, ScopeDenialReason, ScopePolicy, ScopePolicyV6,
 };
 pub use spider_physics::{OrbWebContainmentEngine, OrbWebEvaluationResult, SilkRegime};
 #[cfg(windows)]

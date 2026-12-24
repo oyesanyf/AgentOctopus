@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked kani-verifier --version 0.61.0
+            cargo install --locked kani-verifier --version 0.68.0
           fi
           cargo kani setup
           cargo kani --version
