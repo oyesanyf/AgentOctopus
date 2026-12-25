@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use agent_octopus::web::start_web_server;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -20,6 +22,14 @@ mod win_console {
     pub const ENABLE_MOUSE_INPUT: u32 = 0x0010;
     pub const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
     pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Attaches to the parent console ONLY when invoked explicitly with CLI diagnostic flags.
+    /// Never allocates a new console window.
+    pub fn attach_parent_console_if_present() {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 
     /// Suppresses visible console window and mitigates QuickEdit Mode DoS / Select freezes.
     pub fn setup_console_suppression(enable_console: bool) {
@@ -119,6 +129,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .any(|a| a == "--verify" || a == "--check" || a == "-v")
         || args.get(1).map(|s| s.as_str()) == Some("verify")
     {
+        #[cfg(target_os = "windows")]
+        win_console::attach_parent_console_if_present();
         println!("🛡️  [START.EXE] Executing 7-Phase Subsystem Self-Diagnostics (--verify)...");
         match agent_octopus::verify::SubsystemVerifier::run_all().await {
             Ok(report) => {
@@ -135,6 +147,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // 1b. Help banner
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        #[cfg(target_os = "windows")]
+        win_console::attach_parent_console_if_present();
         println!("Agent Octopus Unified Launcher (start)");
         println!();
         println!("Usage: start [OPTIONS]");
@@ -376,23 +390,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let url_for_browser = format!("http://127.0.0.1:{}", active_port);
-            #[cfg(target_os = "windows")]
-            {
-                // Never execute "cmd /c start" as that opens an unwanted console window.
-                // Invoke explorer directly with CREATE_NO_WINDOW flag (recorded in hidden-process ledger).
-                let mut explorer = std::process::Command::new("explorer");
-                explorer.arg(&url_for_browser);
-                let _ = agent_octopus::security::spawn_hidden(
-                    &mut explorer,
-                    "startup: open dashboard in default browser",
-                );
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&url_for_browser)
-                    .spawn();
-            }
+            let _ =
+                agent_octopus::security::open_url_in_default_browser_no_console(&url_for_browser);
         }));
     });
 

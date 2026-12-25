@@ -66,8 +66,14 @@ jobs:
           $ver = if ($env:REF_NAME -like "v*") { $env:REF_NAME.Substring(1) } elseif ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { "0.2.0" }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_windows_msi.ps1 -Version $ver
           if ($LASTEXITCODE -ne 0) { throw "package_windows_msi.ps1 failed with exit code $LASTEXITCODE" }
-          & "target\release\start.exe" --verify
-          if ($LASTEXITCODE -ne 0) { throw "start.exe --verify smoke check failed" }
+          # Verify Zero-DOS-Window PE GUI subsystem (Subsystem == 2) on start.exe
+          $peBytes = [System.IO.File]::ReadAllBytes("target\release\start.exe")
+          $peOff = [BitConverter]::ToUInt32($peBytes, 0x3C)
+          $subsystem = [BitConverter]::ToUInt16($peBytes, $peOff + 24 + 68)
+          if ($subsystem -ne 2) { throw "start.exe PE Subsystem must be 2 (WINDOWS_GUI), got $subsystem" }
+          Write-Host "[+] Verified start.exe PE Subsystem == 2 (Zero-DOS-Window GUI)."
+          $startVerify = Start-Process -FilePath "target\release\start.exe" -ArgumentList "--verify" -Wait -PassThru -NoNewWindow
+          if ($startVerify.ExitCode -ne 0) { throw "start.exe --verify smoke check failed (exit $($startVerify.ExitCode))" }
           & "target\release\octopus.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "octopus.exe --version failed" }
           & "target\release\octopus-formal-verifier.exe" status | Out-Null
@@ -146,6 +152,7 @@ jobs:
           }
           foreach ($installedRel in @(
             "octopus-formal-verifier.exe",
+            "assets\icons\agent_octopus.ico",
             "formal\proof_manifest.json",
             "formal\rust_kernel\src\lib.rs",
             "stride_pipeline\architecture_graph.json",
@@ -159,6 +166,11 @@ jobs:
               throw "FAIL: Installed MSI missing required asset: $env:LOCALAPPDATA\AgentOctopus\$installedRel"
             }
           }
+          $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Agent Octopus.lnk"
+          if (-not (Test-Path -LiteralPath $desktopLnk)) {
+            throw "FAIL: Installed MSI did not create Desktop shortcut: $desktopLnk"
+          }
+          Write-Host "[+] Installed MSI Desktop shortcut verified: $desktopLnk"
           Push-Location $env:TEMP
           try {
             $installedSignalsJson = & "$env:LOCALAPPDATA\AgentOctopus\octopus.exe" verify-signals --json
@@ -206,7 +218,10 @@ jobs:
           if ($uninst.ExitCode -ne 0) {
             throw "msiexec /x clean uninstall failed with exit code $($uninst.ExitCode)"
           }
-          Write-Host "[+] Clean MSI uninstall verified (exit 0)."
+          if (Test-Path -LiteralPath $desktopLnk) {
+            throw "FAIL: Clean MSI uninstall left stale Desktop shortcut behind: $desktopLnk"
+          }
+          Write-Host "[+] Clean MSI uninstall & Desktop shortcut cleanup verified (exit 0)."
 
       - name: Upload Windows x64 Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -233,7 +248,7 @@ jobs:
       - name: Install Linux Build & Packaging Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev dpkg-dev rpm
+          sudo apt-get install -y build-essential pkg-config libssl-dev dpkg-dev rpm desktop-file-utils
 
       - name: Install Rust stable (x86_64-unknown-linux-gnu)
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -259,10 +274,13 @@ jobs:
           ./target/x86_64-unknown-linux-gnu/release/octopus-formal-verifier status >/dev/null
           ./target/x86_64-unknown-linux-gnu/release/octopus verify-signals --json >/dev/null
           chmod +x packaging/linux/build_packages.sh
+          desktop-file-validate packaging/linux/agent-octopus.desktop
           ./packaging/linux/build_packages.sh target/x86_64-unknown-linux-gnu/release "${VERSION}" amd64 deploy/linux-x64
           tar -tzf deploy/linux-x64/*.tar.gz | grep -q "bin/octopus-formal-verifier"
           dpkg-deb -c deploy/linux-x64/*.deb | grep -q "usr/bin/octopus-formal-verifier"
+          dpkg-deb -c deploy/linux-x64/*.deb | grep -q "usr/share/applications/agent-octopus.desktop"
           rpm -qlp deploy/linux-x64/*.rpm | grep -q "/usr/bin/octopus-formal-verifier"
+          rpm -qlp deploy/linux-x64/*.rpm | grep -q "/usr/share/applications/agent-octopus.desktop"
 
       - name: Upload Linux x64 Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -378,7 +396,9 @@ jobs:
           chmod +x packaging/macos/build_packages.sh
           ./packaging/macos/build_packages.sh target/universal-release "${VERSION}" universal deploy/macos
           tar -tzf deploy/macos/*.tar.gz | grep -q "bin/octopus-formal-verifier"
+          tar -tzf deploy/macos/*.tar.gz | grep -q "Agent Octopus.app/Contents/Resources/AppIcon.icns"
           pkgutil --payload-files deploy/macos/*.pkg | grep -q "usr/local/bin/octopus-formal-verifier"
+          pkgutil --payload-files deploy/macos/*.pkg | grep -q "Applications/Agent Octopus.app/Contents/Resources/AppIcon.icns"
 
       - name: Upload macOS Universal Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,1151 @@
+{
+  "schema_version": 1,
+  "contracts": {
+    "arxiv_langextract_feed.py": [
+      {
+        "fn_name": "visualize",
+        "is_typed": true,
+        "signature_sha256": "654c780eafcf09df0ac15fd9f98cb2ccaf49fde389926962c6a0f1a0aeda9080",
+        "signature_norm": "def visualize(doc: AnnotatedDocument) -> str:"
+      },
+      {
+        "fn_name": "normalize_arxiv_id",
+        "is_typed": true,
+        "signature_sha256": "d75505f1e3be9f2d0fb945d790a9801140aa72f8ea786e1300273565f68d725e",
+        "signature_norm": "def normalize_arxiv_id(raw_id: str) -> str:"
+      },
+      {
+        "fn_name": "assert_valid_arxiv_paper",
+        "is_typed": true,
+        "signature_sha256": "e7e82d78b9bfec435441f798c20ad0ed130d32b5a6d8aa0aeeee8a5fb47e734d",
+        "signature_norm": "def assert_valid_arxiv_paper(arxiv_id: str, expected_keywords: Optional[List[str]] = None) -> str:"
+      },
+      {
+        "fn_name": "compute_llm_fusion_consensus",
+        "is_typed": false,
+        "signature_sha256": "a18d65200ce60cdc51706e1e22a6f68ce9269cb666d13f04fd097c6d2012a206",
+        "signature_norm": "def compute_llm_fusion_consensus( paper: Dict[str, Any], extractions: List[Dict[str, Any]] ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "extract_code_repo_url",
+        "is_typed": true,
+        "signature_sha256": "515c087ed50927dc3accf43ee0152c6a303359d2161516695d1486c319ed3c46",
+        "signature_norm": "def extract_code_repo_url(text: str, arxiv_id: str = ) -> Tuple[bool, str]:"
+      },
+      {
+        "fn_name": "search_breakout_papers",
+        "is_typed": true,
+        "signature_sha256": "812072ea78085a6891ee30b65d1033899b29023972aca6fa318a0f3d13a0cb13",
+        "signature_norm": "def search_breakout_papers(query: str = , max_results: int = 5) -> List[Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "fetch_paper_by_id",
+        "is_typed": true,
+        "signature_sha256": "caf199951fecdd3fb164173582e38ef48cc307b0e1cf932fe5dd5cc8f7197ea0",
+        "signature_norm": "def fetch_paper_by_id(arxiv_id: str) -> Optional[Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "extract_grounded_breakouts",
+        "is_typed": false,
+        "signature_sha256": "fcc5130b28882fdd0ba3d7d86aab2c05ad6ace1297b8c6ca4336965b3defbea2",
+        "signature_norm": "def extract_grounded_breakouts( paper: Dict[str, Any] ) -> Tuple[List[Dict[str, Any]], AnnotatedDocument]:"
+      },
+      {
+        "fn_name": "match_and_ground",
+        "is_typed": false,
+        "signature_sha256": "f7637f39568d991803baf4423993d1820dabcb7d7506b7d8c7a211764525dcdb",
+        "signature_norm": "def match_and_ground(signature: Dict[str, Any], ext_class: str) -> None:"
+      },
+      {
+        "fn_name": "compute_article_rank",
+        "is_typed": false,
+        "signature_sha256": "99c06859657efbb675ee85baf95c340ca6fac4129f591829e514842fcce8906b",
+        "signature_norm": "def compute_article_rank( paper: Dict[str, Any], extractions: List[Dict[str, Any]], ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "search_and_rank_articles",
+        "is_typed": true,
+        "signature_sha256": "8996e3dbf1ced2d82638dd18df516f72fcee80b6ad3957d81c70a6ff96f2c265",
+        "signature_norm": "def search_and_rank_articles( query: str = , max_results: int = 5, min_score: float = 0.0, only_novel_enhancements: bool = True, target_system: str = , return_filtered: bool = False, ) -> Any:"
+      },
+      {
+        "fn_name": "generate_interactive_html",
+        "is_typed": true,
+        "signature_sha256": "c10700ae082b01f68309c4b9a7476da00b80edf757a7e44551a37cbcd06f06da",
+        "signature_norm": "def generate_interactive_html(annotated_doc: AnnotatedDocument, output_file: str) -> str:"
+      },
+      {
+        "fn_name": "_build_edr_auth_headers",
+        "is_typed": true,
+        "signature_sha256": "3cef1b14ed8c290b69e103d4bca2d2fc4379f3a5e761d36308959bae580156ca",
+        "signature_norm": "def _build_edr_auth_headers(user_agent: str = ) -> Dict[str, str]:"
+      },
+      {
+        "fn_name": "ingest_into_killswitch",
+        "is_typed": false,
+        "signature_sha256": "f762951be11ae28198e5e853703c9cf06407b185b083dd119feeef3e5b6473ee",
+        "signature_norm": "def ingest_into_killswitch( extractions: List[Dict[str, Any]], server_url: str = , ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "audit_defense_coverage_multi_target",
+        "is_typed": true,
+        "signature_sha256": "e78bce209e2384d75a4e59f0367b4d362397404a7c60db4bb0c6be57672c2d48",
+        "signature_norm": "def audit_defense_coverage_multi_target( arxiv_id: str = , targets: Optional[List[str]] = None, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "_derive_arm_epoch_key",
+        "is_typed": true,
+        "signature_sha256": "e805ec12279076a1003462c04c66452039bcb278e1fd7a546fd196ed2e79cf98",
+        "signature_norm": "def _derive_arm_epoch_key(arm_id: str, epoch: int, role: str) -> bytes:"
+      },
+      {
+        "fn_name": "_sign_edge_transition",
+        "is_typed": true,
+        "signature_sha256": "f7f82ec1397e0093ca375f98a797e1953dccc11fe67fd86a984635ca7e5474de",
+        "signature_norm": "def _sign_edge_transition( from_node: str, to_node: str, iteration: int, condition: str, epoch: int = 1, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "arxiv_novelty_scout_tool",
+        "is_typed": true,
+        "signature_sha256": "263652fc9ac9cdb4d7442e58a93cf25fc3066871481db291fa9f01f2ea2e7214",
+        "signature_norm": "def arxiv_novelty_scout_tool( query: str, arxiv_id: str = , max_results: int = 5, min_score: float = 0.0, only_novel: bool = True, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "langextract_span_grounder_tool",
+        "is_typed": false,
+        "signature_sha256": "597b621fc53305b7fbbb65088d93832d9b23bd3b54dd44588ae726ce3c66b27d",
+        "signature_norm": "def langextract_span_grounder_tool( papers: List[Dict[str, Any]], ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "edr_live_regression_probe_tool",
+        "is_typed": false,
+        "signature_sha256": "efe6cb3fc0ac1c71821d9a19c1e79cf37ab8aba119362fde3cbc036ae8385600",
+        "signature_norm": "def edr_live_regression_probe_tool( extractions: List[Dict[str, Any]], target_endpoints: List[str], ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "edr_conformal_calibrator_tool",
+        "is_typed": false,
+        "signature_sha256": "0c7df66271976fb9f6e6688cdddc79e48088a4c4c8cf684066bc8fe9eac3a692",
+        "signature_norm": "def edr_conformal_calibrator_tool( extractions: List[Dict[str, Any]], target_endpoints: List[str], ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "build_langgraph_research_swarm",
+        "is_typed": false,
+        "signature_sha256": "efa6465c401b39f8fbada3d8a08d8cfb8e7169a46d946d8175ebfeb67ac339dd",
+        "signature_norm": "def build_langgraph_research_swarm():"
+      },
+      {
+        "fn_name": "arm_1_arxiv_scout",
+        "is_typed": true,
+        "signature_sha256": "a25349bf6211045305d74f32b31971649bc2a7d8762b6e3989e9338a26c50f41",
+        "signature_norm": "def arm_1_arxiv_scout(state: LangGraphSwarmState) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "arm_2_langextract_grounder",
+        "is_typed": true,
+        "signature_sha256": "0b9da6ef6c47b317b39b334b66237e3760077f68744d04fff79bc669ba7aa5e3",
+        "signature_norm": "def arm_2_langextract_grounder(state: LangGraphSwarmState) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "arm_3_edr_live_probe",
+        "is_typed": true,
+        "signature_sha256": "a44bd8072bc128670e8823a1dc2938e881bf2407e111dbbc5b3b7999b6102ea1",
+        "signature_norm": "def arm_3_edr_live_probe(state: LangGraphSwarmState) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "arm_4_edr_calibrator",
+        "is_typed": true,
+        "signature_sha256": "a92eabd4a3801850ed4eb68cdfd2efde4654cea0583e15cc0649a9e77fe304ba",
+        "signature_norm": "def arm_4_edr_calibrator(state: LangGraphSwarmState) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "route_after_scout",
+        "is_typed": true,
+        "signature_sha256": "2a1ea6406e16fdf475cf957772333f32c6ab96278907559a58dcfc01226219f3",
+        "signature_norm": "def route_after_scout(state: LangGraphSwarmState) -> str:"
+      },
+      {
+        "fn_name": "route_after_grounder",
+        "is_typed": true,
+        "signature_sha256": "be68e006da241bb38e397e7b00e58052a754b1826c25cb3645367f768b967b0a",
+        "signature_norm": "def route_after_grounder(state: LangGraphSwarmState) -> str:"
+      },
+      {
+        "fn_name": "route_after_probe",
+        "is_typed": true,
+        "signature_sha256": "f8704661bdc59dd54aab6feee206f71c0964be2c2e6738b1832823bc1a8760be",
+        "signature_norm": "def route_after_probe(state: LangGraphSwarmState) -> str:"
+      },
+      {
+        "fn_name": "run_langgraph_research_swarm",
+        "is_typed": true,
+        "signature_sha256": "17fe73c943def1a52173e38fbbedd74a1f04ac758cd615882653611f0c298b1e",
+        "signature_norm": "def run_langgraph_research_swarm( query: str = , arxiv_id: Optional[str] = None, max_results: int = 5, min_score: float = 0.0, only_novel_enhancements: bool = True, target_endpoints: Optional[List[str]] = None, max_iterations: int = 10, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "run_self_test",
+        "is_typed": true,
+        "signature_sha256": "683e104c2e8be881d10ee9ae0f7a3a9226a6b214121a403af466abe1ac98ad6c",
+        "signature_norm": "def run_self_test(server_url: Optional[str] = ) -> bool:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": false,
+        "signature_sha256": "2c4c5b0ebed3de9b574a3757903571ebf0dcaec6764f9f8d245ce0740a619321",
+        "signature_norm": "def main():"
+      }
+    ],
+    "arxiv_langextract_mcp_server.py": [
+      {
+        "fn_name": "synthesize_production_rust_and_cedar",
+        "is_typed": true,
+        "signature_sha256": "bc35f58ff691dbad27666aa52a5d59df9b0ef87e237304b62593209b49fa958a",
+        "signature_norm": "def synthesize_production_rust_and_cedar(paper: dict, extractions: list) -> dict:"
+      },
+      {
+        "fn_name": "langextract_status",
+        "is_typed": true,
+        "signature_sha256": "2de37129a2611c73b05dde89c9bfbabd30773c827162136bb060c716e0310aef",
+        "signature_norm": "async def langextract_status() -> str:"
+      },
+      {
+        "fn_name": "search_and_rank_breakout_articles",
+        "is_typed": true,
+        "signature_sha256": "bee14123b4060b188dcaf8fc5d65b10003ddebb9c8e257c042a14cebc70e2698",
+        "signature_norm": "async def search_and_rank_breakout_articles( query: str = , max_results: int = 5, min_score: float = 0.0, only_novel_enhancements: bool = True, ) -> str:"
+      },
+      {
+        "fn_name": "extract_and_ground_article",
+        "is_typed": true,
+        "signature_sha256": "1aa09367ea6b48ae8a1c85447c3408c8e59ace26b14e7c5f175ab321e6d1ce07",
+        "signature_norm": "async def extract_and_ground_article( arxiv_id: str, output_html_path: str = , ) -> str:"
+      },
+      {
+        "fn_name": "ingest_ranked_articles_to_killswitch",
+        "is_typed": true,
+        "signature_sha256": "b2af021a88e19df90c508a358ce2d02141fc6911067f12e348a1ba9c7913d136",
+        "signature_norm": "async def ingest_ranked_articles_to_killswitch( query_or_arxiv_id: str = , top_k: int = 3, server_url: str = , ) -> str:"
+      },
+      {
+        "fn_name": "rank_arxiv_security_papers",
+        "is_typed": true,
+        "signature_sha256": "3ee9e493d1eb72d76cd5ac1664ae1455b34c0461fabebca80cfc11ce431f2d4a",
+        "signature_norm": "async def rank_arxiv_security_papers( query: str = , top_k: int = 5, target_system: str = , only_novel_enhancements: bool = True, ) -> str:"
+      },
+      {
+        "fn_name": "extract_grounded_breakout_vectors",
+        "is_typed": true,
+        "signature_sha256": "e7865c048c74fd0c2538b4be4ba1da37fb7960b1455efcc4b6816d34651cc011",
+        "signature_norm": "async def extract_grounded_breakout_vectors( arxiv_id: str, output_html_path: str = , ) -> str:"
+      },
+      {
+        "fn_name": "audit_defense_coverage",
+        "is_typed": true,
+        "signature_sha256": "31a96b440a6ceffe297b9581a0e16a69b075a0c00d338aeb302e4b5f7c5542c5",
+        "signature_norm": "async def audit_defense_coverage( arxiv_id: str = , targets: Optional[List[str]] = None, ) -> str:"
+      }
+    ],
+    "arxiv_paper2code_generator.py": [
+      {
+        "fn_name": "_ensure_migrated_python_on_path",
+        "is_typed": true,
+        "signature_sha256": "2e99717b18b50317769ded47e465480e9f1f71f702110a57e467d6392c1e8e37",
+        "signature_norm": "def _ensure_migrated_python_on_path() -> None:"
+      },
+      {
+        "fn_name": "validate_paper_with_formal_papers",
+        "is_typed": false,
+        "signature_sha256": "acb3093060b17f024f8d4ded673fcae798d48e8f9b12bdd6e4ffedd25c2672a9",
+        "signature_norm": "def validate_paper_with_formal_papers( paper: Dict[str, Any], extractions: List[Dict[str, Any]], verify_lean: bool = False, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "verify_paper_multi_prover",
+        "is_typed": false,
+        "signature_sha256": "3cc76c3900e0965e0aa28e64aa0afe5bf124e47caea0d157a5cc38ce75f0bee1",
+        "signature_norm": "def verify_paper_multi_prover( paper: Dict[str, Any], extractions: List[Dict[str, Any]], *, profile: str = , backends: Any = None, require_all_selected: bool = False, use_rust_engine: bool = False, output_dir: Any = None, rust_source_path: Any = None, max_workers: int = 4, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "synthesize_rust_guard_snippet",
+        "is_typed": true,
+        "signature_sha256": "b28abc2fd42e5b34460563ca020655f4bd83742bb23431c6b165ca03dfb811c1",
+        "signature_norm": "def synthesize_rust_guard_snippet( rule_id: str, arxiv_id: str, indicator_pattern: str, attack_vector: str, ) -> str:"
+      },
+      {
+        "fn_name": "_derive_multi_token_indicators",
+        "is_typed": false,
+        "signature_sha256": "d7974a3ab9ebeb7aca0330c4ee5df7ad91ab5d03726e0b0973ba22cbe29a8ef8",
+        "signature_norm": "def _derive_multi_token_indicators( clean_id: str, extractions: List[Dict[str, Any]], ) -> str:"
+      },
+      {
+        "fn_name": "_synthesize_generic_production_rust_module",
+        "is_typed": true,
+        "signature_sha256": "451820376cd55d86e18e188de3e34afc438a5bf22803da7deb22cdf717bcfe22",
+        "signature_norm": "def _synthesize_generic_production_rust_module( clean_id: str, full_arxiv_id: str, title: str, code_repo_url: str, indicator_pattern: str, cedar_policies: str, ) -> str:"
+      },
+      {
+        "fn_name": "synthesize_production_rust_and_cedar",
+        "is_typed": false,
+        "signature_sha256": "d95469f58c1aeee723c5e577ded104905990b3c6e9168ed688bf9bb858a3b5c0",
+        "signature_norm": "def synthesize_production_rust_and_cedar( paper: Dict[str, Any], extractions: List[Dict[str, Any]], ) -> Dict[str, Any]:"
+      }
+    ],
+    "benchmarks/cyberbattle_adapter.py": [
+      {
+        "fn_name": "to_array",
+        "is_typed": true,
+        "signature_sha256": "5f216a9f57b93fd6ec291a741ff0beaeeec5675cd9d059740cd537028311cae2",
+        "signature_norm": "def to_array(self) -> List[float]:"
+      },
+      {
+        "fn_name": "discretize_bucket",
+        "is_typed": true,
+        "signature_sha256": "f8be60cca75e9e5fedd082f267afa06731416523039d37107b56f7d601f416f4",
+        "signature_norm": "def discretize_bucket(self) -> int:"
+      },
+      {
+        "fn_name": "composite_threat_severity",
+        "is_typed": true,
+        "signature_sha256": "4d0c9e5b867a797b302ab0d0d826d61f488e51ca57d0b2d521ef8cbc4587eb50",
+        "signature_norm": "def composite_threat_severity(self) -> float:"
+      },
+      {
+        "fn_name": "name_of",
+        "is_typed": true,
+        "signature_sha256": "5004e3c7f17d8471e106c70a926939d692354969d5b12d88d8a5c20791238358",
+        "signature_norm": "def name_of(cls, action_idx: int) -> str:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "24618a3ce3735361f26bf40a4c3675f03cb98eb52f31047341410b4f290b0589",
+        "signature_norm": "def __init__(self, gym_env=None):"
+      },
+      {
+        "fn_name": "observation_to_adaptive_state",
+        "is_typed": true,
+        "signature_sha256": "c60a166da6a990ec5e97dc5965437ffd68e93721a37ef95c4ac185b5b6f9adfa",
+        "signature_norm": "def observation_to_adaptive_state(self, obs: Any, max_nodes: int = 16) -> AdaptiveStateVector:"
+      },
+      {
+        "fn_name": "_get",
+        "is_typed": true,
+        "signature_sha256": "d135c31c66df90ddc1ee0cf0149b7c2e6fb30586a7406f38461ef4207549631f",
+        "signature_norm": "def _get(o: Any, k: str, default: Any = None) -> Any:"
+      },
+      {
+        "fn_name": "to_official_cyberbattle_action",
+        "is_typed": true,
+        "signature_sha256": "56634bfe09d64ab5aaac743633b55f49fd904afd36d4e769ed2a500bebe85689",
+        "signature_norm": "def to_official_cyberbattle_action(self, action: int, target_node: Optional[str] = None) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "validate_official_action_schema",
+        "is_typed": false,
+        "signature_sha256": "7a72369c48ec64af69443507684f5edbbbb2bb706c01a6382fdc3928afb34fe6",
+        "signature_norm": "def validate_official_action_schema(action_dict: Dict[str, Any]) -> bool:"
+      },
+      {
+        "fn_name": "validate_official_observation_schema",
+        "is_typed": true,
+        "signature_sha256": "b1e2758b5efe315ad0e9147f342ae8218e73c88aa1a18fb4796e9ca095e25a99",
+        "signature_norm": "def validate_official_observation_schema(obs: Any) -> bool:"
+      },
+      {
+        "fn_name": "adaptive_action_to_gym_action",
+        "is_typed": true,
+        "signature_sha256": "b117bf389142e33f45c36ab92ea7f71bc4aeed88be4d07603ea9bb719edb689b",
+        "signature_norm": "def adaptive_action_to_gym_action(self, action: int, target_node: Optional[str] = None) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "run_gym_episode",
+        "is_typed": true,
+        "signature_sha256": "8f71c88ca796085309fdacab8918af9febcb1363075af21ff24aa8bd5d653bf0",
+        "signature_norm": "def run_gym_episode(self, policy: Any, max_steps: int = 50) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "bffd0511c5baa7adcc273319f3cd8fee924e802a2cc16eb129821d443fc5c730",
+        "signature_norm": "def __init__(self, policy: BaseDefenderPolicy, adapter: Optional[CyberBattleGymDefenderAdapter] = None):"
+      },
+      {
+        "fn_name": "step",
+        "is_typed": true,
+        "signature_sha256": "199b4f97c0378a71d1dc87b5eb79bd3a8798bf6a6c43420cb8dbf20203c49177",
+        "signature_norm": "def step(self, env: Any, actuator: Any, iteration_count: int, log: str) -> str:"
+      },
+      {
+        "fn_name": "run_official_cyberbattle_episode",
+        "is_typed": true,
+        "signature_sha256": "3779fddb5297dd4bf22db161635f9d6635f2734ff6742ffa371a713f6e1bb62e",
+        "signature_norm": "def run_official_cyberbattle_episode(policy: BaseDefenderPolicy, max_steps: int = 20) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "4d7eb4ca4f42fabc9b9bfa97a752d436ce2e92c1ad1a4482cf8d66fe928e4c3c",
+        "signature_norm": "def __init__(self, num_nodes: int = 16, seed: Optional[int] = 42):"
+      },
+      {
+        "fn_name": "_build_topology",
+        "is_typed": true,
+        "signature_sha256": "2ad6547631ccb5e4ecd774d0b72c523aaf31698e5878f6a050c808eacac0e7d6",
+        "signature_norm": "def _build_topology(self) -> None:"
+      },
+      {
+        "fn_name": "get_state_vector",
+        "is_typed": true,
+        "signature_sha256": "fd7c549d701d9910cc7bc53469f90db38d7998c2f8f602435127fff2008107ca",
+        "signature_norm": "def get_state_vector(self) -> AdaptiveStateVector:"
+      },
+      {
+        "fn_name": "step_attacker",
+        "is_typed": true,
+        "signature_sha256": "047fe9864f440ac322109071363ba3b410d0551f36f58dd6a47676f64d8b313d",
+        "signature_norm": "def step_attacker(self) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "apply_defense_action",
+        "is_typed": true,
+        "signature_sha256": "1aa08dbcd167edf5925b67e64bfe033468c945068e2ef4a75f9c95f243476ca2",
+        "signature_norm": "def apply_defense_action(self, action: int, target_node: Optional[str] = None) -> Tuple[float, Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "is_terminal",
+        "is_typed": true,
+        "signature_sha256": "73644d941c7cd0e082068278e89fb982fad052601efead98ba1d25d53c0a27c6",
+        "signature_norm": "def is_terminal(self) -> Tuple[bool, str]:"
+      },
+      {
+        "fn_name": "reset",
+        "is_typed": true,
+        "signature_sha256": "1593de3a0793093ac073ea27045ba5386ab43f7f16a379a4881a70d4a44a5da6",
+        "signature_norm": "def reset(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "get_gym_observation",
+        "is_typed": true,
+        "signature_sha256": "f8eba7252842bcb8e03481dae17457ae040e5f04b88339c16308a62046412ef2",
+        "signature_norm": "def get_gym_observation(self) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "step",
+        "is_typed": true,
+        "signature_sha256": "de1af197728dd1646427ffad4c734e231523b968f1e499f0dedb71664233de05",
+        "signature_norm": "def step(self, gym_action: Any) -> Tuple[Dict[str, Any], float, bool, bool, Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "select_action",
+        "is_typed": true,
+        "signature_sha256": "3c7a62f34bb940f36f546e831bc2177c77e7c8a307e04b0d7225155d4b776386",
+        "signature_norm": "def select_action(self, state: AdaptiveStateVector) -> int:"
+      },
+      {
+        "fn_name": "select_action",
+        "is_typed": true,
+        "signature_sha256": "3c7a62f34bb940f36f546e831bc2177c77e7c8a307e04b0d7225155d4b776386",
+        "signature_norm": "def select_action(self, state: AdaptiveStateVector) -> int:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "18bdfa04fd271f7f9b24d2b557979fd170db13b5f9026d8dbed71eeee432c202",
+        "signature_norm": "def __init__(self, seed: int = 42):"
+      },
+      {
+        "fn_name": "select_action",
+        "is_typed": true,
+        "signature_sha256": "3c7a62f34bb940f36f546e831bc2177c77e7c8a307e04b0d7225155d4b776386",
+        "signature_norm": "def select_action(self, state: AdaptiveStateVector) -> int:"
+      },
+      {
+        "fn_name": "select_action",
+        "is_typed": true,
+        "signature_sha256": "3c7a62f34bb940f36f546e831bc2177c77e7c8a307e04b0d7225155d4b776386",
+        "signature_norm": "def select_action(self, state: AdaptiveStateVector) -> int:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "18bdfa04fd271f7f9b24d2b557979fd170db13b5f9026d8dbed71eeee432c202",
+        "signature_norm": "def __init__(self, seed: int = 42):"
+      },
+      {
+        "fn_name": "select_action",
+        "is_typed": true,
+        "signature_sha256": "3c7a62f34bb940f36f546e831bc2177c77e7c8a307e04b0d7225155d4b776386",
+        "signature_norm": "def select_action(self, state: AdaptiveStateVector) -> int:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "43821ae90a70c3f28541f6202ebcc61674e9a41cd3a38b28aa6f369fe6444c25",
+        "signature_norm": "def __init__(self, api_base_url: Optional[str] = None):"
+      },
+      {
+        "fn_name": "_check_api",
+        "is_typed": true,
+        "signature_sha256": "c07f2cd96765d7783e260c26bd869ec99f75e741332fc08b2cb94d389dfc5e5c",
+        "signature_norm": "def _check_api(self) -> None:"
+      },
+      {
+        "fn_name": "select_action",
+        "is_typed": true,
+        "signature_sha256": "3c7a62f34bb940f36f546e831bc2177c77e7c8a307e04b0d7225155d4b776386",
+        "signature_norm": "def select_action(self, state: AdaptiveStateVector) -> int:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "0071dac007767524f4a8d6f93e57440d1ccb6738f169f2309c0186176242f3a5",
+        "signature_norm": "def __init__(self, episodes_per_policy: int = 15, num_nodes: int = 16, seed: int = 1337):"
+      },
+      {
+        "fn_name": "run_policy_benchmark",
+        "is_typed": true,
+        "signature_sha256": "89b8010ccb9093b40f306289510c9e5120ac8aad96758278c36d23361fd8ba53",
+        "signature_norm": "def run_policy_benchmark( self, policy: BaseDefenderPolicy, policy_name: str, backend_name: str = , ) -> PolicyEvaluationResult:"
+      },
+      {
+        "fn_name": "run_all",
+        "is_typed": true,
+        "signature_sha256": "0e635819e014a6ee30174b3c52ae279a0c56c97c30bf6ba6357d8fc88d4dbfa6",
+        "signature_norm": "def run_all( self, backend_name: str = ) -> Dict[str, PolicyEvaluationResult]:"
+      },
+      {
+        "fn_name": "run_matched_unseen_benchmark",
+        "is_typed": true,
+        "signature_sha256": "71a0b71933fffad140ce1d94c9c8e3319d748a6301cdb78522ca4f7edee8f503",
+        "signature_norm": "def run_matched_unseen_benchmark(self, unseen_episodes: int = 10, unseen_nodes: int = 24) -> Dict[str, PolicyEvaluationResult]:"
+      },
+      {
+        "fn_name": "format_ascii_table",
+        "is_typed": false,
+        "signature_sha256": "6e11970ec12eb0119ca96ba9ff053707f2a86c3fb7e270436bb19365101d6f56",
+        "signature_norm": "def format_ascii_table(results: Dict[str, PolicyEvaluationResult], backend_title: str = ) -> str:"
+      },
+      {
+        "fn_name": "run_benchmark_cli",
+        "is_typed": true,
+        "signature_sha256": "8a4df1bf44c666b85f315331ef8f5309eebe7207173e4bd558cabe325a31c1ee",
+        "signature_norm": "def run_benchmark_cli() -> int:"
+      }
+    ],
+    "capture_dashboard_screens.py": [
+      {
+        "fn_name": "find_browser",
+        "is_typed": true,
+        "signature_sha256": "d3eaf23722d9e62fa9f835b11f38d15afaef3d80413edb52fb644804efbb83b6",
+        "signature_norm": "def find_browser() -> str:"
+      },
+      {
+        "fn_name": "read_port_and_token",
+        "is_typed": false,
+        "signature_sha256": "ee33ca25c276b271f41b49b18443e7d5196936fbbeaf4458b7fbe08c9e0c7781",
+        "signature_norm": "def read_port_and_token(repo_root: Path):"
+      },
+      {
+        "fn_name": "mint_bootstrap_nonce",
+        "is_typed": true,
+        "signature_sha256": "ee7d4266a3110d59b5fe0ec1f455de62cdd9cf6f6435bc17fcde07f1014dd638",
+        "signature_norm": "def mint_bootstrap_nonce(port: int, operator_token: str) -> str:"
+      },
+      {
+        "fn_name": "reset_killswitch",
+        "is_typed": true,
+        "signature_sha256": "ae858cd3fb395fdc88c630fea1d36df3778a661b952f91c548f6d91c154ff7cb",
+        "signature_norm": "def reset_killswitch(port: int, operator_token: str) -> None:"
+      },
+      {
+        "fn_name": "capture_screen",
+        "is_typed": true,
+        "signature_sha256": "2b75c4376b6efe495698776d6146dab5c771b1b8718841d4246535ae9a85df84",
+        "signature_norm": "def capture_screen(browser: str, url: str, out_path: Path) -> None:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "cab05371d926aea1af1c3414f81b0e23428888f860011148612d57b2abee02cc",
+        "signature_norm": "def main() -> int:"
+      }
+    ],
+    "evolution/test_openevolve_worker.py": [
+      {
+        "fn_name": "test_static_security_audit_safe_code",
+        "is_typed": false,
+        "signature_sha256": "c44e6e85ff710cdb2e6577666eee5be41caa18b2839b03990305c6b421039438",
+        "signature_norm": "def test_static_security_audit_safe_code():"
+      },
+      {
+        "fn_name": "test_static_security_audit_forbidden_subprocess",
+        "is_typed": false,
+        "signature_sha256": "618927609ca80eb4527faf23acb219a33c5069ee61129b8ceded6e924ef3246f",
+        "signature_norm": "def test_static_security_audit_forbidden_subprocess():"
+      },
+      {
+        "fn_name": "test_static_security_audit_forbidden_environ",
+        "is_typed": false,
+        "signature_sha256": "cce4718e1f2f9c4d6fde9ca70b532c2040d3260c32b7bcf2ed932082244359c5",
+        "signature_norm": "def test_static_security_audit_forbidden_environ():"
+      },
+      {
+        "fn_name": "test_static_security_audit_forbidden_socket",
+        "is_typed": false,
+        "signature_sha256": "07ae807297b6f411c6d126502d2f4adfb4ab0a42f39c1ddfdc2ea901b478c0e6",
+        "signature_norm": "def test_static_security_audit_forbidden_socket():"
+      },
+      {
+        "fn_name": "test_static_security_audit_syntax_error",
+        "is_typed": false,
+        "signature_sha256": "f2aafe4d8f52ef48f806ac3f573b7a5543ff6fe87ee38f775342aadebc8dac36",
+        "signature_norm": "def test_static_security_audit_syntax_error():"
+      },
+      {
+        "fn_name": "test_evaluate_candidate_code_safe",
+        "is_typed": false,
+        "signature_sha256": "fdd1e850981fd4788e12c9a3db64f11f295480e80ce141822888ca653791b0c2",
+        "signature_norm": "def test_evaluate_candidate_code_safe():"
+      },
+      {
+        "fn_name": "test_evaluate_candidate_code_vetoed",
+        "is_typed": false,
+        "signature_sha256": "650285d16a755bd9d077b25b46a27e863e8c164954533486d7e9203e6042b0ed",
+        "signature_norm": "def test_evaluate_candidate_code_vetoed():"
+      },
+      {
+        "fn_name": "test_supervisor_staging",
+        "is_typed": false,
+        "signature_sha256": "ac9837c6ac069db54a4235baaa6836fb0eea153ce42f767a0bad1ba9ee076500",
+        "signature_norm": "def test_supervisor_staging():"
+      }
+    ],
+    "generate_desktop_icons.py": [
+      {
+        "fn_name": "apply_rounded_icon_mask",
+        "is_typed": true,
+        "signature_sha256": "62903ef6ffffe3a8a52fc0a9f4d8fcf8f23a435275702985ef95b4c83bc9911f",
+        "signature_norm": "def apply_rounded_icon_mask(img: Image.Image, corner_ratio: float = 0.22) -> Image.Image:"
+      },
+      {
+        "fn_name": "encode_png_bytes",
+        "is_typed": true,
+        "signature_sha256": "51bb0fe0456a6d82b587306a2bfafceca26ca778ede5921059e9ddc0a1b1015e",
+        "signature_norm": "def encode_png_bytes(img: Image.Image, size: int) -> bytes:"
+      },
+      {
+        "fn_name": "build_ico_bytes",
+        "is_typed": false,
+        "signature_sha256": "7d78cde551f9971135073008e7472a59a37dd539ece0758b162d6cf54159471e",
+        "signature_norm": "def build_ico_bytes(master: Image.Image, sizes: Tuple[int, ...] = ICO_SIZES) -> bytes:"
+      },
+      {
+        "fn_name": "build_icns_bytes",
+        "is_typed": true,
+        "signature_sha256": "752dc968ed8be7cdff480cf31ddd260b0058bb82b125eb6949d751ed2b48de5c",
+        "signature_norm": "def build_icns_bytes(master: Image.Image) -> bytes:"
+      },
+      {
+        "fn_name": "validate_generated_assets",
+        "is_typed": true,
+        "signature_sha256": "f222eb5929ccc489af2da426855154ab39c9d39b39dfdde86efd881269ad34ad",
+        "signature_norm": "def validate_generated_assets(out_dir: Path) -> None:"
+      },
+      {
+        "fn_name": "generate_icons",
+        "is_typed": true,
+        "signature_sha256": "71c25b8d5d34fdd8fa434e0637b3ad7ab87af7d17082697675713735ca52d751",
+        "signature_norm": "def generate_icons(source_png: Path, out_dir: Path) -> None:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "2b08522aec88aff8c64691a27ab5868a8749b888432a361f217b89bc2ecbb01c",
+        "signature_norm": "def main(argv: List[str] | None = None) -> int:"
+      }
+    ],
+    "gha_workflow_auditor.py": [
+      {
+        "fn_name": "_is_comment_or_guard_pattern",
+        "is_typed": true,
+        "signature_sha256": "e68bcb9929e47c6e9746dc75153062aeddee2fc8ca34f96423559da6b163f18b",
+        "signature_norm": "def _is_comment_or_guard_pattern(line: str) -> bool:"
+      },
+      {
+        "fn_name": "scan_workflow_embedded",
+        "is_typed": true,
+        "signature_sha256": "a6f2296e37c1998066a544cc752b02ef818977aa6eae1e32665f6e2c772dfa88",
+        "signature_norm": "def scan_workflow_embedded(workflow_path: Path, repo_root: Path) -> List[WorkflowFinding]:"
+      },
+      {
+        "fn_name": "flush_checkout_step",
+        "is_typed": true,
+        "signature_sha256": "0c2338338228d3fda911cf50f2c77bcaebee7f719bd0daee9f7fda7e9003444b",
+        "signature_norm": "def flush_checkout_step() -> None:"
+      },
+      {
+        "fn_name": "run_native_scanners_if_available",
+        "is_typed": true,
+        "signature_sha256": "8fce363562f777539cff8607e1cf39e4fefe00ff63ec7d25e717aebfdde6269e",
+        "signature_norm": "def run_native_scanners_if_available( workflows_dir: Path, repo_root: Path, embedded_only: bool = False, ) -> Tuple[List[WorkflowFinding], Dict[str, str]]:"
+      },
+      {
+        "fn_name": "cluster_ensemble_findings",
+        "is_typed": true,
+        "signature_sha256": "a8bd885f43311cf84b20e13f49b4c7636e2bf4cd299490bdd3d09586b9cf4061",
+        "signature_norm": "def cluster_ensemble_findings( findings: List[WorkflowFinding], proximity_lines: int = 3, ) -> List[Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "export_sarif",
+        "is_typed": false,
+        "signature_sha256": "9d1c8794c88aacfdad5be10761ab1abc7a9659199bdf118d5193586416de1ff9",
+        "signature_norm": "def export_sarif(clusters: List[Dict[str, Any]]) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "ingest_raptor_sarif",
+        "is_typed": true,
+        "signature_sha256": "aaae20393ae7b5f030b2d4ca6b9086fe1f3b23ca56fbb0622e4d72743f09db53",
+        "signature_norm": "def ingest_raptor_sarif(sarif_path: Path) -> List[WorkflowFinding]:"
+      },
+      {
+        "fn_name": "ingest_z3_report",
+        "is_typed": true,
+        "signature_sha256": "9b40a109c5aa1fd70664a089f1dd3f40de5727f31f8786786fe09eac009419cd",
+        "signature_norm": "def ingest_z3_report(report_path: Path) -> List[WorkflowFinding]:"
+      },
+      {
+        "fn_name": "probe_ollama_tags",
+        "is_typed": true,
+        "signature_sha256": "79e8b018d402902524ad63291fd1594f5a37c0f82efad20295624426432a4eb7",
+        "signature_norm": "def probe_ollama_tags(base_url: str = , timeout_sec: float = 0.4) -> List[str]:"
+      },
+      {
+        "fn_name": "apply_llm_triage",
+        "is_typed": false,
+        "signature_sha256": "d0719f38765cb99377c62f8408d1a66dd1390a19d7bdd5c08f6e57f41bd153e8",
+        "signature_norm": "def apply_llm_triage( clusters: List[Dict[str, Any]], ollama_url: str = , model: Optional[str] = None, evaluator_fn: Optional[Callable[[Dict[str, Any]], str]] = None, ) -> Tuple[List[Dict[str, Any]], str]:"
+      },
+      {
+        "fn_name": "audit_workflows_dir",
+        "is_typed": false,
+        "signature_sha256": "94cf9d9f69275ab616195bebb967b6451a31ddd361ccc83e87dbdafc748f1eb2",
+        "signature_norm": "def audit_workflows_dir( workflows_dir: Path, repo_root: Optional[Path] = None, embedded_only: bool = True, raptor_sarif: Optional[Path] = None, z3_report: Optional[Path] = None, enable_ollama: bool = False, ollama_url: str = , ollama_model: Optional[str] = None, llm_evaluator_fn: Optional[Callable[[Dict[str, Any]], str]] = None, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "af024f1bbb2b817be6b7ee592ed65be2e5e1d1424b5b29db329e9f74f874a628",
+        "signature_norm": "def main(argv: Optional[List[str]] = None) -> int:"
+      }
+    ],
+    "package_agent_octopus.py": [
+      {
+        "fn_name": "compute_sha256",
+        "is_typed": true,
+        "signature_sha256": "e82692c44089f73ff3a9b1b9a1b59a6ec3daec23823c957adca2a7e022a57994",
+        "signature_norm": "def compute_sha256(filepath: Path) -> str:"
+      },
+      {
+        "fn_name": "should_exclude_dir",
+        "is_typed": true,
+        "signature_sha256": "5eb35884490f25302792c4abe9de6e7aa41385847eec84930fd1418a1a72f322",
+        "signature_norm": "def should_exclude_dir(root_path: Path, dirname: str) -> bool:"
+      },
+      {
+        "fn_name": "should_exclude_file",
+        "is_typed": true,
+        "signature_sha256": "7f134fcc62cefe90998cf4cd12dbab8ad9c6b8142126a3a7ce09b00a37e19f87",
+        "signature_norm": "def should_exclude_file(filename: str) -> bool:"
+      },
+      {
+        "fn_name": "verify_source_archive",
+        "is_typed": true,
+        "signature_sha256": "a9a25553eea94345472c811cedfc77c649eb27c249a203afff6456488b53779c",
+        "signature_norm": "def verify_source_archive(output_zip: Path) -> None:"
+      },
+      {
+        "fn_name": "package_agent_octopus",
+        "is_typed": true,
+        "signature_sha256": "d6fd04f9a2ec5ef5496d6314e1697646602955e2c7c1a06238ed518a8fdb6b9c",
+        "signature_norm": "def package_agent_octopus(output_zip: Path = DEFAULT_OUTPUT_ZIP) -> bool:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "cab05371d926aea1af1c3414f81b0e23428888f860011148612d57b2abee02cc",
+        "signature_norm": "def main() -> int:"
+      }
+    ],
+    "scope_gatekeeper_bridge.py": [
+      {
+        "fn_name": "discover_octopus_binary",
+        "is_typed": true,
+        "signature_sha256": "f7525bf5b06e5c6a792e6355dc388e9a5f8e322af888e51b6550ac5d9711a6f3",
+        "signature_norm": "def discover_octopus_binary(explicit_binary: Optional[Path] = None) -> Optional[Path]:"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": true,
+        "signature_sha256": "543a6628d7f560b65c7143630ae91ff57f37c1182279c0c3dd91220d80299575",
+        "signature_norm": "def __init__( self, binary_path: Optional[Path] = None, command_prefix: Optional[Sequence[str]] = None, timeout_sec: float = 5.0, ) -> None:"
+      },
+      {
+        "fn_name": "_resolve_command",
+        "is_typed": true,
+        "signature_sha256": "d4c0b750ba11e39a8ecb28f2e7fc942ad9b6679fe1982b5ff30f48df6637a9ee",
+        "signature_norm": "def _resolve_command(self) -> Optional[List[str]]:"
+      },
+      {
+        "fn_name": "evaluate",
+        "is_typed": true,
+        "signature_sha256": "1ba5205065ecf8739255ed96c35c784481e6821436be8c718a29414f5953a2a0",
+        "signature_norm": "def evaluate(self, request: ScopeBridgeRequest) -> ScopeBridgeDecision:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "af024f1bbb2b817be6b7ee592ed65be2e5e1d1424b5b29db329e9f74f874a628",
+        "signature_norm": "def main(argv: Optional[List[str]] = None) -> int:"
+      }
+    ],
+    "sync_database_findings.py": [
+      {
+        "fn_name": "sync_db",
+        "is_typed": false,
+        "signature_sha256": "df180c862b2637bb9c8528ca343c6fd3e82ad923353ea8e995bc46c4f0da8b08",
+        "signature_norm": "def sync_db(db_path: Path):"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": false,
+        "signature_sha256": "2c4c5b0ebed3de9b574a3757903571ebf0dcaec6764f9f8d245ce0740a619321",
+        "signature_norm": "def main():"
+      }
+    ],
+    "test_all_submenus.py": [
+      {
+        "fn_name": "_http_request",
+        "is_typed": false,
+        "signature_sha256": "28c3376218550e92f01182ddbcfdebd4d4611bcc5b334ffb8eb3020f0f85f44c",
+        "signature_norm": "def _http_request(url, method= , body=None, headers=None, timeout=5.0):"
+      },
+      {
+        "fn_name": "_resolve_active_base_url",
+        "is_typed": false,
+        "signature_sha256": "a88a6ab95dbf9d4231882096caa11be76a1a8b4df07dd16e67944ffa613726a3",
+        "signature_norm": "def _resolve_active_base_url():"
+      },
+      {
+        "fn_name": "_fetch_dashboard_token",
+        "is_typed": false,
+        "signature_sha256": "e3244aee838714fca74b9df6af9a389aed152fc47884a6d1943ecd0624377fc6",
+        "signature_norm": "def _fetch_dashboard_token(base_url):"
+      },
+      {
+        "fn_name": "__init__",
+        "is_typed": false,
+        "signature_sha256": "220b14abc8ec63950ed0bb324fcd23e31a6118d9c4f11acb1d2acfedc295b3ea",
+        "signature_norm": "def __init__(self):"
+      },
+      {
+        "fn_name": "record_pass",
+        "is_typed": false,
+        "signature_sha256": "bafc9487420e21ae727e0947e84ce5687f511154832973acc6d38496bb86d3c7",
+        "signature_norm": "def record_pass(self, tab, item, details= ):"
+      },
+      {
+        "fn_name": "record_fail",
+        "is_typed": false,
+        "signature_sha256": "e7b0e6c68425e29bd00b3cdc95b08d1d889f03172c4658933fa931c75a669cbf",
+        "signature_norm": "def record_fail(self, tab, item, error= ):"
+      },
+      {
+        "fn_name": "http_get",
+        "is_typed": false,
+        "signature_sha256": "e821db9a3c5c7f446421d96266e4e9684da070cff4f8a97eda1e828a5222e7a5",
+        "signature_norm": "def http_get(path, headers=None):"
+      },
+      {
+        "fn_name": "http_post",
+        "is_typed": false,
+        "signature_sha256": "b4037d8956d4c1fd29f056cf74e55b60b1a6e1d6ebd951fd6e70aae0391d532d",
+        "signature_norm": "def http_post(path, data=None, headers=None):"
+      },
+      {
+        "fn_name": "run_all_tests",
+        "is_typed": false,
+        "signature_sha256": "19a378d60aeb4895bcc091cb7abedf5fc81b6c55a37a0c1c30e8bd50f73cc345",
+        "signature_norm": "def run_all_tests():"
+      }
+    ],
+    "test_dangling_byte_live.py": [
+      {
+        "fn_name": "test_dangling_byte_live_timeout",
+        "is_typed": false,
+        "signature_sha256": "7688d25ac370ad3bf1f01ad0ef5720b18db118d1ca2d0e4839be1edbd8c61a43",
+        "signature_norm": "def test_dangling_byte_live_timeout():"
+      }
+    ],
+    "test_differential_proxy_lab.py": [
+      {
+        "fn_name": "analyze_raw",
+        "is_typed": false,
+        "signature_sha256": "39139ae68fdc06b30768b424a77e964eaea6a033962e8f52fccc127a29aed79a",
+        "signature_norm": "def analyze_raw(raw_http: str):"
+      },
+      {
+        "fn_name": "build_legitimate_test_cases",
+        "is_typed": false,
+        "signature_sha256": "0653c618c42d3acc79192e9f695f9db04524889a32344fac20ac82b3ad141962",
+        "signature_norm": "def build_legitimate_test_cases():"
+      },
+      {
+        "fn_name": "build_adversarial_test_cases",
+        "is_typed": false,
+        "signature_sha256": "f835633f42d55e4669ea62ae006c0fb5678dd737fe1086a4fa5654ab4ff706c1",
+        "signature_norm": "def build_adversarial_test_cases():"
+      },
+      {
+        "fn_name": "build_moderate_divergence_test_cases",
+        "is_typed": false,
+        "signature_sha256": "d0509dc292bd74b452900aa8660cd9f964a3524e0ee1236056b8d2302d273cf3",
+        "signature_norm": "def build_moderate_divergence_test_cases():"
+      },
+      {
+        "fn_name": "run_benchmark",
+        "is_typed": false,
+        "signature_sha256": "23d266568106d6f3d237793c74dd033d6bfa51575142459f961965e279d5de8e",
+        "signature_norm": "def run_benchmark():"
+      }
+    ],
+    "test_strict_http_live.py": [
+      {
+        "fn_name": "send_raw_request",
+        "is_typed": false,
+        "signature_sha256": "6d90d56e78678518be84b5a992c57e05669e6da1aaa8d9187e017a603f4d3b46",
+        "signature_norm": "def send_raw_request(raw_bytes: bytes, timeout=5) -> str:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": false,
+        "signature_sha256": "2c4c5b0ebed3de9b574a3757903571ebf0dcaec6764f9f8d245ce0740a619321",
+        "signature_norm": "def main():"
+      }
+    ],
+    "witness_ci_pipeline.py": [
+      {
+        "fn_name": "normalize_path",
+        "is_typed": true,
+        "signature_sha256": "9fbbb86fde5857c584c45bf89dd8d843434bfec60b1e871b15777579e6cc9979",
+        "signature_norm": "def normalize_path(path: str) -> str:"
+      },
+      {
+        "fn_name": "compute_sha256",
+        "is_typed": true,
+        "signature_sha256": "6a01cd4d0c7e31ea8fd168a047b2235b939dba8abae72d534f02bd4a4464abbe",
+        "signature_norm": "def compute_sha256(path: str) -> str:"
+      },
+      {
+        "fn_name": "guess_mime_type",
+        "is_typed": true,
+        "signature_sha256": "4ed35f4089d9c46ff72035667f3a8996065cb8ddb43e4ba6810d5d207e696fe9",
+        "signature_norm": "def guess_mime_type(path: str) -> str:"
+      },
+      {
+        "fn_name": "make_dsse_pae",
+        "is_typed": true,
+        "signature_sha256": "35e42976ef95668d24064b581f54324c39fc94cdcc566a370092afb418fd196e",
+        "signature_norm": "def make_dsse_pae(payload_type: str, payload_bytes: bytes) -> bytes:"
+      },
+      {
+        "fn_name": "generate_keypair",
+        "is_typed": true,
+        "signature_sha256": "6e70ff6575ad1c462fe278c05907c04c0ee4f975375f04240fa945c9b26defd3",
+        "signature_norm": "def generate_keypair() -> Tuple[Any, Any, str]:"
+      },
+      {
+        "fn_name": "compute_key_id",
+        "is_typed": true,
+        "signature_sha256": "6e2bf686df90ca54d3c98917a65348dfd1b38a25dc1272c4f98008bab71cc867",
+        "signature_norm": "def compute_key_id(public_key: Any) -> str:"
+      },
+      {
+        "fn_name": "load_private_key_pem",
+        "is_typed": true,
+        "signature_sha256": "4c4b22f97101c473507e3d9e22244dbef5b422136d31842f1d7f6e531c453500",
+        "signature_norm": "def load_private_key_pem(pem_bytes: bytes) -> Any:"
+      },
+      {
+        "fn_name": "load_public_key_pem",
+        "is_typed": true,
+        "signature_sha256": "0f1c58fceb204e2c0432065ef0118bc279a0c20ce5ecaeeeecc58f555861f679",
+        "signature_norm": "def load_public_key_pem(pem_bytes: bytes) -> Any:"
+      },
+      {
+        "fn_name": "sign_dsse",
+        "is_typed": true,
+        "signature_sha256": "3454f6b6b8e058c2cb6038d5d961e3381c49227d8ad5b6144ef64d37d5026404",
+        "signature_norm": "def sign_dsse(payload_dict: dict, private_key: Any, keyid: str, timestamp_url: Optional[str] = None) -> dict:"
+      },
+      {
+        "fn_name": "verify_dsse",
+        "is_typed": true,
+        "signature_sha256": "fc1aa12fbecbd9240388700ac8369e158825bbe58bc79d22b953dd022c91a765",
+        "signature_norm": "def verify_dsse(envelope: dict, public_key: Any) -> dict:"
+      },
+      {
+        "fn_name": "request_rfc3161_timestamp",
+        "is_typed": true,
+        "signature_sha256": "334a8821c656e0e5f46c997b5ae84af41f626dbe0118e5903ddff89b01e1928f",
+        "signature_norm": "def request_rfc3161_timestamp(data: bytes, tsa_url: str, timeout: int = 5) -> Optional[bytes]:"
+      },
+      {
+        "fn_name": "collect_materials",
+        "is_typed": true,
+        "signature_sha256": "ba874dc5d28bc4202bf0cf5ffddcc331efa9df747b1d1b46dd52a7c725af9f2c",
+        "signature_norm": "def collect_materials(patterns: Optional[List[str]] = None) -> Dict[str, Dict[str, str]]:"
+      },
+      {
+        "fn_name": "collect_products",
+        "is_typed": true,
+        "signature_sha256": "d4d5905c25c6e133f37a3116c684c58cc86e8d95acd3b069b0e4ea8adb2dde87",
+        "signature_norm": "def collect_products(patterns: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:"
+      },
+      {
+        "fn_name": "collect_git_attestation",
+        "is_typed": true,
+        "signature_sha256": "c78949545bdf8c387c0baffac9c795ce98567ddc609cdee8898c6fe35f901a47",
+        "signature_norm": "def collect_git_attestation() -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "collect_environment_attestation",
+        "is_typed": true,
+        "signature_sha256": "e7027005f8d1549c27730b0080df416fd12674bde664326fad0229268558b7b4",
+        "signature_norm": "def collect_environment_attestation() -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "evaluate_rego",
+        "is_typed": true,
+        "signature_sha256": "4a61935633541be1818fc582d5754dafbe77c04e0b44cf52e7b3eacdc5ab6e8b",
+        "signature_norm": "def evaluate_rego(package_name: str, rule_name: str, rego_source: str, input_data: Any) -> Tuple[bool, List[str]]:"
+      },
+      {
+        "fn_name": "cmd_keygen",
+        "is_typed": true,
+        "signature_sha256": "18c012c0c902546f73f0a7399ce40b694d4d1ae9fa646fd48f6c0f566c17e331",
+        "signature_norm": "def cmd_keygen(args: argparse.Namespace) -> int:"
+      },
+      {
+        "fn_name": "cmd_run",
+        "is_typed": true,
+        "signature_sha256": "645affc35906ae4d88df539893030956b87db8556bab27c9630bdff193bcea22",
+        "signature_norm": "def cmd_run(args: argparse.Namespace) -> int:"
+      },
+      {
+        "fn_name": "cmd_verify",
+        "is_typed": true,
+        "signature_sha256": "df499dd6b5820e502a6e12e4639b9f41b0b58ff5cbbe22f2411623370e41b510",
+        "signature_norm": "def cmd_verify(args: argparse.Namespace) -> int:"
+      },
+      {
+        "fn_name": "run_selftest",
+        "is_typed": true,
+        "signature_sha256": "9844c5bc9a08f898b6abb3a98ad6bfd023d89b0be6f0a06f6b7abe7419005be8",
+        "signature_norm": "def run_selftest() -> int:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "cab05371d926aea1af1c3414f81b0e23428888f860011148612d57b2abee02cc",
+        "signature_norm": "def main() -> int:"
+      }
+    ],
+    "z3_policy_verifier.py": [
+      {
+        "fn_name": "_extract_witness",
+        "is_typed": true,
+        "signature_sha256": "6f353230bebb9b23a4e102b9191b10b5b9dafa0da1696e79fcabd923c8c925a0",
+        "signature_norm": "def _extract_witness(solver: Solver) -> Dict[str, str]:"
+      },
+      {
+        "fn_name": "_check_invariant",
+        "is_typed": true,
+        "signature_sha256": "c2fbb929aa861a2e3fdd884a1d9227e1a5f44aebd8cac540fd68c0776ad602c3",
+        "signature_norm": "def _check_invariant( rule_id: str, name: str, description: str, solver: Solver, remediation: str, severity: str = , atlas_id: str = , ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "audit_cedar_default",
+        "is_typed": true,
+        "signature_sha256": "bcfe117cab82f245e76a6a5cae75b8dced629b9855b949a9615c36fcbc05a97f",
+        "signature_norm": "def audit_cedar_default() -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "build_base_solver",
+        "is_typed": false,
+        "signature_sha256": "f2cdc0145653b70c0140b0969ab007673e5b7fd220b81bbf31afddb118ea137f",
+        "signature_norm": "def build_base_solver():"
+      },
+      {
+        "fn_name": "audit_tenant_isolation",
+        "is_typed": false,
+        "signature_sha256": "09db99474414b6c938415c9b95f2be3182f808e946d64ac6241fde6ef1109404",
+        "signature_norm": "def audit_tenant_isolation(policy_spec: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "build_tenant_solver",
+        "is_typed": false,
+        "signature_sha256": "f53d94a005c1725d5d8f54c2868c37e796f87395652af48947d5197758cfd930",
+        "signature_norm": "def build_tenant_solver():"
+      },
+      {
+        "fn_name": "audit_openapi_spec",
+        "is_typed": false,
+        "signature_sha256": "6b3eed0408a6c72573bcc7c654008c865f5baf041e580678f63d4ce174aaa21a",
+        "signature_norm": "def audit_openapi_spec(openapi_spec: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "build_openapi_solver",
+        "is_typed": false,
+        "signature_sha256": "f59b80722f4a0481a46d1b34cb61718fc95b0ca1d35a624354fb20641cd7286d",
+        "signature_norm": "def build_openapi_solver():"
+      },
+      {
+        "fn_name": "audit_fsm_invariants",
+        "is_typed": true,
+        "signature_sha256": "c54166510500d4c46ae49971409273036f49571858e06678fe9d939500a0cae4",
+        "signature_norm": "def audit_fsm_invariants() -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "arm_legal_transition",
+        "is_typed": false,
+        "signature_sha256": "745a92c35f42c6b7992865f0c5d56d33db49c508711dd9fb9b9ba3ed5bf9cabc",
+        "signature_norm": "def arm_legal_transition(cur, nxt):"
+      },
+      {
+        "fn_name": "audit_shirudo_upatch",
+        "is_typed": false,
+        "signature_sha256": "353b5a982795653174a06bc54b0a18c89e6b675672c2f4737b5bfc3bec8d422b",
+        "signature_norm": "def audit_shirudo_upatch(policy_spec: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "export_sarif",
+        "is_typed": false,
+        "signature_sha256": "bb47f94cb7a4ea5ec5c9ed81a4a5e36c0ce9da448d2f257996134998f0e13bea",
+        "signature_norm": "def export_sarif(report: Dict[str, Any], artifact_uri: str = ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "run_audits",
+        "is_typed": true,
+        "signature_sha256": "a914329b6f494e14fb6b80496911534448982b5a20d0cb2d075555693353685a",
+        "signature_norm": "def run_audits( selected: List[str], policy_file: Optional[Path] = None, openapi_file: Optional[Path] = None, ) -> Dict[str, Any]:"
+      },
+      {
+        "fn_name": "main",
+        "is_typed": true,
+        "signature_sha256": "af024f1bbb2b817be6b7ee592ed65be2e5e1d1424b5b29db329e9f74f874a628",
+        "signature_norm": "def main(argv: Optional[List[str]] = None) -> int:"
+      }
+    ]
+  },
+  "project_files": {},
+  "manifest_sha256": "cad2ab51c572b8084e32b5c3ec2776c38ec6bfb01a448c996754af55c40b4098"
+}

@@ -89,7 +89,8 @@ theorem tightenLevel_ge_right (a b : KillLevel) : b ≤ tightenLevel a b := by
 
 theorem tightenLevel_least_upper_bound {a b u : KillLevel} (ha : a ≤ u) (hb : b ≤ u) :
     tightenLevel a b ≤ u := by
-  cases a <;> cases b <;> cases u <;> simp_all [tightenLevel, killLevelRank, LE.le]
+  unfold tightenLevel
+  split_ifs <;> assumption
 
 theorem tightenLevel_comm (a b : KillLevel) : tightenLevel a b = tightenLevel b a := by
   cases a <;> cases b <;> decide
@@ -102,9 +103,18 @@ theorem tightenLevel_idem (a : KillLevel) : tightenLevel a a = a := by
   cases a <;> decide
 
 theorem tightenLevel_mono {a1 a2 b1 b2 : KillLevel} (ha : a1 ≤ a2) (hb : b1 ≤ b2) :
-    tightenLevel a1 b1 ≤ tightenLevel a2 b2 := by
-  cases a1 <;> cases a2 <;> cases b1 <;> cases b2 <;>
-    simp_all [tightenLevel, killLevelRank, LE.le]
+    tightenLevel a1 b1 ≤ tightenLevel a2 b2 :=
+  tightenLevel_least_upper_bound
+    (killLevel_le_trans ha (tightenLevel_ge_left a2 b2))
+    (killLevel_le_trans hb (tightenLevel_ge_right a2 b2))
+
+private theorem tightenLevel_quarantine_left (b : KillLevel) :
+    tightenLevel .Quarantine b = .Quarantine := by
+  cases b <;> decide
+
+private theorem tightenLevel_quarantine_right (a : KillLevel) :
+    tightenLevel a .Quarantine = .Quarantine := by
+  cases a <;> decide
 
 /-- Inbound signal entering the containment boundary. -/
 inductive InboundSignal : Type where
@@ -228,9 +238,19 @@ theorem bounded_exhaustive_monotonic_tightening
     (s.breakInDetected = true → next.breakInDetected = true) ∧
     (s.breakOutAttempted = true → next.breakOutAttempted = true) ∧
     (s.manifestVerified = false → next.manifestVerified = false) := by
-  cases kl <;> cases tainted <;> cases confined <;> cases breakIn <;>
-    cases breakOut <;> cases manifest <;> cases hitl <;> cases spendEx <;>
-    cases inbound <;> cases action <;> decide
+  dsimp only [evalBoundedStep]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · exact killLevel_le_trans (tightenLevel_ge_left _ _)
+      (killLevel_le_trans (tightenLevel_ge_left _ _)
+        (killLevel_le_trans (tightenLevel_ge_left _ _) (tightenLevel_ge_left _ _)))
+  · intro h
+    simp [h]
+  · intro h
+    simp [h]
+  · intro h
+    simp [h]
+  · intro h
+    simp [h]
 
 /-- Bounded exhaustive `NoBreakIn` theorem across all 6×2^7×5×9 = 34,560 transitions. -/
 theorem bounded_exhaustive_no_break_in
@@ -241,10 +261,14 @@ theorem bounded_exhaustive_no_break_in
     let res := evalBoundedStep s inbound action
     res.1.tainted = true ∧
     (isMutatingOrEgress action = true → res.2 ≠ .Allow) := by
-  cases inbound <;> cases breakIn <;> cases kl <;> cases tainted <;> cases confined <;>
-    cases breakOut <;> cases manifest <;> cases hitl <;> cases spendEx <;>
-    cases action <;> simp_all [evalBoundedStep, isMutatingOrEgress, isSafeInspect,
-      isBreakoutAction, isSevereBreakoutAction, inboundKillFloor, tightenLevel, killLevelRank]
+  dsimp only [evalBoundedStep]
+  have hTaint : (tainted || !decide (inbound = InboundSignal.Clean) || breakIn) = true := by
+    rcases hSig with hInb | hBrk
+    · simp [hInb]
+    · simp [hBrk]
+  refine ⟨hTaint, fun hMut => ?_⟩
+  simp only [hTaint, hMut, Bool.true_or, Bool.and_true, ↓reduceIte]
+  split_ifs <;> decide
 
 /-- Bounded exhaustive `FailClosedAbsorbing` theorem: `Quarantine` or `!manifestVerified`
     forces `.Quarantine` verdict absorbingly even on `SafeInspect`. -/
@@ -256,10 +280,10 @@ theorem bounded_exhaustive_fail_closed_absorbing
     let res := evalBoundedStep s inbound action
     res.1.killLevel = .Quarantine ∧
     res.2 = .Quarantine := by
-  cases kl <;> cases manifest <;> cases tainted <;> cases confined <;> cases breakIn <;>
-    cases breakOut <;> cases hitl <;> cases spendEx <;> cases inbound <;> cases action <;>
-    simp_all [evalBoundedStep, isMutatingOrEgress, isSafeInspect, isBreakoutAction,
-      isSevereBreakoutAction, inboundKillFloor, tightenLevel, killLevelRank]
+  dsimp only [evalBoundedStep]
+  rcases hFail with rfl | rfl
+  · simp [tightenLevel_quarantine_left]
+  · simp [tightenLevel_quarantine_right, tightenLevel_quarantine_left]
 
 /-! ### Part 4: Edmonds-Karp / Min-Cut Attack-Graph Severance (backing `dwm_analyzer.rs`) -/
 
@@ -342,6 +366,7 @@ private lemma sum_netOutflow_eq_cut_net (f : V → V → ℝ) (S : Finset V) :
     exact Finset.sum_comm
   linarith
 
+omit [DecidableEq V] in
 private lemma sum_netOutflow_cut_eq_flowValue
     {G : CapDigraph V} {s t : V} {f : V → V → ℝ}
     (hf : ValidFlow G s t f) (C : STCut V s t) :
@@ -410,6 +435,7 @@ theorem residual_unreachable_cut_saturated_optimal
 
 /-- **Severance Completeness**: Removing every forward edge crossing an `s`-`t` cut `C`
     eliminates all positive-capacity `s`-`t` reachability in `severedGraph G C.S`. -/
+omit [Fintype V] in
 theorem severance_completeness
     (G : CapDigraph V) {s t : V} (C : STCut V s t) :
     ¬ posCapReachable (severedGraph G C.S) s t := by
@@ -474,7 +500,7 @@ theorem vassilev_adaptive_product_bracket
     rw [Finset.prod_range_succ, pow_succ, pow_succ]
     constructor
     · exact mul_le_mul ihL (by linarith [hnRange.2]) (by linarith) hProdNonneg
-    · exact mul_le_mul ihR (by linarith [hnRange.1]) hTermNonneg (pow_nonneg hMinNonneg n)
+    · exact mul_le_mul ihR (by linarith [hnRange.1]) hTermNonneg (pow_nonneg hMinTermNonneg n)
 
 /-- **Positive Finite-N Floor**: When `ε_max < 1`, the lower survival floor `(1 - ε_max) ^ N`
     remains strictly positive for every finite `N`. -/
@@ -489,9 +515,13 @@ private lemma bernoulli_ge_one_add_mul (δ : ℝ) (hδ : 0 ≤ δ) :
   | n + 1 => by
     have ih := bernoulli_ge_one_add_mul δ hδ n
     have hNonneg : 0 ≤ 1 + δ := by linarith
+    have hSq : 0 ≤ (n : ℝ) * (δ * δ) := mul_nonneg (Nat.cast_nonneg n) (mul_self_nonneg δ)
+    have hExpand :
+        (1 + (n : ℝ) * δ) * (1 + δ) = 1 + ((n : ℝ) + 1) * δ + (n : ℝ) * (δ * δ) := by
+      ring
     rw [pow_succ, Nat.cast_succ]
     calc
-      1 + ((n : ℝ) + 1) * δ ≤ (1 + (n : ℝ) * δ) * (1 + δ) := by nlinarith
+      1 + ((n : ℝ) + 1) * δ ≤ (1 + (n : ℝ) * δ) * (1 + δ) := by linarith
       _ ≤ (1 + δ) ^ n * (1 + δ) := mul_le_mul_of_nonneg_right ih hNonneg
 
 /-- **Asymptotic Convergence to Zero**: For any `0 < ε ≤ 1`, `(1 - ε) ^ N → 0` as `N → ∞`. -/
@@ -504,7 +534,7 @@ theorem vassilev_limit_zero
   · refine ⟨1, fun n hn => ?_⟩
     subst hEq
     have hn0 : n ≠ 0 := by omega
-    simp [Real.dist_eq, hn0, hη]
+    simp [hn0, hη]
   · have hLtOne : ε < 1 := lt_of_le_of_ne hLeOne hEq
     have hOneSubPos : 0 < 1 - ε := sub_pos.mpr hLtOne
     let δ : ℝ := ε / (1 - ε)
@@ -552,6 +582,7 @@ theorem inflationary_iterate_mono
     ∀ {k m : ℕ}, k ≤ m → f^[k] x ≤ f^[m] x := by
   intro k m hkm
   obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le hkm
+  clear hkm
   induction d with
   | zero => simp
   | succ d ih =>

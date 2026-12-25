@@ -481,6 +481,8 @@ try {
         "scripts\provision_formal_verifiers.ps1",
         "scripts\provision_formal_verifiers.sh",
         "scripts\run_aeneas_extract.ps1",
+        "scripts\create_desktop_shortcut.ps1",
+        "assets\icons\agent_octopus.ico",
         "docker\Dockerfile.formal-verifiers"
     )
     foreach ($ra in $RequiredFormalAssets) {
@@ -726,6 +728,29 @@ try {
             }
         }
 
+        # Verify Icon table, ARPPRODUCTICON property, and DesktopFolder shortcut
+        $iconView = $db.OpenView("SELECT Name FROM Icon WHERE Name='AgentOctopusIcon.exe'")
+        $iconView.Execute()
+        $iconRec = $iconView.Fetch()
+        $iconView.Close()
+        if ($null -eq $iconRec) {
+            throw "MSI Icon table missing AgentOctopusIcon.exe"
+        }
+        $arpView = $db.OpenView("SELECT Value FROM Property WHERE Property='ARPPRODUCTICON'")
+        $arpView.Execute()
+        $arpRec = $arpView.Fetch()
+        $arpView.Close()
+        if ($null -eq $arpRec -or $arpRec.StringData(1) -ne "AgentOctopusIcon.exe") {
+            throw "MSI missing ARPPRODUCTICON=AgentOctopusIcon.exe property"
+        }
+        $deskView = $db.OpenView("SELECT Directory_ FROM Shortcut WHERE Shortcut='ApplicationDesktopShortcut'")
+        $deskView.Execute()
+        $deskRec = $deskView.Fetch()
+        $deskView.Close()
+        if ($null -eq $deskRec -or $deskRec.StringData(1) -ne "DesktopFolder") {
+            throw "MSI Shortcut table missing ApplicationDesktopShortcut in DesktopFolder"
+        }
+
         # Verify Environment table does not exist (Zero-Touch PATH invariant)
         $tblView = $db.OpenView("SELECT Name FROM _Tables WHERE Name='Environment'")
         $tblView.Execute()
@@ -763,11 +788,15 @@ try {
     $ZipStageDir = Join-Path $StageRoot "portable_zip"
     New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "config") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "bend\dist") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "assets\icons") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "scripts") -Force | Out-Null
 
     foreach ($bin in $ActiveBins) {
         Copy-Item -LiteralPath (Join-Path $BinDir $bin) -Destination (Join-Path $ZipStageDir $bin) -Force
     }
     Copy-Item -LiteralPath (Join-Path $RepoRoot "config\egress_domains.json") -Destination (Join-Path $ZipStageDir "config\egress_domains.json") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "assets\icons\agent_octopus.ico") -Destination (Join-Path $ZipStageDir "assets\icons\agent_octopus.ico") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\create_desktop_shortcut.ps1") -Destination (Join-Path $ZipStageDir "scripts\create_desktop_shortcut.ps1") -Force
     foreach ($bf in @("Containment.bend", "LAWS.bend", "PROOF.bend")) {
         Copy-Item -LiteralPath (Join-Path $RepoRoot "bend\$bf") -Destination (Join-Path $ZipStageDir "bend\$bf") -Force
     }
@@ -815,6 +844,8 @@ try {
             "scripts/provision_formal_verifiers.ps1",
             "scripts/provision_formal_verifiers.sh",
             "scripts/run_aeneas_extract.ps1",
+            "scripts/create_desktop_shortcut.ps1",
+            "assets/icons/agent_octopus.ico",
             "docker/Dockerfile.formal-verifiers"
         )) {
             if (-not $zipEntries.Contains($reqZipEntry)) {

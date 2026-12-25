@@ -15,6 +15,9 @@ use std::process::ExitCode;
 
 use agent_octopus::formal_verifier::discovery::detect_all_verifiers;
 use agent_octopus::formal_verifier::json_util::{escape_json, json_str_array};
+use agent_octopus::formal_verifier::leangate_bridge::{
+    run_leangate_verification, LeanGateBridgeReport, LeanGateRunOptions,
+};
 use agent_octopus::formal_verifier::obligations::{extract_proof_obligations, resolve_backends};
 use agent_octopus::formal_verifier::orchestrator::{
     run_multi_prover_verification_with_options, VerificationOptions,
@@ -48,8 +51,9 @@ fn print_usage() {
          \tarxiv-verifier-engine status\n\
          \tarxiv-verifier-engine audit --backend <lean4|rocq|isabelle|fstar|dafny|verus|kani|aeneas> <files...>\n\
          \tarxiv-verifier-engine verify --source <file> [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--rust-source <file>] [--require-all]\n\
-         \tarxiv-verifier-engine verify-kernel [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--rust-source <file>] [--require-all]\n\
+         \tarxiv-verifier-engine verify-kernel [--arxiv-id <id>] [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--rust-source <file>] [--require-all] [--with-leangate] [--leangate-config <path>] [--leangate-bin <path>] [--leangate-backend <lean4|rattle|both>] [--use-wsl] [--require-leangate]\n\
          \tarxiv-verifier-engine verify-core [--profile <fast|standard|all>] [--backends <csv>] [--output-dir <dir>] [--jobs <N>] [--require-all]\n\
+         \tarxiv-verifier-engine verify-leangate [--config <path>] [--leangate-bin <path>] [--backend <lean4|rattle|both>] [--skip-extract] [--with-cargo-audit] [--use-wsl] [--require-leangate]\n\
          \tarxiv-verifier-engine emit-suites --output-dir <dir> [--arxiv-id <id>] [--source <file>]"
     );
 }
@@ -110,6 +114,13 @@ fn main() -> ExitCode {
             let mut output_dir: Option<PathBuf> = None;
             let mut jobs: usize = 4;
             let mut require_all = false;
+            let mut with_leangate = false;
+            let mut leangate_config: Option<PathBuf> = None;
+            let mut leangate_bin: Option<PathBuf> = None;
+            let mut leangate_backend = "lean4".to_string();
+            let mut leangate_use_wsl = false;
+            let mut require_leangate = false;
+            let mut leangate_no_cargo_audit = true;
 
             let mut i = 1;
             while i < args.len() {
@@ -144,6 +155,34 @@ fn main() -> ExitCode {
                     }
                     "--require-all" => {
                         require_all = true;
+                        i += 1;
+                    }
+                    "--with-leangate" if is_kernel => {
+                        with_leangate = true;
+                        i += 1;
+                    }
+                    "--leangate-config" if is_kernel && i + 1 < args.len() => {
+                        leangate_config = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--leangate-bin" if is_kernel && i + 1 < args.len() => {
+                        leangate_bin = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--leangate-backend" if is_kernel && i + 1 < args.len() => {
+                        leangate_backend = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--use-wsl" if is_kernel => {
+                        leangate_use_wsl = true;
+                        i += 1;
+                    }
+                    "--require-leangate" if is_kernel => {
+                        require_leangate = true;
+                        i += 1;
+                    }
+                    "--with-cargo-audit" if is_kernel => {
+                        leangate_no_cargo_audit = false;
                         i += 1;
                     }
                     other => {
@@ -194,7 +233,7 @@ fn main() -> ExitCode {
                 rust_source_path,
             };
 
-            let rep = run_multi_prover_verification_with_options(
+            let mut rep = run_multi_prover_verification_with_options(
                 &source_code,
                 &arxiv_id,
                 &selected,
@@ -202,8 +241,142 @@ fn main() -> ExitCode {
                 require_all,
                 &opts,
             );
-            println!("{}", rep.to_json());
+
+            let leangate_report: Option<LeanGateBridgeReport> = if with_leangate {
+                let cfg_path =
+                    leangate_config.unwrap_or_else(|| PathBuf::from("formal/leangate.json"));
+                let skip_extract = cfg_path == Path::new("formal/leangate.json");
+                let lg_opts = LeanGateRunOptions {
+                    config_path: cfg_path,
+                    leangate_bin,
+                    backend: leangate_backend,
+                    skip_extract,
+                    no_cargo_audit: leangate_no_cargo_audit,
+                    use_wsl: leangate_use_wsl || cfg!(windows),
+                    require_leangate: require_leangate || require_all,
+                    ..LeanGateRunOptions::default()
+                };
+                let lg = run_leangate_verification(&lg_opts);
+                if lg.passed && lg.available && lg.status == "VERIFIED" {
+                    rep.verified_backends.push("leangate".to_string());
+                } else if lg.status == "NOT_PROVISIONED" && !lg.available {
+                    rep.skipped_backends.push("leangate".to_string());
+                    if lg_opts.require_leangate {
+                        rep.passed = false;
+                        rep.status = "incomplete_missing_backends".to_string();
+                        rep.cegar_counterexamples
+                            .push(format!("[leangate] {}", lg.detail));
+                    }
+                } else {
+                    rep.passed = false;
+                    rep.status = "failed".to_string();
+                    rep.failed_backends.push("leangate".to_string());
+                    rep.cegar_counterexamples
+                        .push(format!("[leangate] {}", lg.detail));
+                }
+                Some(lg)
+            } else {
+                None
+            };
+
+            let mut out_json = rep.to_json();
+            if let Some(ref lg) = leangate_report {
+                if out_json.ends_with('}') {
+                    out_json.pop();
+                    out_json.push_str(",\"leangate\":");
+                    out_json.push_str(&lg.to_json());
+                    out_json.push('}');
+                }
+            }
+            println!("{out_json}");
             if rep.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        "verify-leangate" => {
+            let mut config_arg: Option<PathBuf> = None;
+            let mut leangate_bin: Option<PathBuf> = None;
+            let mut backend = "lean4".to_string();
+            let mut skip_extract_override: Option<bool> = None;
+            let mut no_cargo_audit = true;
+            let mut use_wsl = false;
+            let mut require_leangate = false;
+            let mut timeout_secs: Option<u64> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" if i + 1 < args.len() => {
+                        config_arg = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--leangate-bin" if i + 1 < args.len() => {
+                        leangate_bin = Some(PathBuf::from(&args[i + 1]));
+                        i += 2;
+                    }
+                    "--backend" if i + 1 < args.len() => {
+                        backend = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--skip-extract" => {
+                        skip_extract_override = Some(true);
+                        i += 1;
+                    }
+                    "--no-skip-extract" => {
+                        skip_extract_override = Some(false);
+                        i += 1;
+                    }
+                    "--with-cargo-audit" => {
+                        no_cargo_audit = false;
+                        i += 1;
+                    }
+                    "--no-cargo-audit" => {
+                        no_cargo_audit = true;
+                        i += 1;
+                    }
+                    "--use-wsl" => {
+                        use_wsl = true;
+                        i += 1;
+                    }
+                    "--require-leangate" => {
+                        require_leangate = true;
+                        i += 1;
+                    }
+                    "--timeout-secs" if i + 1 < args.len() => {
+                        timeout_secs = args[i + 1].parse::<u64>().ok().filter(|&v| v > 0);
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Unknown argument: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            let config_path = config_arg.unwrap_or_else(|| PathBuf::from("formal/leangate.json"));
+            let default_skip_extract = config_path == Path::new("formal/leangate.json");
+            let mut opts = LeanGateRunOptions {
+                config_path,
+                leangate_bin,
+                backend,
+                skip_extract: skip_extract_override.unwrap_or(default_skip_extract),
+                no_cargo_audit,
+                use_wsl,
+                require_leangate,
+                ..LeanGateRunOptions::default()
+            };
+            if let Some(ts) = timeout_secs {
+                opts.timeout_secs = ts;
+            }
+
+            let rep = run_leangate_verification(&opts);
+            println!("{}", rep.to_json());
+            let is_not_provisioned = !rep.available && rep.status == "NOT_PROVISIONED";
+            if (rep.passed && rep.available && rep.status == "VERIFIED")
+                || (is_not_provisioned && !opts.require_leangate)
+            {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

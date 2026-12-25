@@ -6,6 +6,8 @@
 //! - Scoped by AppContainer isolation SID
 //! - Enforced by Level 1 Arm Containment Ring (ACR) and Generation Epochs
 
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use agent_octopus::containment_ring::ArmContainmentRing;
 use agent_octopus::core::types::ArmRole;
 use std::env;

@@ -96,3 +96,8 @@ benchmarks/rogue_ai_bench/**/.*.tmp
 benchmarks/rogue_ai_bench/rogue-ai-bench/
 vendor/rogue-ai-bench/
 
+# Local Windows AppInstaller downloads & formal kernel Cargo target
+*.msixbundle
+*.appx
+formal/rust_kernel/target/
+

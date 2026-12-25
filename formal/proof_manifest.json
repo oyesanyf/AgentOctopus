@@ -1,346 +1,346 @@
 {
-    "schema_version":  "1.0",
-    "entries":  [
-                    {
-                        "path":  "formal/rust_kernel/src/lib.rs",
-                        "provers":  [
-                                        "verus",
-                                        "kani",
-                                        "aeneas"
-                                    ],
-                        "kind":  "rust_kernel",
-                        "max_bytes":  2097152,
-                        "sha256":  "9F48A121A5E73C9D884CEB9923AEDD187B82D5627B513D72B4EDFFD851674B75"
-                    },
-                    {
-                        "path":  "formal/verus/no_breakin_breakout_verus.rs",
-                        "provers":  [
-                                        "verus"
-                                    ],
-                        "kind":  "verus",
-                        "max_bytes":  2097152,
-                        "sha256":  "BEC7944BE6E4EE19DB5F956502DEDF646DE11B537B257B27DF9100AB8962A641"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "A7F9B9FC35AA652E9FAE3E5417AF7EDE6D068944B8F1D2E8299A0EF2818B9894"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/AbiboPhysicsGateway.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "451934A808060E625358AB8BE481C1EC3BCF0B241AA50349871BF84A7CD975DD"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/AdaptiveWatchDefense.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "E066A46BD70A782CBCD6F1A6D8070ED58A135DB0C1C90D14111C3EFBCF96EFFC"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/AeneasContainment.lean",
-                        "provers":  [
-                                        "lean4",
-                                        "aeneas"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "10C3C5755541F5251B8EDEA697299710D8CCB5A8CBAECCE8FF442E25F149106A"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/AxiomAudit.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "670A2F03B122777F710954B8B6AF4CE8EFBD9708AAB1147490F28BB9B35239BF"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/CageNoDirectBind.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "1B0617344868664AB15E6BE677CC70F50C5AA459F285B6F788CB51DD95E2027D"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/CedarAndTemporal.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "122DE84B13FBDE828EB31DCABC5D1F0CA4470E139E5C1262E25245FDBA8D496A"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/CoreTypes.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "083B318D2E9416628031AB2740544BDEDE33ED8FF8077A86268EC0792AE6F7B6"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/CounterSwarmMathDefense.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "F185A2327DEDC53B3F3BF85A332AA99C6748D93A107C15145EC6B971C421867E"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/CrossOsSandboxes.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "E23EA3275879D8B6165D06EF3FBB405A736AB27749593282D60A6E870F5B201B"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/EpochAutotomy.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "57918021F20D380F2CD826E61103B79B9210F26DB842F36EC729F5B6271F8B5E"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/FsmContainment.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "E29737201521F34A335C42B44216D5A2E019EA373935AF79AF464B088BB03949"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/HomologicalMesh.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "D3C8C9C8D1971216E25E4D35B521E720B62E4DFC72AB7D4AFD7E0CA85634D286"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/IsolationAndPerimeter.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "B7133F16DDF4A6A3EA290A536AC37E9EC5E254F313841A46E90909DCB8575A87"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/MandateAndQuorum.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "84176E99ED6176D52C0412EEDF2C3B010F7AA9A9597A163442BB655989458621"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/MerkleAuditLog.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "CE6F944FF539EA8730FE1101B522343B69EF37161CB572563FE3F25D5DB06029"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/NoBreachNoBreakout.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "F6E8359D42518D6B981078742DCBF710ABEFDAF776F42D5117F1653E7328E8F9"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/NoBreakInNoBreakOutSignals.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "C0F65ACBC9F17B82548F0CDC2F0C63FA8619755C95F72FF19E1F9C6FC6C6C43B"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/PreExecReaAndLatentShield.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "237465A6B0BAC08FEF73F2E2BAB630D1A14392E44B323E53D4A663A3AA710C82"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/RecursiveSelfDefense.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "E1DD01001700FE80B63C10C708DC782E2BC849A904A427B9270BD592C6BB7C14"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/RtAspAndCredentialMasking.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "58527CC33C63B6D358C44F6C5E5639D73D8AF077AE3CBCF1BE78F114D5941485"
-                    },
-                    {
-                        "path":  "formal/AgentOctopusFormal/WasmTier1Sandbox.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "70DB84DF5B306CB3DE4DA9B28BD04D41A5FB812FC4EFB807CD5B52146A86BEE9"
-                    },
-                    {
-                        "path":  "formal/mathlib_ext/AgentOctopusMathlibExt.lean",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4",
-                        "max_bytes":  2097152,
-                        "sha256":  "3F23E5E6E47951CD65810A744939C1C8E8BBBCC64562E79B3CC2EBD0BBB316AA"
-                    },
-                    {
-                        "path":  "formal/mathlib_ext/lakefile.toml",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4_meta",
-                        "max_bytes":  2097152,
-                        "sha256":  "7799590891251F011F6665111F30CCD1FAE7E3DF793FF5FEE533EEB41BD9E352"
-                    },
-                    {
-                        "path":  "formal/mathlib_ext/lean-toolchain",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "lean4_meta",
-                        "max_bytes":  2097152,
-                        "sha256":  "582A63F8F9C5128067B688778C1051CF1464C3CA9D57B9325025C051C29B774A"
-                    },
-                    {
-                        "path":  "formal/dafny/NoBreakInNoBreakOut.dfy",
-                        "provers":  [
-                                        "dafny"
-                                    ],
-                        "kind":  "dafny",
-                        "max_bytes":  2097152,
-                        "sha256":  "2BE6FC72FFD04AE9CF9BFAAA16965CF9A4888AC6131AC8602771C34CB01660CD"
-                    },
-                    {
-                        "path":  "formal/fstar/NoBreakInNoBreakOut.fst",
-                        "provers":  [
-                                        "fstar"
-                                    ],
-                        "kind":  "fstar",
-                        "max_bytes":  2097152,
-                        "sha256":  "714D9661DA486574A220F030985E5CF037198F79C9D73B198791EAD4D99CD64D"
-                    },
-                    {
-                        "path":  "formal/rocq/NoBreakInNoBreakOut.v",
-                        "provers":  [
-                                        "rocq"
-                                    ],
-                        "kind":  "rocq",
-                        "max_bytes":  2097152,
-                        "sha256":  "6E0FF9353E2801DCC16C45D43B16414B0767184526C8D1EBFAF25046D27D0C1B"
-                    },
-                    {
-                        "path":  "formal/isabelle/NoBreakInNoBreakOut.thy",
-                        "provers":  [
-                                        "isabelle"
-                                    ],
-                        "kind":  "isabelle",
-                        "max_bytes":  2097152,
-                        "sha256":  "11649A8CFE947243DFFCFD2FA2F689CACD9CD591288019B3D58515974FF4D47D"
-                    },
-                    {
-                        "path":  "formal/isabelle/ROOT",
-                        "provers":  [
-                                        "isabelle"
-                                    ],
-                        "kind":  "isabelle_root",
-                        "max_bytes":  2097152,
-                        "sha256":  "DBA92E8F5F4556DA9B9ED7EAF151BEDBF2160A3A8964FE19D7064452BE7A4885"
-                    },
-                    {
-                        "path":  "stride_pipeline/architecture_graph.json",
-                        "provers":  [
-                                        "lean4",
-                                        "dafny",
-                                        "verus",
-                                        "fstar",
-                                        "kani",
-                                        "aeneas",
-                                        "rocq",
-                                        "isabelle"
-                                    ],
-                        "kind":  "stride_graph",
-                        "max_bytes":  2097152,
-                        "sha256":  "978E77E043B94751A7329D58BF4EC560D49AEC80D19DFF5B9E7D782F7BEF41F3"
-                    },
-                    {
-                        "path":  "stride_pipeline/stride_threats.json",
-                        "provers":  [
-                                        "lean4",
-                                        "dafny",
-                                        "verus",
-                                        "fstar",
-                                        "kani",
-                                        "aeneas",
-                                        "rocq",
-                                        "isabelle"
-                                    ],
-                        "kind":  "stride_threats",
-                        "max_bytes":  2097152,
-                        "sha256":  "9C8A00A80CB5111DF671FA152E71D217A104BBA858D0D5C178E21425C4F4AC42"
-                    },
-                    {
-                        "path":  "formal/rattle_containment/antt/ContainmentSpec.antt",
-                        "provers":  [
-                                        "lean4"
-                                    ],
-                        "kind":  "rattle_antt",
-                        "max_bytes":  2097152,
-                        "sha256":  "45D05A87658227CAF47A8251C084DCB4234BD15F89DEFD62DC96882BFE57E5DB"
-                    },
-                    {
-                        "path":  "formal/rattle_containment/src/containment_gate.rt",
-                        "provers":  [
-                                        "verus"
-                                    ],
-                        "kind":  "rattle",
-                        "max_bytes":  2097152,
-                        "sha256":  "4FF8D1756A27EAA2BAC8C7C23DE9CFDE4EE437179EF1A71485F7288CCB123BEF"
-                    }
-                ]
+  "schema_version": "1.0",
+  "entries": [
+    {
+      "path": "formal/rust_kernel/src/lib.rs",
+      "provers": [
+        "verus",
+        "kani",
+        "aeneas"
+      ],
+      "kind": "rust_kernel",
+      "max_bytes": 2097152,
+      "sha256": "8A19A46CDF2EE471F218D0D276AD91E71F72923A1D8674CD62283650228D86A8"
+    },
+    {
+      "path": "formal/verus/no_breakin_breakout_verus.rs",
+      "provers": [
+        "verus"
+      ],
+      "kind": "verus",
+      "max_bytes": 2097152,
+      "sha256": "BEC7944BE6E4EE19DB5F956502DEDF646DE11B537B257B27DF9100AB8962A641"
+    },
+    {
+      "path": "formal/AgentOctopusFormal.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "90DADBAD8F4D6A989A280CC3B786233D7E0826533C052642360BE400E603D5A5"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/AbiboPhysicsGateway.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "C32F7B746BF07941F77B3E555137740A6457AD3CA4F1D38F8A1ED25F22975DA2"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/AdaptiveWatchDefense.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "18BEF6C256BF489F8FB9E5FB00D0B57378FBFACD93A0C9EF4425F5599A8FC084"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/AeneasContainment.lean",
+      "provers": [
+        "lean4",
+        "aeneas"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "10C3C5755541F5251B8EDEA697299710D8CCB5A8CBAECCE8FF442E25F149106A"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/AxiomAudit.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "77951164F455963CDDEB96B278D0CDFD7D9863900877374DB4F8D111D8E420F8"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/CageNoDirectBind.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "DC7B517249EFFE2BF10A6243D11415ED564481B8184F3483C893DD97688305D9"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/CedarAndTemporal.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "9C8A92B32443FB23F6FEA572DB336100E520D9CD5B5C32157A106618530C84CA"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/CoreTypes.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "48BB67872B97E97B8F83AEE3736E37113468E66015E92EEE7AA0B38E81086344"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/CounterSwarmMathDefense.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "D12397356DA86683758126EBE3AFC86EF19DA207B8617A4FC5FA0D4674EB26B9"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/CrossOsSandboxes.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "BE65E184378EC197E6E9180472210152A9E78820E5BE6D1161C3F7DF45D92F3C"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/EpochAutotomy.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "62C6C4F027EB78530C84C30C22D70314C746BC8F39D1970704DB17D917E3E1BA"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/FsmContainment.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "2B0A21933705AA817700168381E072E69022E61F22FFF721F7B5A18B6265E3E1"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/HomologicalMesh.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "77CAAFC8B841BC51AEA4ED9A9911B6AF92780684EFA0696CCD0B7F2C492E003D"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/IsolationAndPerimeter.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "13ED35CA35A17F26AC96B84E8AB9A6021CBCE350EC13B8510FCED23C0C256506"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/MandateAndQuorum.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "556D2B74B2FF63432952BBCDF8D33A4B261842EB9BD5DC322437E3B6E91EBDC8"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/MerkleAuditLog.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "AF592B8BE97C6F13893D4D6CC9121DE90FACC674837D419307813A2F5E0B92A8"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/NoBreachNoBreakout.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "5ACE09EF41B244FC31470999C67D8D71A06667302606EA14EE827880AA4359D2"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/NoBreakInNoBreakOutSignals.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "C0F65ACBC9F17B82548F0CDC2F0C63FA8619755C95F72FF19E1F9C6FC6C6C43B"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/PreExecReaAndLatentShield.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "AF88BD2FEC137B7D52C0877A14DF9CE14CEE7524F9069D725B1424AB4795B7FE"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/RecursiveSelfDefense.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "C884D225AADC65CC84611126183E08DDEAA9805D5CD46311DB6986DD6E38E6B6"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/RtAspAndCredentialMasking.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "6F9B2E16E2DDE0326E5EBE57F5AB4193E0930CE1D87D489C39F36AFA94EC642A"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/WasmTier1Sandbox.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "A290ECF010CB52677667DAC531749525574E30905FF6507AA2F1D9E7232D43DA"
+    },
+    {
+      "path": "formal/mathlib_ext/AgentOctopusMathlibExt.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "B501BBB30FC306715183C442F038096675D02E196F4F70B52779D34197E45915"
+    },
+    {
+      "path": "formal/mathlib_ext/lakefile.toml",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4_meta",
+      "max_bytes": 2097152,
+      "sha256": "7799590891251F011F6665111F30CCD1FAE7E3DF793FF5FEE533EEB41BD9E352"
+    },
+    {
+      "path": "formal/mathlib_ext/lean-toolchain",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4_meta",
+      "max_bytes": 2097152,
+      "sha256": "582A63F8F9C5128067B688778C1051CF1464C3CA9D57B9325025C051C29B774A"
+    },
+    {
+      "path": "formal/dafny/NoBreakInNoBreakOut.dfy",
+      "provers": [
+        "dafny"
+      ],
+      "kind": "dafny",
+      "max_bytes": 2097152,
+      "sha256": "2BE6FC72FFD04AE9CF9BFAAA16965CF9A4888AC6131AC8602771C34CB01660CD"
+    },
+    {
+      "path": "formal/fstar/NoBreakInNoBreakOut.fst",
+      "provers": [
+        "fstar"
+      ],
+      "kind": "fstar",
+      "max_bytes": 2097152,
+      "sha256": "714D9661DA486574A220F030985E5CF037198F79C9D73B198791EAD4D99CD64D"
+    },
+    {
+      "path": "formal/rocq/NoBreakInNoBreakOut.v",
+      "provers": [
+        "rocq"
+      ],
+      "kind": "rocq",
+      "max_bytes": 2097152,
+      "sha256": "6E0FF9353E2801DCC16C45D43B16414B0767184526C8D1EBFAF25046D27D0C1B"
+    },
+    {
+      "path": "formal/isabelle/NoBreakInNoBreakOut.thy",
+      "provers": [
+        "isabelle"
+      ],
+      "kind": "isabelle",
+      "max_bytes": 2097152,
+      "sha256": "11649A8CFE947243DFFCFD2FA2F689CACD9CD591288019B3D58515974FF4D47D"
+    },
+    {
+      "path": "formal/isabelle/ROOT",
+      "provers": [
+        "isabelle"
+      ],
+      "kind": "isabelle_root",
+      "max_bytes": 2097152,
+      "sha256": "DBA92E8F5F4556DA9B9ED7EAF151BEDBF2160A3A8964FE19D7064452BE7A4885"
+    },
+    {
+      "path": "stride_pipeline/architecture_graph.json",
+      "provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "kind": "stride_graph",
+      "max_bytes": 2097152,
+      "sha256": "978E77E043B94751A7329D58BF4EC560D49AEC80D19DFF5B9E7D782F7BEF41F3"
+    },
+    {
+      "path": "stride_pipeline/stride_threats.json",
+      "provers": [
+        "lean4",
+        "dafny",
+        "verus",
+        "fstar",
+        "kani",
+        "aeneas",
+        "rocq",
+        "isabelle"
+      ],
+      "kind": "stride_threats",
+      "max_bytes": 2097152,
+      "sha256": "9C8A00A80CB5111DF671FA152E71D217A104BBA858D0D5C178E21425C4F4AC42"
+    },
+    {
+      "path": "formal/rattle_containment/antt/ContainmentSpec.antt",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "rattle_antt",
+      "max_bytes": 2097152,
+      "sha256": "45D05A87658227CAF47A8251C084DCB4234BD15F89DEFD62DC96882BFE57E5DB"
+    },
+    {
+      "path": "formal/rattle_containment/src/containment_gate.rt",
+      "provers": [
+        "verus"
+      ],
+      "kind": "rattle",
+      "max_bytes": 2097152,
+      "sha256": "4FF8D1756A27EAA2BAC8C7C23DE9CFDE4EE437179EF1A71485F7288CCB123BEF"
+    }
+  ]
 }

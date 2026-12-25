@@ -767,7 +767,6 @@ impl Drop for TempGuardDir {
     }
 }
 
-#[cfg(windows)]
 fn is_local_unc_host(host: &str) -> bool {
     let mut h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
@@ -1662,16 +1661,6 @@ fn evaluate_cedar_fs_request_deterministic(
             reason: "windows_admin_share_denied".to_string(),
         };
     }
-    for cand in &candidates {
-        if let Err(reason) = kernel_validate_cli_path(cand, action == "fs_write") {
-            return CedarFsIpcResponse {
-                allowed: false,
-                explicit_forbid: true,
-                reason,
-            };
-        }
-    }
-
     let has_permit_action_rule = if action == "fs_read" {
         state.has_fs_read_permit_rule
     } else {
@@ -1702,6 +1691,36 @@ fn evaluate_cedar_fs_request_deterministic(
                     "mandatory_write_deny".to_string()
                 },
             };
+        }
+
+        // Enforce containment kernel path confinement (traversal, NUL, Windows devices/UNC,
+        // ADS, and OS credential stores) after write-specific mandatory/pinned-parent attribution
+        // while allowing benign reads of write-only-protected workspace files when non-sensitive.
+        let kernel_verdict = {
+            let norm_opt = lexically_normalize_confined_relative_path(cand);
+            let effective = norm_opt.as_deref().unwrap_or(cand);
+            agent_octopus_containment_kernel::validate_sandbox_path(
+                effective.as_bytes(),
+                false,
+                false,
+            )
+        };
+        if kernel_verdict != agent_octopus_containment_kernel::PathVerdict::AllowRelativeConfined {
+            let allow_write_only_read = action == "fs_read"
+                && kernel_verdict
+                    == agent_octopus_containment_kernel::PathVerdict::DenySensitiveCredential
+                && !is_sensitive
+                && classify_mandatory_write_deny_path(cand).is_some();
+            if !allow_write_only_read {
+                return CedarFsIpcResponse {
+                    allowed: false,
+                    explicit_forbid: true,
+                    reason: format!(
+                        "containment kernel validate_sandbox_path denied '{}' ({:?})",
+                        cand, kernel_verdict
+                    ),
+                };
+            }
         }
 
         #[cfg(windows)]
@@ -2485,7 +2504,22 @@ fn run_preflight_gate(
                 || val_lc.starts_with("ftp://");
             if !is_net_url {
                 let norm_val = normalize_windows_device_namespace_str(val);
-                let check_target = if val_lc.starts_with("file:") {
+                let local_file_stripped = if val_lc.starts_with("file:") {
+                    norm_val.strip_prefix("//").and_then(|rest| {
+                        let (host, tail) = rest.split_once('/')?;
+                        if !host.is_empty() && host != "." && host != "?" && is_local_unc_host(host)
+                        {
+                            Some(format!("/{tail}"))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let check_target = if let Some(ref stripped_local) = local_file_stripped {
+                    stripped_local.as_str()
+                } else if val_lc.starts_with("file:") {
                     norm_val.as_str()
                 } else {
                     val

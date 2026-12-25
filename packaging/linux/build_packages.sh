@@ -86,6 +86,11 @@ REQUIRED_ASSETS=(
     "scripts/provision_formal_verifiers.sh"
     "scripts/run_aeneas_extract.ps1"
     "docker/Dockerfile.formal-verifiers"
+    "packaging/linux/agent-octopus.desktop"
+    "assets/icons/agent_octopus_128.png"
+    "assets/icons/agent_octopus_256.png"
+    "assets/icons/agent_octopus.png"
+    "assets/icons/agent_octopus.svg"
 )
 
 for bf in "${BEND_SRC_FILES[@]}"; do
@@ -126,6 +131,21 @@ stage_shared_assets() {
     install -m 644 "${ROOT_DIR}/docker/Dockerfile.formal-verifiers" "${share_root}/docker/Dockerfile.formal-verifiers"
 }
 
+stage_desktop_assets() {
+    local usr_share_root="$1"
+    mkdir -p \
+        "${usr_share_root}/applications" \
+        "${usr_share_root}/icons/hicolor/128x128/apps" \
+        "${usr_share_root}/icons/hicolor/256x256/apps" \
+        "${usr_share_root}/icons/hicolor/512x512/apps" \
+        "${usr_share_root}/icons/hicolor/scalable/apps"
+    install -m 644 "${ROOT_DIR}/packaging/linux/agent-octopus.desktop" "${usr_share_root}/applications/agent-octopus.desktop"
+    install -m 644 "${ROOT_DIR}/assets/icons/agent_octopus_128.png" "${usr_share_root}/icons/hicolor/128x128/apps/agent-octopus.png"
+    install -m 644 "${ROOT_DIR}/assets/icons/agent_octopus_256.png" "${usr_share_root}/icons/hicolor/256x256/apps/agent-octopus.png"
+    install -m 644 "${ROOT_DIR}/assets/icons/agent_octopus.png" "${usr_share_root}/icons/hicolor/512x512/apps/agent-octopus.png"
+    install -m 644 "${ROOT_DIR}/assets/icons/agent_octopus.svg" "${usr_share_root}/icons/hicolor/scalable/apps/agent-octopus.svg"
+}
+
 echo "[*] Packaging AgentOctopus v${VERSION} for Linux (${DEB_ARCH} / ${RPM_ARCH})"
 
 # 1. Portable Tarball (.tar.gz)
@@ -137,6 +157,7 @@ for b in "${ACTIVE_BINS[@]}"; do
 done
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${STAGE}/config/egress_domains.json"
 stage_shared_assets "${STAGE}"
+stage_desktop_assets "${STAGE}/share"
 [ -f "${ROOT_DIR}/LICENSE-MIT" ] && install -m 644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/LICENSE-MIT"
 [ -f "${ROOT_DIR}/LICENSE-APACHE" ] && install -m 644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/LICENSE-APACHE"
 
@@ -158,7 +179,16 @@ for subdir in bend formal stride_pipeline scripts docker; do
         cp -a "${SCRIPT_DIR}/${subdir}" "/usr/share/agent-octopus/${subdir}"
     fi
 done
-echo "[+] Installed AgentOctopus binaries into /usr/bin and formal/STRIDE/Bend assets into /usr/share/agent-octopus (Zero-Touch PATH)."
+if [ -d "${SCRIPT_DIR}/share/applications" ]; then
+    mkdir -p /usr/share/applications
+    install -m 644 "${SCRIPT_DIR}/share/applications/agent-octopus.desktop" /usr/share/applications/agent-octopus.desktop
+fi
+if [ -d "${SCRIPT_DIR}/share/icons/hicolor" ]; then
+    cp -a "${SCRIPT_DIR}/share/icons/hicolor/." /usr/share/icons/hicolor/
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
+fi
+echo "[+] Installed AgentOctopus binaries, desktop icon, and formal/STRIDE/Bend assets (Zero-Touch PATH)."
 EOF
 chmod 755 "${STAGE}/install.sh"
 
@@ -173,7 +203,10 @@ for check_path in \
     "stride_pipeline/architecture_graph.json" \
     "stride_pipeline/stride_threats.json" \
     "scripts/provision_formal_verifiers.sh" \
-    "docker/Dockerfile.formal-verifiers"
+    "docker/Dockerfile.formal-verifiers" \
+    "share/applications/agent-octopus.desktop" \
+    "share/icons/hicolor/256x256/apps/agent-octopus.png" \
+    "share/icons/hicolor/scalable/apps/agent-octopus.svg"
 do
     if ! printf '%s\n' "${TAR_LIST}" | grep -qF "${check_path}"; then
         echo "[-] Tarball verification failed: missing ${check_path}" >&2
@@ -194,6 +227,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     done
     install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${DEB_TMP}/etc/agent-octopus/egress_domains.json"
     stage_shared_assets "${DEB_TMP}/usr/share/agent-octopus"
+    stage_desktop_assets "${DEB_TMP}/usr/share"
     cat <<EOF > "${DEB_TMP}/DEBIAN/control"
 Package: ${PACKAGE_NAME}
 Version: ${VERSION}
@@ -215,7 +249,10 @@ EOF
         "usr/share/agent-octopus/formal/proof_manifest.json" \
         "usr/share/agent-octopus/stride_pipeline/architecture_graph.json" \
         "usr/share/agent-octopus/scripts/provision_formal_verifiers.sh" \
-        "usr/share/agent-octopus/docker/Dockerfile.formal-verifiers"
+        "usr/share/agent-octopus/docker/Dockerfile.formal-verifiers" \
+        "usr/share/applications/agent-octopus.desktop" \
+        "usr/share/icons/hicolor/256x256/apps/agent-octopus.png" \
+        "usr/share/icons/hicolor/scalable/apps/agent-octopus.svg"
     do
         if ! printf '%s\n' "${DEB_LIST}" | grep -qF "${check_path}"; then
             echo "[-] .deb verification failed: missing ${check_path}" >&2
@@ -227,12 +264,13 @@ fi
 # 3. RPM Package (.rpm)
 if command -v rpmbuild >/dev/null 2>&1; then
     RPM_TOP="$(mktemp -d)"
-    mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,STAGED/bin,STAGED/etc,STAGED/share}
+    mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS,STAGED/bin,STAGED/etc,STAGED/share,STAGED/usr_share}
     for b in "${ACTIVE_BINS[@]}"; do
         install -m 755 "${BIN_DIR}/${b}" "${RPM_TOP}/STAGED/bin/${b}"
     done
     install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${RPM_TOP}/STAGED/etc/egress_domains.json"
     stage_shared_assets "${RPM_TOP}/STAGED/share"
+    stage_desktop_assets "${RPM_TOP}/STAGED/usr_share"
 
     SPEC_FILE="${RPM_TOP}/SPECS/${PACKAGE_NAME}.spec"
     {
@@ -250,10 +288,12 @@ Biologically-inspired decentralized autonomous swarm breakout defense, AWS Cedar
 zero-trust policy engine, formal verification signals & STRIDE pipeline, and native kernel firewall.
 
 %install
-mkdir -p %{buildroot}/usr/bin %{buildroot}/etc/agent-octopus %{buildroot}/usr/share/agent-octopus
+mkdir -p %{buildroot}/usr/bin %{buildroot}/etc/agent-octopus %{buildroot}/usr/share/agent-octopus %{buildroot}/usr/share/applications %{buildroot}/usr/share/icons/hicolor
 cp -a "${RPM_TOP}/STAGED/bin/." %{buildroot}/usr/bin/
 cp -a "${RPM_TOP}/STAGED/etc/." %{buildroot}/etc/agent-octopus/
 cp -a "${RPM_TOP}/STAGED/share/." %{buildroot}/usr/share/agent-octopus/
+cp -a "${RPM_TOP}/STAGED/usr_share/applications/." %{buildroot}/usr/share/applications/
+cp -a "${RPM_TOP}/STAGED/usr_share/icons/hicolor/." %{buildroot}/usr/share/icons/hicolor/
 
 %files
 EOF
@@ -262,6 +302,11 @@ EOF
         done
         echo "%config(noreplace) /etc/agent-octopus/egress_domains.json"
         echo "/usr/share/agent-octopus/"
+        echo "/usr/share/applications/agent-octopus.desktop"
+        echo "/usr/share/icons/hicolor/128x128/apps/agent-octopus.png"
+        echo "/usr/share/icons/hicolor/256x256/apps/agent-octopus.png"
+        echo "/usr/share/icons/hicolor/512x512/apps/agent-octopus.png"
+        echo "/usr/share/icons/hicolor/scalable/apps/agent-octopus.svg"
     } > "${SPEC_FILE}"
 
     rpmbuild --define "_topdir ${RPM_TOP}" --target "${RPM_ARCH}" -bb "${SPEC_FILE}"
@@ -275,7 +320,10 @@ EOF
             "/usr/share/agent-octopus/formal/proof_manifest.json" \
             "/usr/share/agent-octopus/stride_pipeline/architecture_graph.json" \
             "/usr/share/agent-octopus/scripts/provision_formal_verifiers.sh" \
-            "/usr/share/agent-octopus/docker/Dockerfile.formal-verifiers"
+            "/usr/share/agent-octopus/docker/Dockerfile.formal-verifiers" \
+            "/usr/share/applications/agent-octopus.desktop" \
+            "/usr/share/icons/hicolor/256x256/apps/agent-octopus.png" \
+            "/usr/share/icons/hicolor/scalable/apps/agent-octopus.svg"
         do
             if ! printf '%s\n' "${RPM_LIST}" | grep -qF "${check_path}"; then
                 echo "[-] .rpm verification failed: missing ${check_path}" >&2

@@ -84,6 +84,20 @@ pub struct CommitReceipt {
     pub timestamp: u64,
 }
 
+/// Allocation-free, formatting-free violation tag for [`CbfSafetyEngine::check_step_pure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CbfStepErrorCode {
+    InvalidGamma,
+    InvalidBMin,
+    InvalidCost,
+    InvalidCurrentBudget,
+    InvalidCurrentH,
+    CurrentStateUnsafe,
+    ProjectedHNaN,
+    FloorBreach,
+    DecayRateExceeded,
+}
+
 /// Discrete-Time Control Barrier Function Safety Engine (Tier 3a).
 #[derive(Debug)]
 pub struct CbfSafetyEngine {
@@ -116,6 +130,50 @@ impl CbfSafetyEngine {
         })
     }
 
+    /// Pure, allocation-free, formatting-free discrete-time exponential CBF check.
+    /// Shared directly by [`Self::evaluate_step`] and Kani bounded model checking so production
+    /// decisions and formal verification execute identical arithmetic with zero `core::fmt`.
+    #[inline]
+    pub fn check_step_pure(
+        gamma: f64,
+        b_min: f64,
+        current_budget: f64,
+        cost: f64,
+        current_h: f64,
+    ) -> Result<f64, CbfStepErrorCode> {
+        if !gamma.is_finite() || gamma <= 0.0 || gamma > 1.0 {
+            return Err(CbfStepErrorCode::InvalidGamma);
+        }
+        if !b_min.is_finite() || b_min < 0.0 {
+            return Err(CbfStepErrorCode::InvalidBMin);
+        }
+        if cost.is_nan() || cost < 0.0 {
+            return Err(CbfStepErrorCode::InvalidCost);
+        }
+        if current_budget.is_nan() || !current_budget.is_finite() {
+            return Err(CbfStepErrorCode::InvalidCurrentBudget);
+        }
+        if current_h.is_nan() || !current_h.is_finite() {
+            return Err(CbfStepErrorCode::InvalidCurrentH);
+        }
+        if current_h < -CBF_EPSILON {
+            return Err(CbfStepErrorCode::CurrentStateUnsafe);
+        }
+        let projected_budget = current_budget - cost;
+        let h_next = projected_budget - b_min;
+        if h_next.is_nan() {
+            return Err(CbfStepErrorCode::ProjectedHNaN);
+        }
+        if h_next < -CBF_EPSILON {
+            return Err(CbfStepErrorCode::FloorBreach);
+        }
+        let h_min_allowed = (1.0 - gamma) * current_h;
+        if h_next + CBF_EPSILON < h_min_allowed {
+            return Err(CbfStepErrorCode::DecayRateExceeded);
+        }
+        Ok(h_next)
+    }
+
     /// Evaluates the discrete-time exponential barrier condition:
     ///
     /// $$h(S_{t+1}) = (B_t - c) - B_{\min} \ge (1 - \gamma) h(S_t) \ge 0$$
@@ -125,64 +183,46 @@ impl CbfSafetyEngine {
         cost: f64,
         current_h: f64,
     ) -> Result<f64, CbfViolation> {
-        if cost.is_nan() || cost < 0.0 {
-            return Err(CbfViolation::InvalidParameters(format!(
-                "Cost cannot be negative or NaN: {}",
-                cost
-            )));
-        }
-
-        if current_budget.is_nan() || !current_budget.is_finite() {
-            return Err(CbfViolation::InvalidParameters(format!(
-                "Current budget must be a finite number: {}",
-                current_budget
-            )));
-        }
-
-        if current_h.is_nan() || !current_h.is_finite() {
-            return Err(CbfViolation::InvalidParameters(format!(
-                "Current safety margin current_h must be a finite number: {}",
-                current_h
-            )));
-        }
-
-        // Current safety margin check
-        if current_h < -CBF_EPSILON {
-            return Err(CbfViolation::CurrentStateUnsafe {
-                current_budget,
-                b_min: self.b_min,
-            });
-        }
-
-        let projected_budget = current_budget - cost;
-        let h_next = projected_budget - self.b_min;
-
-        // Guard against any arithmetic producing NaN
-        if h_next.is_nan() {
-            return Err(CbfViolation::InvalidParameters(
-                "Projected safety barrier h_next evaluated to NaN".to_string(),
-            ));
-        }
-
-        // Condition 1: Non-negativity floor h_{t+1} >= 0
-        if h_next < -CBF_EPSILON {
-            return Err(CbfViolation::FloorBreach {
-                projected_budget,
-                b_min: self.b_min,
-            });
-        }
-
-        // Condition 2: Monotonic decay bound h_{t+1} >= (1 - gamma) * h_t
-        let h_min_allowed = (1.0 - self.gamma) * current_h;
-        if h_next + CBF_EPSILON < h_min_allowed {
-            return Err(CbfViolation::DecayRateExceeded {
-                h_next,
-                h_min_allowed,
-                gamma: self.gamma,
-            });
-        }
-
-        Ok(h_next)
+        Self::check_step_pure(self.gamma, self.b_min, current_budget, cost, current_h).map_err(
+            |code| match code {
+                CbfStepErrorCode::InvalidGamma => CbfViolation::InvalidParameters(format!(
+                    "Decay rate gamma must be a finite number in (0, 1], got {}",
+                    self.gamma
+                )),
+                CbfStepErrorCode::InvalidBMin => CbfViolation::InvalidParameters(format!(
+                    "Minimum reserve floor b_min must be a finite non-negative number, got {}",
+                    self.b_min
+                )),
+                CbfStepErrorCode::InvalidCost => CbfViolation::InvalidParameters(format!(
+                    "Cost cannot be negative or NaN: {}",
+                    cost
+                )),
+                CbfStepErrorCode::InvalidCurrentBudget => CbfViolation::InvalidParameters(format!(
+                    "Current budget must be a finite number: {}",
+                    current_budget
+                )),
+                CbfStepErrorCode::InvalidCurrentH => CbfViolation::InvalidParameters(format!(
+                    "Current safety margin current_h must be a finite number: {}",
+                    current_h
+                )),
+                CbfStepErrorCode::CurrentStateUnsafe => CbfViolation::CurrentStateUnsafe {
+                    current_budget,
+                    b_min: self.b_min,
+                },
+                CbfStepErrorCode::ProjectedHNaN => CbfViolation::InvalidParameters(
+                    "Projected safety barrier h_next evaluated to NaN".to_string(),
+                ),
+                CbfStepErrorCode::FloorBreach => CbfViolation::FloorBreach {
+                    projected_budget: current_budget - cost,
+                    b_min: self.b_min,
+                },
+                CbfStepErrorCode::DecayRateExceeded => CbfViolation::DecayRateExceeded {
+                    h_next: (current_budget - cost) - self.b_min,
+                    h_min_allowed: (1.0 - self.gamma) * current_h,
+                    gamma: self.gamma,
+                },
+            },
+        )
     }
 
     /// Validates monotonically advancing sequence number and fence epoch.
@@ -716,5 +756,56 @@ mod tests {
         assert_eq!(r.remaining_budget, 80.0);
         assert_eq!(ledger.available_budget(), 80.0);
         assert_eq!(ledger.active_reservation_count(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_cbf_evaluate_step_safety() {
+        // Use exact dyadic gamma values in (0, 1] and bounded integer-scaled inputs over
+        // `check_step_pure` (zero `format!` / `PadAdapter::write_str` recursion in CBMC).
+        let gamma_idx: u8 = kani::any();
+        kani::assume(gamma_idx < 5);
+        let gamma: f64 = match gamma_idx {
+            0 => 1.0,
+            1 => 0.5,
+            2 => 0.25,
+            3 => 0.125,
+            _ => 0.0625,
+        };
+
+        let b_min_u: u16 = kani::any();
+        let budget_i: i16 = kani::any();
+        let cost_u: u16 = kani::any();
+        let current_h_i: i16 = kani::any();
+
+        let b_min = f64::from(b_min_u);
+        let current_budget = f64::from(budget_i);
+        let cost = f64::from(cost_u);
+        let current_h = f64::from(current_h_i);
+
+        if let Ok(h_next) =
+            CbfSafetyEngine::check_step_pure(gamma, b_min, current_budget, cost, current_h)
+        {
+            assert!(!h_next.is_nan());
+            assert!(current_h >= -CBF_EPSILON);
+            assert!(h_next >= -CBF_EPSILON);
+            let h_min_allowed = (1.0 - gamma) * current_h;
+            assert!(h_next + CBF_EPSILON >= h_min_allowed);
+        }
+
+        // Fail-closed negative controls: invalid gamma, negative b_min, NaN, Inf, negative cost, unsafe h
+        assert!(CbfSafetyEngine::check_step_pure(0.0, 0.0, 100.0, 1.0, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(1.5, 0.0, 100.0, 1.0, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, -1.0, 100.0, 1.0, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, 0.0, f64::NAN, 1.0, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, 0.0, f64::INFINITY, 1.0, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, 0.0, 100.0, -1.0, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, 0.0, 100.0, f64::NAN, 10.0).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, 0.0, 100.0, 1.0, f64::NAN).is_err());
+        assert!(CbfSafetyEngine::check_step_pure(0.5, 0.0, 100.0, 1.0, -1.0).is_err());
     }
 }

@@ -111,19 +111,9 @@ async fn main() {
             );
             tokio::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
-                #[cfg(target_os = "windows")]
-                {
-                    let mut explorer = std::process::Command::new("explorer");
-                    explorer.arg(&url_for_browser);
-                    let _ =
-                        agent_octopus::security::spawn_hidden(&mut explorer, "cli: open dashboard");
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&url_for_browser)
-                        .spawn();
-                }
+                let _ = agent_octopus::security::open_url_in_default_browser_no_console(
+                    &url_for_browser,
+                );
             });
         }
 

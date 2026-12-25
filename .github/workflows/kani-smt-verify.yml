@@ -1,0 +1,142 @@
+name: Kani Rust Proofs, Defensive Z3 Audit & Workflow Kernel-Breakout Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: read-all
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani-rust-proofs:
+    name: Kani Rust Bounded Model Checking (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.7.5
+        with:
+          key: kani-rust-0.68.0
+          cache-on-failure: true
+
+      - name: Cache Kani toolchain & verification artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.kani
+            target/kani
+          key: kani-toolchain-0.68.0-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            kani-toolchain-0.68.0-${{ runner.os }}-
+
+      - name: Install & setup Kani verifier
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier --version 0.68.0
+          fi
+          cargo kani setup
+          cargo kani --version
+
+      - name: Verify Scope Gatekeeper, SSRF IPv4/IPv6, CBF & PolicyGuard Kani Harnesses
+        run: |
+          set -euo pipefail
+          cargo kani --lib \
+            --harness verify_prefix_mask_no_overflow \
+            --harness verify_scope_enforcement \
+            --harness verify_scope_enforcement_v6 \
+            --harness verify_restricted_ipv4_ssrf_completeness \
+            --harness verify_restricted_ipv6_ssrf_completeness \
+            --harness verify_cbf_evaluate_step_safety \
+            --harness verify_policy_guard_cap_invariants
+
+  z3-policy-audit:
+    name: Offline Defensive Z3 SMT Policy Audit (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+
+      - name: Install z3-solver in isolated virtual environment & verify invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .z3-ci-venv
+          if [ -f ".z3-ci-venv/Scripts/python.exe" ]; then
+            VENV_PY=".z3-ci-venv/Scripts/python.exe"
+          else
+            VENV_PY=".z3-ci-venv/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip install "z3-solver>=4.13"
+          "$VENV_PY" scripts/z3_policy_verifier.py --all --strict --sarif z3-policy-audit.sarif
+          "$VENV_PY" -m unittest discover -s tests -p "z3_policy_verifier_tests.py" -v
+          rm -rf .z3-ci-venv
+
+      - name: Upload Z3 Defensive Verification SARIF
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: z3-policy-audit-${{ matrix.os }}
+          path: z3-policy-audit.sarif
+          if-no-files-found: error
+
+  gha-workflow-kernel-audit:
+    name: GitHub Actions Workflow Kernel-Breakout & Ensemble Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Workflow Security & Kernel-Breakout Ensemble Auditor + Unit Suites
+        run: |
+          set -euo pipefail
+          python scripts/gha_workflow_auditor.py --workflows-dir .github/workflows --ensemble --strict --sarif workflow-kernel-audit.sarif
+          python -m unittest discover -s tests -p "gha_workflow_auditor_tests.py" -v
+          python -m unittest discover -s tests -p "scope_gatekeeper_bridge_tests.py" -v
+
+      - name: Upload Workflow Kernel-Breakout Audit SARIF
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workflow-kernel-audit-sarif
+          path: workflow-kernel-audit.sarif
+          if-no-files-found: error

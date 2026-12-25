@@ -32,7 +32,7 @@ use subtle::ConstantTimeEq;
 
 /// Canonical pinned uppercase 64-hex SHA-256 digest of `formal/proof_manifest.json`.
 pub const PROOF_MANIFEST_JSON_SHA256: &str =
-    "6F749703502A8EAB261C316CE60C15CB38BDCC560013A2F6ABB1C6464973B4D8";
+    "3BBB43F7CA6D2945C1CE40EF01C3C93C9B72E3157A7D5E36996D8A9ED5542BDF";
 
 /// Maximum allowed byte size for any individual proof or STRIDE artifact (2 MiB).
 pub const MAX_PROOF_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -52,7 +52,7 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/rust_kernel/src/lib.rs",
         "rust_kernel",
-        "9F48A121A5E73C9D884CEB9923AEDD187B82D5627B513D72B4EDFFD851674B75",
+        "8A19A46CDF2EE471F218D0D276AD91E71F72923A1D8674CD62283650228D86A8",
     ),
     (
         "formal/verus/no_breakin_breakout_verus.rs",
@@ -62,17 +62,17 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/AgentOctopusFormal.lean",
         "lean4",
-        "A7F9B9FC35AA652E9FAE3E5417AF7EDE6D068944B8F1D2E8299A0EF2818B9894",
+        "90DADBAD8F4D6A989A280CC3B786233D7E0826533C052642360BE400E603D5A5",
     ),
     (
         "formal/AgentOctopusFormal/AbiboPhysicsGateway.lean",
         "lean4",
-        "451934A808060E625358AB8BE481C1EC3BCF0B241AA50349871BF84A7CD975DD",
+        "C32F7B746BF07941F77B3E555137740A6457AD3CA4F1D38F8A1ED25F22975DA2",
     ),
     (
         "formal/AgentOctopusFormal/AdaptiveWatchDefense.lean",
         "lean4",
-        "E066A46BD70A782CBCD6F1A6D8070ED58A135DB0C1C90D14111C3EFBCF96EFFC",
+        "18BEF6C256BF489F8FB9E5FB00D0B57378FBFACD93A0C9EF4425F5599A8FC084",
     ),
     (
         "formal/AgentOctopusFormal/AeneasContainment.lean",
@@ -82,67 +82,67 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/AgentOctopusFormal/AxiomAudit.lean",
         "lean4",
-        "670A2F03B122777F710954B8B6AF4CE8EFBD9708AAB1147490F28BB9B35239BF",
+        "77951164F455963CDDEB96B278D0CDFD7D9863900877374DB4F8D111D8E420F8",
     ),
     (
         "formal/AgentOctopusFormal/CageNoDirectBind.lean",
         "lean4",
-        "1B0617344868664AB15E6BE677CC70F50C5AA459F285B6F788CB51DD95E2027D",
+        "DC7B517249EFFE2BF10A6243D11415ED564481B8184F3483C893DD97688305D9",
     ),
     (
         "formal/AgentOctopusFormal/CedarAndTemporal.lean",
         "lean4",
-        "122DE84B13FBDE828EB31DCABC5D1F0CA4470E139E5C1262E25245FDBA8D496A",
+        "9C8A92B32443FB23F6FEA572DB336100E520D9CD5B5C32157A106618530C84CA",
     ),
     (
         "formal/AgentOctopusFormal/CoreTypes.lean",
         "lean4",
-        "083B318D2E9416628031AB2740544BDEDE33ED8FF8077A86268EC0792AE6F7B6",
+        "48BB67872B97E97B8F83AEE3736E37113468E66015E92EEE7AA0B38E81086344",
     ),
     (
         "formal/AgentOctopusFormal/CounterSwarmMathDefense.lean",
         "lean4",
-        "F185A2327DEDC53B3F3BF85A332AA99C6748D93A107C15145EC6B971C421867E",
+        "D12397356DA86683758126EBE3AFC86EF19DA207B8617A4FC5FA0D4674EB26B9",
     ),
     (
         "formal/AgentOctopusFormal/CrossOsSandboxes.lean",
         "lean4",
-        "E23EA3275879D8B6165D06EF3FBB405A736AB27749593282D60A6E870F5B201B",
+        "BE65E184378EC197E6E9180472210152A9E78820E5BE6D1161C3F7DF45D92F3C",
     ),
     (
         "formal/AgentOctopusFormal/EpochAutotomy.lean",
         "lean4",
-        "57918021F20D380F2CD826E61103B79B9210F26DB842F36EC729F5B6271F8B5E",
+        "62C6C4F027EB78530C84C30C22D70314C746BC8F39D1970704DB17D917E3E1BA",
     ),
     (
         "formal/AgentOctopusFormal/FsmContainment.lean",
         "lean4",
-        "E29737201521F34A335C42B44216D5A2E019EA373935AF79AF464B088BB03949",
+        "2B0A21933705AA817700168381E072E69022E61F22FFF721F7B5A18B6265E3E1",
     ),
     (
         "formal/AgentOctopusFormal/HomologicalMesh.lean",
         "lean4",
-        "D3C8C9C8D1971216E25E4D35B521E720B62E4DFC72AB7D4AFD7E0CA85634D286",
+        "77CAAFC8B841BC51AEA4ED9A9911B6AF92780684EFA0696CCD0B7F2C492E003D",
     ),
     (
         "formal/AgentOctopusFormal/IsolationAndPerimeter.lean",
         "lean4",
-        "B7133F16DDF4A6A3EA290A536AC37E9EC5E254F313841A46E90909DCB8575A87",
+        "13ED35CA35A17F26AC96B84E8AB9A6021CBCE350EC13B8510FCED23C0C256506",
     ),
     (
         "formal/AgentOctopusFormal/MandateAndQuorum.lean",
         "lean4",
-        "84176E99ED6176D52C0412EEDF2C3B010F7AA9A9597A163442BB655989458621",
+        "556D2B74B2FF63432952BBCDF8D33A4B261842EB9BD5DC322437E3B6E91EBDC8",
     ),
     (
         "formal/AgentOctopusFormal/MerkleAuditLog.lean",
         "lean4",
-        "CE6F944FF539EA8730FE1101B522343B69EF37161CB572563FE3F25D5DB06029",
+        "AF592B8BE97C6F13893D4D6CC9121DE90FACC674837D419307813A2F5E0B92A8",
     ),
     (
         "formal/AgentOctopusFormal/NoBreachNoBreakout.lean",
         "lean4",
-        "F6E8359D42518D6B981078742DCBF710ABEFDAF776F42D5117F1653E7328E8F9",
+        "5ACE09EF41B244FC31470999C67D8D71A06667302606EA14EE827880AA4359D2",
     ),
     (
         "formal/AgentOctopusFormal/NoBreakInNoBreakOutSignals.lean",
@@ -152,27 +152,27 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/AgentOctopusFormal/PreExecReaAndLatentShield.lean",
         "lean4",
-        "237465A6B0BAC08FEF73F2E2BAB630D1A14392E44B323E53D4A663A3AA710C82",
+        "AF88BD2FEC137B7D52C0877A14DF9CE14CEE7524F9069D725B1424AB4795B7FE",
     ),
     (
         "formal/AgentOctopusFormal/RecursiveSelfDefense.lean",
         "lean4",
-        "E1DD01001700FE80B63C10C708DC782E2BC849A904A427B9270BD592C6BB7C14",
+        "C884D225AADC65CC84611126183E08DDEAA9805D5CD46311DB6986DD6E38E6B6",
     ),
     (
         "formal/AgentOctopusFormal/RtAspAndCredentialMasking.lean",
         "lean4",
-        "58527CC33C63B6D358C44F6C5E5639D73D8AF077AE3CBCF1BE78F114D5941485",
+        "6F9B2E16E2DDE0326E5EBE57F5AB4193E0930CE1D87D489C39F36AFA94EC642A",
     ),
     (
         "formal/AgentOctopusFormal/WasmTier1Sandbox.lean",
         "lean4",
-        "70DB84DF5B306CB3DE4DA9B28BD04D41A5FB812FC4EFB807CD5B52146A86BEE9",
+        "A290ECF010CB52677667DAC531749525574E30905FF6507AA2F1D9E7232D43DA",
     ),
     (
         "formal/mathlib_ext/AgentOctopusMathlibExt.lean",
         "lean4",
-        "3F23E5E6E47951CD65810A744939C1C8E8BBBCC64562E79B3CC2EBD0BBB316AA",
+        "B501BBB30FC306715183C442F038096675D02E196F4F70B52779D34197E45915",
     ),
     (
         "formal/mathlib_ext/lakefile.toml",
@@ -506,7 +506,27 @@ struct StrideThreatModelStatusPartial {
 }
 
 fn sha256_bytes_ct_eq(bytes: &[u8], expected_hex: &str) -> (String, bool) {
-    let actual = Sha256::digest(bytes);
+    // Normalize CRLF -> LF before hashing so git autocrlf checkouts across Windows, macOS,
+    // and Linux produce identical SHA-256 digests without weakening tamper detection.
+    let mut hasher = Sha256::new();
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            if chunk_start < i {
+                hasher.update(&bytes[chunk_start..i]);
+            }
+            hasher.update(b"\n");
+            i += 2;
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk_start < bytes.len() {
+        hasher.update(&bytes[chunk_start..]);
+    }
+    let actual = hasher.finalize();
     let actual_hex = hex::encode_upper(actual.as_slice());
     let matched = hex::decode(expected_hex.trim())
         .map(|expected| {
