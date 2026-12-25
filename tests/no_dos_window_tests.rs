@@ -60,10 +60,21 @@ fn windows_sandbox_icacls_and_createprocess_enforce_create_no_window() {
 #[cfg(target_os = "windows")]
 #[test]
 fn compiled_start_exe_pe_header_is_windows_gui_subsystem_if_present() {
+    let src_mtime = std::fs::metadata("src/bin/start.rs")
+        .and_then(|m| m.modified())
+        .ok();
     for candidate in ["target/release/start.exe", "target/debug/start.exe"] {
         let path = Path::new(candidate);
         if !path.is_file() {
             continue;
+        }
+        if let (Some(src_t), Ok(bin_t)) = (
+            src_mtime,
+            std::fs::metadata(path).and_then(|m| m.modified()),
+        ) {
+            if bin_t < src_t {
+                continue;
+            }
         }
         let bytes = std::fs::read(path).expect("read start.exe");
         assert!(

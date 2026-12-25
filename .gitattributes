@@ -6,4 +6,6 @@ Makefile text eol=lf
 *.yml text eol=lf
 *.tmpl text eol=lf
 bend/** -text
+formal/** text eol=lf
+stride_pipeline/** text eol=lf
 

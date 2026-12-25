@@ -132,18 +132,18 @@ mod kani_proofs {
         let merkle_len: usize = kani::any();
 
         let step_ok = PolicyGuard::is_within_step_budget(requested_steps, max_steps);
-        assert_eq!(step_ok, requested_steps <= max_steps);
+        assert!(step_ok == (requested_steps <= max_steps));
         if requested_steps > max_steps {
             assert!(!step_ok);
         }
 
         let amount_ok = PolicyGuard::is_within_amount_cap(amount_cents, max_amount_cents);
-        assert_eq!(amount_ok, amount_cents <= max_amount_cents);
+        assert!(amount_ok == (amount_cents <= max_amount_cents));
         if amount_cents > max_amount_cents {
             assert!(!amount_ok);
         }
 
         let merkle_ok = PolicyGuard::has_valid_merkle_root_len(merkle_len);
-        assert_eq!(merkle_ok, merkle_len == 64);
+        assert!(merkle_ok == (merkle_len == 64));
     }
 }

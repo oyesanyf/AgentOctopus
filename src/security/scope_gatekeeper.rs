@@ -374,11 +374,11 @@ mod kani_proofs {
     fn verify_prefix_mask_no_overflow() {
         let p4: u8 = kani::any();
         let m4 = prefix_len_to_mask(p4);
-        assert_eq!(m4.is_some(), p4 <= 32);
+        assert!(m4.is_some() == (p4 <= 32));
 
         let p6: u8 = kani::any();
         let m6 = prefix_len_to_mask_v6(p6);
-        assert_eq!(m6.is_some(), p6 <= 128);
+        assert!(m6.is_some() == (p6 <= 128));
     }
 
     #[kani::proof]
@@ -399,9 +399,12 @@ mod kani_proofs {
             assert!(!req.is_destructive);
             assert!(!req.is_kernel_privileged);
             assert!(policy.prefix_len <= 32);
-            let mask = prefix_len_to_mask(policy.prefix_len).unwrap();
-            assert_eq!(req.target_ip & mask, policy.allowed_network & mask);
-            assert_eq!(req.target_port, policy.allowed_port);
+            if let Some(mask) = prefix_len_to_mask(policy.prefix_len) {
+                assert!((req.target_ip & mask) == (policy.allowed_network & mask));
+            } else {
+                assert!(false);
+            }
+            assert!(req.target_port == policy.allowed_port);
             assert!(!is_restricted_rebinding_ip(&IpAddr::V4(Ipv4Addr::from(
                 req.target_ip
             ))));
@@ -426,9 +429,12 @@ mod kani_proofs {
             assert!(!req.is_destructive);
             assert!(!req.is_kernel_privileged);
             assert!(policy.prefix_len <= 128);
-            let mask = prefix_len_to_mask_v6(policy.prefix_len).unwrap();
-            assert_eq!(req.target_ip & mask, policy.allowed_network & mask);
-            assert_eq!(req.target_port, policy.allowed_port);
+            if let Some(mask) = prefix_len_to_mask_v6(policy.prefix_len) {
+                assert!((req.target_ip & mask) == (policy.allowed_network & mask));
+            } else {
+                assert!(false);
+            }
+            assert!(req.target_port == policy.allowed_port);
             assert!(!is_restricted_rebinding_ip(&IpAddr::V6(Ipv6Addr::from(
                 req.target_ip
             ))));

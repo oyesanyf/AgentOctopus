@@ -583,34 +583,24 @@ def remediate_{fn_suffix}(request_payload):
             target_module,
             &audit,
         );
-        // Allow emergency rollback of a SecurityInvariantGuard-clean backup even when
-        // FormalGateAttestation is currently unhealthy so operators can recover from bad state.
-        if self.promotion_gate.attestation().is_healthy() {
-            let rollback_proposal = TightenProposal::EvolutionPatchCandidate {
-                candidate_id: format!("rollback-{}", target_rel_path.replace('/', "_")),
-                target_module: target_module.to_string(),
-                target_path: target_rel_path.to_string(),
-                source_code: backup_code.clone(),
-                security_clean: measured.security_clean,
-                measured_coverage: measured.coverage_score,
-                measured_fpr: measured.false_positive_rate,
-                cedar_companion_policy: None,
-            };
-            self.promotion_gate
-                .evaluate_and_promote(&rollback_proposal)
-                .map_err(|e| {
-                    OctopusSecurityError::EvolutionaryVeto(format!(
-                        "ProofGatedPromotion blocked Arm 109 rollback for '{}': {}",
-                        target_rel_path, e
-                    ))
-                })?;
-        } else {
-            tracing::warn!(
-                target = "arm109",
-                path = target_rel_path,
-                "Emergency Arm 109 rollback proceeding while FormalGateAttestation is unhealthy (backup passed SecurityInvariantGuard)"
-            );
-        }
+        let rollback_proposal = TightenProposal::EvolutionPatchCandidate {
+            candidate_id: format!("rollback-{}", target_rel_path.replace('/', "_")),
+            target_module: target_module.to_string(),
+            target_path: target_rel_path.to_string(),
+            source_code: backup_code.clone(),
+            security_clean: measured.security_clean,
+            measured_coverage: measured.coverage_score,
+            measured_fpr: measured.false_positive_rate,
+            cedar_companion_policy: None,
+        };
+        self.promotion_gate
+            .evaluate_and_promote(&rollback_proposal)
+            .map_err(|e| {
+                OctopusSecurityError::EvolutionaryVeto(format!(
+                    "ProofGatedPromotion blocked Arm 109 rollback for '{}': {}",
+                    target_rel_path, e
+                ))
+            })?;
 
         reject_if_symlink(&target_full_path)?;
         if let Some(parent) = target_full_path.parent() {

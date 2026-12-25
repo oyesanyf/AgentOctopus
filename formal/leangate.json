@@ -23,5 +23,12 @@
     "isolated_cache_dir": null,
     "require_total": true,
     "allow_unsafe": false
+  },
+  "python": {
+    "python_project_dir": "../scripts",
+    "contract_lock_file": "./python_contracts.sha256.json",
+    "run_pip_audit": false,
+    "require_type_annotations": false,
+    "exclude_dirs": ["__pycache__", ".venv", "venv"]
   }
 }

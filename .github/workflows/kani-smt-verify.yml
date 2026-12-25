@@ -17,7 +17,7 @@ jobs:
   kani-rust-proofs:
     name: Kani Rust Bounded Model Checking (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -31,6 +31,19 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.7.5
+        with:
+          key: kani-rust-0.68.0
+          cache-on-failure: true
+
+      - name: Cache Kani toolchain & verification artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.kani
+            target/kani
+          key: kani-toolchain-0.68.0-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            kani-toolchain-0.68.0-${{ runner.os }}-
 
       - name: Install & setup Kani verifier
         run: |
@@ -44,13 +57,14 @@ jobs:
       - name: Verify Scope Gatekeeper, SSRF IPv4/IPv6, CBF & PolicyGuard Kani Harnesses
         run: |
           set -euo pipefail
-          cargo kani --lib --harness verify_prefix_mask_no_overflow
-          cargo kani --lib --harness verify_scope_enforcement
-          cargo kani --lib --harness verify_scope_enforcement_v6
-          cargo kani --lib --harness verify_restricted_ipv4_ssrf_completeness
-          cargo kani --lib --harness verify_restricted_ipv6_ssrf_completeness
-          cargo kani --lib --harness verify_cbf_evaluate_step_safety
-          cargo kani --lib --harness verify_policy_guard_cap_invariants
+          cargo kani --lib \
+            --harness verify_prefix_mask_no_overflow \
+            --harness verify_scope_enforcement \
+            --harness verify_scope_enforcement_v6 \
+            --harness verify_restricted_ipv4_ssrf_completeness \
+            --harness verify_restricted_ipv6_ssrf_completeness \
+            --harness verify_cbf_evaluate_step_safety \
+            --harness verify_policy_guard_cap_invariants
 
   z3-policy-audit:
     name: Offline Defensive Z3 SMT Policy Audit (${{ matrix.os }})

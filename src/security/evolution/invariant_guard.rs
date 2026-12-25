@@ -196,11 +196,20 @@ impl SecurityInvariantGuard {
                 violations.push("Forbidden multi-chr string obfuscation detected".to_string());
             }
 
-            // Check calls (strip spaces before `(` to defeat `eval (` / `getattr (`)
+            // Check calls (strip spaces before `(` to defeat `eval (` / `getattr (` and unwrap
+            // parenthesized string-literal invocations such as `("eval")(req)` -> `eval(req)`).
             let compact = code_part.replace(" (", "(");
             let compact_lc = compact.to_ascii_lowercase();
+            let unwrapped_lc = compact_lc
+                .replace("\")(", "(")
+                .replace("')(", "(")
+                .replace("(\"", "")
+                .replace("('", "");
             for &call in Self::FORBIDDEN_CALLS {
-                if compact.contains(call) || compact_lc.contains(call) {
+                if compact.contains(call)
+                    || compact_lc.contains(call)
+                    || unwrapped_lc.contains(call)
+                {
                     violations.push(format!("Forbidden primitive or execution call: '{}'", call));
                 }
             }
