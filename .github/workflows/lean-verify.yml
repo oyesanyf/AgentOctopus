@@ -849,11 +849,53 @@ jobs:
       contents: read
     timeout-minutes: 45
     steps:
-      - name: Checkout repository with formal-papers submodule
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: true
+          submodules: false
           persist-credentials: false
+
+      - name: Resolve pinned formal-papers submodule commit SHA
+        id: submod
+        run: |
+          set -euo pipefail
+          SUBMOD_SHA="$(git ls-tree HEAD vendor/formal-papers | awk '{print $3}')"
+          if [[ ! "${SUBMOD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Invalid vendor/formal-papers submodule SHA: '${SUBMOD_SHA}'" >&2
+            exit 1
+          fi
+          echo "sha=${SUBMOD_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Pinned vendor/formal-papers SHA: ${SUBMOD_SHA}"
+
+      - name: Cache vendor/formal-papers submodule
+        id: fp-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: vendor/formal-papers
+          key: formal-papers-hub-${{ steps.submod.outputs.sha }}
+
+      - name: Fetch pinned vendor/formal-papers on cache miss (stall-safe)
+        if: steps.fp-cache.outputs.cache-hit != 'true'
+        env:
+          SUBMOD_SHA: ${{ steps.submod.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -f vendor/formal-papers/formalization.yaml ]; then
+            echo "[*] Cloning vendor/formal-papers (${SUBMOD_SHA}) with low-speed stall guard..."
+            if ! timeout 240 git -c protocol.version=2 -c http.lowSpeedLimit=5000 -c http.lowSpeedTime=30 submodule update --init --force --depth=1 vendor/formal-papers; then
+              echo "[!] Shallow git submodule update stalled; fetching pinned CDN tarball for ${SUBMOD_SHA}..."
+              rm -rf vendor/formal-papers
+              mkdir -p vendor/formal-papers
+              ARCHIVE_PATH="${RUNNER_TEMP}/formal-papers-${SUBMOD_SHA}.tar.gz"
+              curl -fSL --retry 4 --retry-delay 5 --speed-limit 10000 --speed-time 30 \
+                "https://github.com/google-deepmind/formal-papers/archive/${SUBMOD_SHA}.tar.gz" \
+                -o "${ARCHIVE_PATH}"
+              tar -xzf "${ARCHIVE_PATH}" --strip-components=1 -C vendor/formal-papers
+              rm -f "${ARCHIVE_PATH}"
+            fi
+          fi
+          test -f vendor/formal-papers/formalization.yaml
+          test -f vendor/formal-papers/lean-toolchain
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0

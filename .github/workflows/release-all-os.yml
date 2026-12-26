@@ -352,7 +352,7 @@ jobs:
   # ── 4. macOS Universal (Apple Silicon + Intel) (.pkg & .tar.gz) ─────────────
   build-macos-universal:
     name: macOS Universal (.pkg & .tar.gz)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: read
     steps:
