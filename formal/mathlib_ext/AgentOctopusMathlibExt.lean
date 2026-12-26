@@ -433,9 +433,9 @@ theorem residual_unreachable_cut_saturated_optimal
     linarith
   exact ⟨C, hVal, fun f' hf' => st_flow_cut_weak_duality G f' hf' C⟩
 
+omit [Fintype V] in
 /-- **Severance Completeness**: Removing every forward edge crossing an `s`-`t` cut `C`
     eliminates all positive-capacity `s`-`t` reachability in `severedGraph G C.S`. -/
-omit [Fintype V] in
 theorem severance_completeness
     (G : CapDigraph V) {s t : V} (C : STCut V s t) :
     ¬ posCapReachable (severedGraph G C.S) s t := by
@@ -479,7 +479,7 @@ theorem vassilev_survival_mono_decay
     `∏ k < N, (1 - ε k)` are bracketed between `(1 - ε_max) ^ N` and `(1 - ε_min) ^ N`. -/
 theorem vassilev_adaptive_product_bracket
     (ε : ℕ → ℝ) (ε_min ε_max : ℝ) (N : ℕ)
-    (hMinNonneg : 0 ≤ ε_min) (hMaxLeOne : ε_max ≤ 1)
+    (_hMinNonneg : 0 ≤ ε_min) (hMaxLeOne : ε_max ≤ 1)
     (hRange : ∀ k < N, ε_min ≤ ε k ∧ ε k ≤ ε_max) :
     (1 - ε_max) ^ N ≤ (∏ k ∈ Finset.range N, (1 - ε k)) ∧
     (∏ k ∈ Finset.range N, (1 - ε k)) ≤ (1 - ε_min) ^ N := by

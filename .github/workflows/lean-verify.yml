@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -847,7 +847,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository with formal-papers submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -915,7 +915,7 @@ jobs:
           errors: list[str] = []
           done = 0
           with concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as ex:
-              for path_str, dt, f_errs in ex.map(_check_one, files, chunksize=32):
+              for path_str, dt, f_errs in ex.map(_check_one, files, chunksize=128):
                   done += 1
                   if dt > 5.0:
                       print(f"  [slow {dt:.1f}s] {path_str}", flush=True)

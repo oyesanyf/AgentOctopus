@@ -32,7 +32,7 @@ use subtle::ConstantTimeEq;
 
 /// Canonical pinned uppercase 64-hex SHA-256 digest of `formal/proof_manifest.json`.
 pub const PROOF_MANIFEST_JSON_SHA256: &str =
-    "3BBB43F7CA6D2945C1CE40EF01C3C93C9B72E3157A7D5E36996D8A9ED5542BDF";
+    "82BB60FE10E4E711A7D9A499468A62BDC96C13F2E6959021579E84BAE22D9F67";
 
 /// Maximum allowed byte size for any individual proof or STRIDE artifact (2 MiB).
 pub const MAX_PROOF_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -172,7 +172,7 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/mathlib_ext/AgentOctopusMathlibExt.lean",
         "lean4",
-        "B501BBB30FC306715183C442F038096675D02E196F4F70B52779D34197E45915",
+        "38633762B1D56AB57FBD90AC1B15375287F4C6E4A2E39D6DA760C6F880F9728A",
     ),
     (
         "formal/mathlib_ext/lakefile.toml",

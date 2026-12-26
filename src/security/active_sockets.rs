@@ -561,7 +561,198 @@ fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
     map
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(any(target_os = "macos", test))]
+fn split_lsof_host_port(endpoint: &str) -> Option<(String, u16)> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (addr, rest) = after_open.split_once(']')?;
+        let port_str = rest.strip_prefix(':')?;
+        let port = if port_str == "*" {
+            0
+        } else {
+            port_str.parse::<u16>().ok()?
+        };
+        let norm_addr = if addr.is_empty() || addr == "*" {
+            "::".to_string()
+        } else {
+            addr.to_string()
+        };
+        return Some((norm_addr, port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let port = if port_str == "*" {
+        0
+    } else {
+        port_str.parse::<u16>().ok()?
+    };
+    let norm_host = if host.is_empty() || host == "*" {
+        "0.0.0.0".to_string()
+    } else {
+        host.to_string()
+    };
+    Some((norm_host, port))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_socket_fields(raw: &str) -> KernelTcpTableByPid {
+    let mut map: KernelTcpTableByPid = HashMap::new();
+    let mut cur_pid: Option<u32> = None;
+    let mut cur_proto: Option<String> = None;
+    let mut cur_name: Option<String> = None;
+    let mut cur_state: Option<String> = None;
+
+    let flush_fd = |map: &mut KernelTcpTableByPid,
+                    pid_opt: Option<u32>,
+                    proto_opt: &mut Option<String>,
+                    name_opt: &mut Option<String>,
+                    state_opt: &mut Option<String>| {
+        let proto = proto_opt.take();
+        let name = name_opt.take();
+        let state = state_opt.take();
+        let (Some(pid), Some(proto), Some(name)) = (pid_opt, proto, name) else {
+            return;
+        };
+        if proto == "UDP" {
+            if let Some((local_s, remote_s)) = name.split_once("->") {
+                if let (Some((_l_ip, l_port)), Some((r_ip, r_port))) = (
+                    split_lsof_host_port(local_s),
+                    split_lsof_host_port(remote_s),
+                ) {
+                    map.entry(pid).or_default().push((
+                        l_port,
+                        r_ip,
+                        r_port,
+                        "OUTGOING/UDP".to_string(),
+                        "UDP_ACTIVE".to_string(),
+                    ));
+                }
+            } else if let Some((l_ip, l_port)) = split_lsof_host_port(&name) {
+                let dir = if l_port == 53 || l_port == 5353 || l_port < 49152 {
+                    "INCOMING/UDP"
+                } else {
+                    "OUTGOING/UDP"
+                };
+                map.entry(pid).or_default().push((
+                    l_port,
+                    l_ip,
+                    0,
+                    dir.to_string(),
+                    "UDP_ACTIVE".to_string(),
+                ));
+            }
+        } else if proto == "TCP" {
+            let st = state.unwrap_or_else(|| "OTHER".to_string());
+            if st == "LISTEN" {
+                if let Some((l_ip, l_port)) = split_lsof_host_port(&name) {
+                    map.entry(pid).or_default().push((
+                        l_port,
+                        l_ip,
+                        0,
+                        "INCOMING".to_string(),
+                        "LISTEN".to_string(),
+                    ));
+                }
+            } else if let Some((local_s, remote_s)) = name.split_once("->") {
+                if let (Some((_l_ip, l_port)), Some((r_ip, r_port))) = (
+                    split_lsof_host_port(local_s),
+                    split_lsof_host_port(remote_s),
+                ) {
+                    let dir = if st == "SYN_SENT" {
+                        "OUTGOING"
+                    } else if l_port < 49152 && r_port >= 49152 {
+                        "INCOMING"
+                    } else {
+                        "OUTGOING"
+                    };
+                    map.entry(pid)
+                        .or_default()
+                        .push((l_port, r_ip, r_port, dir.to_string(), st));
+                }
+            }
+        }
+    };
+
+    for line in raw.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let tag = line.as_bytes()[0];
+        let val = &line[1..];
+        match tag {
+            b'p' => {
+                flush_fd(
+                    &mut map,
+                    cur_pid,
+                    &mut cur_proto,
+                    &mut cur_name,
+                    &mut cur_state,
+                );
+                cur_pid = val.trim().parse::<u32>().ok();
+            }
+            b'f' => {
+                flush_fd(
+                    &mut map,
+                    cur_pid,
+                    &mut cur_proto,
+                    &mut cur_name,
+                    &mut cur_state,
+                );
+            }
+            b'P' => {
+                cur_proto = Some(val.trim().to_ascii_uppercase());
+            }
+            b'n' => {
+                cur_name = Some(val.trim().to_string());
+            }
+            b'T' => {
+                if let Some(st) = val.strip_prefix("ST=") {
+                    cur_state = Some(st.trim().to_ascii_uppercase());
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_fd(
+        &mut map,
+        cur_pid,
+        &mut cur_proto,
+        &mut cur_name,
+        &mut cur_state,
+    );
+    map
+}
+
+#[cfg(target_os = "macos")]
+fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
+    use std::process::{Command, Stdio};
+
+    let output = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-iTCP", "-iUDP", "-F", "pPnT"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .or_else(|_| {
+            Command::new("lsof")
+                .args(["-nP", "-iTCP", "-iUDP", "-F", "pPnT"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+        });
+
+    let Ok(out) = output else {
+        return HashMap::new();
+    };
+    if out.stdout.is_empty() {
+        return HashMap::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    parse_lsof_socket_fields(&raw)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn query_kernel_tcp_table_by_pid() -> KernelTcpTableByPid {
     HashMap::new()
 }
@@ -936,6 +1127,10 @@ mod tests {
 
     #[test]
     fn test_query_live_os_process_sockets() {
+        // Bind a real ephemeral loopback TCP listener owned by the current process so even an
+        // unprivileged, freshly booted macOS/Linux/Windows CI runner always has a live socket.
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral loopback listener for live socket discovery");
         let rows = query_live_os_process_sockets();
         assert!(!rows.is_empty(), "Should discover live OS process sockets");
         assert!(
@@ -950,5 +1145,48 @@ mod tests {
                 .any(|r| r.state == "UDP_ACTIVE" && r.remote_port == 53),
             "Windows UDP rows must never hardcode remote_port = 53"
         );
+    }
+
+    #[test]
+    fn test_parse_lsof_socket_fields_macos_parity() {
+        let sample = "\
+p4242
+f4
+PTCP
+n127.0.0.1:5005
+TST=LISTEN
+f5
+PTCP
+n192.168.1.50:54321->140.82.114.4:443
+TST=ESTABLISHED
+f6
+PUDP
+n[::]:5353
+p9001
+f3
+PTCP
+n[::1]:8080
+TST=LISTEN
+";
+        let table = parse_lsof_socket_fields(sample);
+        let p4242 = table.get(&4242).expect("pid 4242 sockets parsed");
+        assert_eq!(p4242.len(), 3);
+        assert_eq!(p4242[0].0, 5005);
+        assert_eq!(p4242[0].1, "127.0.0.1");
+        assert_eq!(p4242[0].3, "INCOMING");
+        assert_eq!(p4242[0].4, "LISTEN");
+        assert_eq!(p4242[1].1, "140.82.114.4");
+        assert_eq!(p4242[1].2, 443);
+        assert_eq!(p4242[1].3, "OUTGOING");
+        assert_eq!(p4242[1].4, "ESTABLISHED");
+        assert_eq!(p4242[2].0, 5353);
+        assert_eq!(p4242[2].3, "INCOMING/UDP");
+        assert_eq!(p4242[2].4, "UDP_ACTIVE");
+
+        let p9001 = table.get(&9001).expect("pid 9001 sockets parsed");
+        assert_eq!(p9001.len(), 1);
+        assert_eq!(p9001[0].0, 8080);
+        assert_eq!(p9001[0].1, "::1");
+        assert_eq!(p9001[0].4, "LISTEN");
     }
 }

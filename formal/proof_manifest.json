@@ -227,7 +227,7 @@
       ],
       "kind": "lean4",
       "max_bytes": 2097152,
-      "sha256": "B501BBB30FC306715183C442F038096675D02E196F4F70B52779D34197E45915"
+      "sha256": "38633762B1D56AB57FBD90AC1B15375287F4C6E4A2E39D6DA760C6F880F9728A"
     },
     {
       "path": "formal/mathlib_ext/lakefile.toml",
