@@ -1519,8 +1519,10 @@ def verify_generated_code_with_formal_papers(
             "source_options_passed": None,
             "lean_lint_checked": False,
             "lean_lint_passed": None,
+            "wdac_blocked": False,
             "details": [],
         }
+        script_wdac_blocked = False
         if fp_root is not None:
             scripts_dir = fp_root / "scripts"
             env_py = build_lean_process_env(elan_home=elan_home)
@@ -1529,39 +1531,77 @@ def verify_generated_code_with_formal_papers(
 
             src_opt = scripts_dir / "check_source_options.py"
             if src_opt.is_file():
-                p_opt = subprocess.run(
-                    [sys.executable, str(src_opt), spec_info["spec_lean_path"]],
-                    cwd=str(fp_root),
-                    env=env_py,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=30,
-                    creationflags=_CREATE_NO_WINDOW,
-                )
-                script_checks["source_options_checked"] = True
-                script_checks["source_options_passed"] = p_opt.returncode == 0
-                if p_opt.returncode != 0:
-                    script_checks["details"].append((p_opt.stderr or p_opt.stdout).strip()[:300])
+                try:
+                    p_opt = subprocess.run(
+                        [sys.executable, str(src_opt), spec_info["spec_lean_path"]],
+                        cwd=str(fp_root),
+                        env=env_py,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                        creationflags=_CREATE_NO_WINDOW,
+                    )
+                    opt_out = (p_opt.stderr or p_opt.stdout or "").strip()
+                    if is_wdac_blocked_returncode(p_opt.returncode) or any(
+                        tok in opt_out.lower()
+                        for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+                    ):
+                        script_wdac_blocked = True
+                        script_checks["wdac_blocked"] = True
+                        script_checks["details"].append(f"check_source_options skipped (WDAC): {opt_out[:240]}")
+                    else:
+                        script_checks["source_options_checked"] = True
+                        script_checks["source_options_passed"] = p_opt.returncode == 0
+                        if p_opt.returncode != 0:
+                            script_checks["details"].append(opt_out[:300])
+                except OSError as exc:
+                    if is_wdac_blocked_exception(exc):
+                        script_wdac_blocked = True
+                        script_checks["wdac_blocked"] = True
+                        script_checks["details"].append(f"check_source_options skipped (WDAC): {exc}")
+                    else:
+                        script_checks["source_options_checked"] = True
+                        script_checks["source_options_passed"] = False
+                        script_checks["details"].append(f"{type(exc).__name__}: {str(exc)[:240]}")
 
             lint_fix = scripts_dir / "fix_lean_lint.py"
-            if lint_fix.is_file():
-                p_lnt = subprocess.run(
-                    [sys.executable, str(lint_fix), "--check", spec_info["spec_lean_path"]],
-                    cwd=str(fp_root),
-                    env=env_py,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=30,
-                    creationflags=_CREATE_NO_WINDOW,
-                )
-                script_checks["lean_lint_checked"] = True
-                script_checks["lean_lint_passed"] = p_lnt.returncode == 0
-                if p_lnt.returncode != 0:
-                    script_checks["details"].append((p_lnt.stderr or p_lnt.stdout).strip()[:300])
+            if lint_fix.is_file() and not script_wdac_blocked:
+                try:
+                    p_lnt = subprocess.run(
+                        [sys.executable, str(lint_fix), "--check", spec_info["spec_lean_path"]],
+                        cwd=str(fp_root),
+                        env=env_py,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                        creationflags=_CREATE_NO_WINDOW,
+                    )
+                    lnt_out = (p_lnt.stderr or p_lnt.stdout or "").strip()
+                    if is_wdac_blocked_returncode(p_lnt.returncode) or any(
+                        tok in lnt_out.lower()
+                        for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+                    ):
+                        script_wdac_blocked = True
+                        script_checks["wdac_blocked"] = True
+                        script_checks["details"].append(f"fix_lean_lint skipped (WDAC): {lnt_out[:240]}")
+                    else:
+                        script_checks["lean_lint_checked"] = True
+                        script_checks["lean_lint_passed"] = p_lnt.returncode == 0
+                        if p_lnt.returncode != 0:
+                            script_checks["details"].append(lnt_out[:300])
+                except OSError as exc:
+                    if is_wdac_blocked_exception(exc):
+                        script_wdac_blocked = True
+                        script_checks["wdac_blocked"] = True
+                        script_checks["details"].append(f"fix_lean_lint skipped (WDAC): {exc}")
+                    else:
+                        script_checks["lean_lint_checked"] = True
+                        script_checks["lean_lint_passed"] = False
+                        script_checks["details"].append(f"{type(exc).__name__}: {str(exc)[:240]}")
 
         hw = detect_live_hardware()
         lean_info = get_lean_versions(
@@ -1577,7 +1617,7 @@ def verify_generated_code_with_formal_papers(
             "wdac_blocked": False,
         }
         axiom_res: Dict[str, Any] = {"executed": False, "passed": False, "wdac_blocked": False}
-        wdac_blocked = bool(lean_info.get("wdac_blocked", False))
+        wdac_blocked = bool(lean_info.get("wdac_blocked", False)) or script_wdac_blocked
 
         if not run_lean_build:
             lean_build_res["skipped_reason"] = "disabled_by_caller"
