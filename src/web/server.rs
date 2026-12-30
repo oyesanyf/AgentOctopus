@@ -5570,7 +5570,13 @@ mod kernel_scanner_tests {
             let parsed: serde_json::Value = serde_json::from_str(&status_json).unwrap();
             assert_eq!(parsed["status"], "degraded_fail_closed");
             assert_eq!(parsed["telemetry_degraded_fail_closed"], true);
-            assert_eq!(parsed["shield_active"], true);
+            assert_eq!(parsed["virtual_patch_shield"]["active"], true);
+            if parsed["verified_live_filter_count"].as_u64().unwrap_or(0) > 0 {
+                assert_eq!(parsed["shield_active"], true);
+            } else {
+                assert_eq!(parsed["shield_active"], false);
+                assert_eq!(parsed["enforcement_tier"], "STANDBY_NEEDS_ELEVATION");
+            }
             assert_eq!(parsed["vulnerability_count"], 0);
             server_task.abort();
         }

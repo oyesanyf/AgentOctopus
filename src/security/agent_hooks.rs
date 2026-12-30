@@ -5107,7 +5107,7 @@ fn inspect_url_or_host_candidate_for_imds_ssrf(
             }
         }
     }
-    if is_explicit_network_field {
+    if is_explicit_network_field && !trimmed.contains("://") && !trimmed.starts_with("//") {
         let host_only = if let Some(after_open) = trimmed.strip_prefix('[') {
             after_open.split(']').next().unwrap_or(trimmed)
         } else if trimmed.matches(':').count() == 1 && !trimmed.contains('/') {

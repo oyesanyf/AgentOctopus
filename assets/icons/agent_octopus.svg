@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#112A46"/>
+      <stop offset="100%" stop-color="#0B1220"/>
+    </radialGradient>
+    <linearGradient id="shield" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00E5FF"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="106" fill="url(#bg)" stroke="#00E5FF" stroke-opacity="0.35" stroke-width="6"/>
+  <!-- Outer hexagonal containment ring -->
+  <polygon points="256,54 430,154 430,358 256,458 82,358 82,154" fill="none" stroke="url(#shield)" stroke-width="14" stroke-linejoin="round"/>
+  <!-- Armored Octopus mantle crest -->
+  <path d="M256 106 C192 106 154 152 154 214 C154 256 178 286 204 300 L308 300 C334 286 358 256 358 214 C358 152 320 106 256 106 Z" fill="#0F172A" stroke="url(#shield)" stroke-width="12"/>
+  <!-- Visor eyes -->
+  <path d="M196 206 L236 220 L236 238 L192 226 Z" fill="#00E5FF"/>
+  <path d="M316 206 L276 220 L276 238 L320 226 Z" fill="#00E5FF"/>
+  <!-- Gold circuit crest -->
+  <path d="M256 130 L256 174 M236 150 L256 136 L276 150" fill="none" stroke="url(#gold)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 8 symmetrical containment tentacles -->
+  <g fill="none" stroke="url(#shield)" stroke-width="12" stroke-linecap="round">
+    <path d="M196 296 C158 318 128 310 116 276"/>
+    <path d="M214 304 C178 344 156 368 134 358"/>
+    <path d="M232 308 C210 364 196 394 176 404"/>
+    <path d="M248 310 C240 366 238 398 228 420"/>
+    <path d="M264 310 C272 366 274 398 284 420"/>
+    <path d="M280 308 C302 364 316 394 336 404"/>
+    <path d="M298 304 C334 344 356 368 378 358"/>
+    <path d="M316 296 C354 318 384 310 396 276"/>
+  </g>
+</svg>

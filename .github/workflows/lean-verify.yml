@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -719,18 +719,183 @@ jobs:
       - name: Run Rust-to-Lean Coupling Integration Tests
         run: cargo test --test lean_formal_coupling_tests --all-features
 
+      - name: Verify Containment Kernel Crate (formal/rust_kernel)
+        run: cargo test --manifest-path formal/rust_kernel/Cargo.toml --locked
+
+      - name: Check octopus-formal-verifier & Run Multi-Prover Lean4 Kernel Gate
+        run: |
+          cargo check --bin octopus-formal-verifier
+          cargo run --bin octopus-formal-verifier -- verify-kernel --backends lean4
+
+      - name: Verify LeanGate Config, SHA-256 Spec/Rattle Locks & Bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN=""
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PY_BIN="python3"
+          elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+            PY_BIN="python"
+          else
+            echo "ERROR: No working Python 3 interpreter found" >&2
+            exit 1
+          fi
+          PYTHONUTF8=1 "${PY_BIN}" - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          def sha256_matches(path: Path, expected_hex: str) -> tuple[bool, str, str]:
+              raw = path.read_bytes()
+              raw_hex = hashlib.sha256(raw).hexdigest().lower()
+              lf_bytes = raw.replace(b"\r\n", b"\n")
+              lf_hex = hashlib.sha256(lf_bytes).hexdigest().lower()
+              crlf_hex = hashlib.sha256(lf_bytes.replace(b"\n", b"\r\n")).hexdigest().lower()
+              exp = expected_hex.strip().lower()
+              ok = (
+                  hmac.compare_digest(raw_hex, exp)
+                  or hmac.compare_digest(lf_hex, exp)
+                  or hmac.compare_digest(crlf_hex, exp)
+              )
+              return ok, raw_hex, lf_hex
+
+          cfg_path = Path("formal/leangate.json")
+          cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+          assert cfg.get("rust_crate_dir") == "./rust_kernel", f"Unexpected rust_crate_dir: {cfg.get('rust_crate_dir')}"
+          assert cfg.get("lean_project_dir") == ".", f"Unexpected lean_project_dir: {cfg.get('lean_project_dir')}"
+          assert cfg.get("axiom_audit_file") == "./AgentOctopusFormal/AxiomAudit.lean", "Missing AxiomAudit.lean"
+          assert "mathlib_ext" in cfg.get("exclude_lean_dirs", []), "mathlib_ext must be excluded"
+          assert cfg.get("rattle", {}).get("advisory_research_preview") is True, "advisory_research_preview must be true"
+
+          spec_path = Path("formal/AgentOctopusFormal/AeneasContainment.lean")
+          spec_lock = Path("formal/AgentOctopusFormal/AeneasContainment.lean.sha256")
+          if not spec_lock.is_file():
+              print(f"ERROR: Missing {spec_lock}", file=sys.stderr)
+              sys.exit(1)
+          expected_spec_sha = spec_lock.read_text(encoding="utf-8").strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{64}", expected_spec_sha):
+              print(f"ERROR: Invalid SHA-256 format in {spec_lock}: {expected_spec_sha!r}", file=sys.stderr)
+              sys.exit(1)
+          ok, raw_hex, lf_hex = sha256_matches(spec_path, expected_spec_sha)
+          if not ok:
+              print(
+                  f"ERROR: Spec SHA-256 mismatch for {spec_path}: expected={expected_spec_sha}, raw={raw_hex}, lf={lf_hex}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          rattle_lock = Path("formal/rattle_containment/contracts.sha256.json")
+          if not rattle_lock.is_file():
+              print(f"ERROR: Missing {rattle_lock}", file=sys.stderr)
+              sys.exit(1)
+          manifest = json.loads(rattle_lock.read_text(encoding="utf-8"))
+          assert manifest.get("schema_version") == 1, "contracts.sha256.json schema_version must be 1"
+          payload = {
+              "schema_version": manifest["schema_version"],
+              "contracts": manifest["contracts"],
+              "build_files": manifest["build_files"],
+              "antt_files": manifest.get("antt_files", {}),
+          }
+          canonical_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+          actual_manifest_sha = hashlib.sha256(canonical_bytes).hexdigest().lower()
+          expected_manifest_sha = manifest["manifest_sha256"].strip().lower()
+          if not hmac.compare_digest(actual_manifest_sha, expected_manifest_sha):
+              print(
+                  f"ERROR: contracts.sha256.json manifest_sha256 mismatch: expected={expected_manifest_sha}, actual={actual_manifest_sha}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          rattle_root = Path("formal/rattle_containment")
+          for map_name in ("build_files", "antt_files"):
+              for rel, exp_sha in manifest.get(map_name, {}).items():
+                  target = rattle_root / rel
+                  if not target.is_file():
+                      print(f"ERROR: Missing {map_name} entry {target}", file=sys.stderr)
+                      sys.exit(1)
+                  f_ok, f_raw, f_lf = sha256_matches(target, exp_sha)
+                  if not f_ok:
+                      print(
+                          f"ERROR: {map_name} SHA-256 mismatch for {target}: expected={exp_sha}, raw={f_raw}, lf={f_lf}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+          rt_entries = manifest.get("contracts", {}).get("src/containment_gate.rt", [])
+          pinned_total = {e["fn_name"] for e in rt_entries if e.get("is_total") is True}
+          expected_total = {
+              "is_privileged_or_breakout",
+              "is_hard_breakout",
+              "evaluate_containment_step",
+              "combine_monotonic",
+              "validate_http_framing_summary",
+          }
+          missing_rt = sorted(expected_total - pinned_total)
+          if missing_rt:
+              print(f"ERROR: Missing #[total] contracts in contracts.sha256.json: {missing_rt}", file=sys.stderr)
+              sys.exit(1)
+
+          print("LeanGate config and SHA-256 Spec/Rattle locks verified.")
+          PY
+          cargo run --bin octopus-formal-verifier -- verify-leangate --config formal/leangate.json
+
   formal-papers-verify:
     name: Full formal-papers Hub & Toolchain Parity
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository with formal-papers submodule
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: true
+          submodules: false
           persist-credentials: false
+
+      - name: Resolve pinned formal-papers submodule commit SHA
+        id: submod
+        run: |
+          set -euo pipefail
+          SUBMOD_SHA="$(git ls-tree HEAD vendor/formal-papers | awk '{print $3}')"
+          if [[ ! "${SUBMOD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Invalid vendor/formal-papers submodule SHA: '${SUBMOD_SHA}'" >&2
+            exit 1
+          fi
+          echo "sha=${SUBMOD_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Pinned vendor/formal-papers SHA: ${SUBMOD_SHA}"
+
+      - name: Cache vendor/formal-papers submodule
+        id: fp-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: vendor/formal-papers
+          key: formal-papers-hub-${{ steps.submod.outputs.sha }}
+
+      - name: Fetch pinned vendor/formal-papers on cache miss (stall-safe)
+        if: steps.fp-cache.outputs.cache-hit != 'true'
+        env:
+          SUBMOD_SHA: ${{ steps.submod.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -f vendor/formal-papers/formalization.yaml ]; then
+            echo "[*] Cloning vendor/formal-papers (${SUBMOD_SHA}) with low-speed stall guard..."
+            if ! timeout 240 git -c protocol.version=2 -c http.lowSpeedLimit=5000 -c http.lowSpeedTime=30 submodule update --init --force --depth=1 vendor/formal-papers; then
+              echo "[!] Shallow git submodule update stalled; fetching pinned CDN tarball for ${SUBMOD_SHA}..."
+              rm -rf vendor/formal-papers
+              mkdir -p vendor/formal-papers
+              ARCHIVE_PATH="${RUNNER_TEMP}/formal-papers-${SUBMOD_SHA}.tar.gz"
+              curl -fSL --retry 4 --retry-delay 5 --speed-limit 10000 --speed-time 30 \
+                "https://github.com/google-deepmind/formal-papers/archive/${SUBMOD_SHA}.tar.gz" \
+                -o "${ARCHIVE_PATH}"
+              tar -xzf "${ARCHIVE_PATH}" --strip-components=1 -C vendor/formal-papers
+              rm -f "${ARCHIVE_PATH}"
+            fi
+          fi
+          test -f vendor/formal-papers/formalization.yaml
+          test -f vendor/formal-papers/lean-toolchain
 
       - name: Setup Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -792,7 +957,7 @@ jobs:
           errors: list[str] = []
           done = 0
           with concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as ex:
-              for path_str, dt, f_errs in ex.map(_check_one, files, chunksize=32):
+              for path_str, dt, f_errs in ex.map(_check_one, files, chunksize=128):
                   done += 1
                   if dt > 5.0:
                       print(f"  [slow {dt:.1f}s] {path_str}", flush=True)
@@ -841,7 +1006,7 @@ jobs:
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
 
       - name: Cache mathlib_ext .lake Packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: formal/mathlib_ext/.lake
           key: mathlib-ext-${{ runner.os }}-${{ hashFiles('formal/mathlib_ext/lean-toolchain', 'formal/mathlib_ext/lakefile.toml') }}

@@ -380,7 +380,13 @@ pub fn classify_sensitive_system_path(raw_path: &str) -> Option<SensitiveCredent
     }
 
     if kernel_verdict == PathVerdict::DenySensitiveCredential {
-        return Some(SensitiveCredentialStoreKind::DeveloperCliTokenStore);
+        let is_workspace_write_only_target = classify_mandatory_write_deny_path(raw_path).is_some()
+            || segments
+                .last()
+                .is_some_and(|b| *b == ".env" || b.starts_with(".env."));
+        if !is_workspace_write_only_target {
+            return Some(SensitiveCredentialStoreKind::DeveloperCliTokenStore);
+        }
     }
 
     None

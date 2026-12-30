@@ -77,6 +77,7 @@ REQUIRED_ASSETS=(
     "scripts/provision_formal_verifiers.sh"
     "scripts/run_aeneas_extract.ps1"
     "docker/Dockerfile.formal-verifiers"
+    "assets/icons/agent_octopus.icns"
 )
 
 for bf in "${BEND_SRC_FILES[@]}"; do
@@ -117,6 +118,53 @@ stage_shared_assets() {
     install -m 644 "${ROOT_DIR}/docker/Dockerfile.formal-verifiers" "${share_root}/docker/Dockerfile.formal-verifiers"
 }
 
+stage_macos_app_bundle() {
+    local app_dir="$1/Agent Octopus.app"
+    mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
+    install -m 644 "${ROOT_DIR}/assets/icons/agent_octopus.icns" "${app_dir}/Contents/Resources/AppIcon.icns"
+    cat <<'EOF' > "${app_dir}/Contents/MacOS/AgentOctopus"
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -x "/usr/local/bin/start" ]; then
+    exec /usr/local/bin/start "$@"
+fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "${SCRIPT_DIR}/../../../bin/start" "$@"
+EOF
+    chmod 755 "${app_dir}/Contents/MacOS/AgentOctopus"
+    cat <<EOF > "${app_dir}/Contents/Info.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>AgentOctopus</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.agentoctopus.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Agent Octopus</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+    if command -v plutil >/dev/null 2>&1; then
+        plutil -lint "${app_dir}/Contents/Info.plist"
+    fi
+}
+
 echo "[*] Packaging AgentOctopus v${VERSION} for macOS (${MACOS_ARCH})"
 
 # 1. Portable Tarball (.tar.gz)
@@ -128,6 +176,7 @@ for b in "${ACTIVE_BINS[@]}"; do
 done
 install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${STAGE}/config/egress_domains.json"
 stage_shared_assets "${STAGE}"
+stage_macos_app_bundle "${STAGE}"
 [ -f "${ROOT_DIR}/LICENSE-MIT" ] && install -m 644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/LICENSE-MIT"
 [ -f "${ROOT_DIR}/LICENSE-APACHE" ] && install -m 644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/LICENSE-APACHE"
 
@@ -142,7 +191,9 @@ for check_path in \
     "stride_pipeline/architecture_graph.json" \
     "stride_pipeline/stride_threats.json" \
     "scripts/provision_formal_verifiers.sh" \
-    "docker/Dockerfile.formal-verifiers"
+    "docker/Dockerfile.formal-verifiers" \
+    "Agent Octopus.app/Contents/Info.plist" \
+    "Agent Octopus.app/Contents/Resources/AppIcon.icns"
 do
     if ! printf '%s\n' "${TAR_LIST}" | grep -qF "${check_path}"; then
         echo "[-] macOS tarball verification failed: missing ${check_path}" >&2
@@ -158,12 +209,13 @@ fi
 if command -v pkgbuild >/dev/null 2>&1; then
     PKG_ROOT="$(mktemp -d)"
     APP_SUPPORT="${PKG_ROOT}/Library/Application Support/AgentOctopus"
-    mkdir -p "${PKG_ROOT}/usr/local/bin" "${APP_SUPPORT}/config"
+    mkdir -p "${PKG_ROOT}/usr/local/bin" "${PKG_ROOT}/Applications" "${APP_SUPPORT}/config"
     for b in "${ACTIVE_BINS[@]}"; do
         install -m 755 "${BIN_DIR}/${b}" "${PKG_ROOT}/usr/local/bin/${b}"
     done
     install -m 644 "${ROOT_DIR}/config/egress_domains.json" "${APP_SUPPORT}/config/egress_domains.json"
     stage_shared_assets "${APP_SUPPORT}"
+    stage_macos_app_bundle "${PKG_ROOT}/Applications"
 
     PKG_OUT="${DIST_DIR}/AgentOctopus-${VERSION}-macos-${MACOS_ARCH}.pkg"
     pkgbuild \
@@ -181,7 +233,9 @@ if command -v pkgbuild >/dev/null 2>&1; then
             "Library/Application Support/AgentOctopus/formal/proof_manifest.json" \
             "Library/Application Support/AgentOctopus/stride_pipeline/architecture_graph.json" \
             "Library/Application Support/AgentOctopus/scripts/provision_formal_verifiers.sh" \
-            "Library/Application Support/AgentOctopus/docker/Dockerfile.formal-verifiers"
+            "Library/Application Support/AgentOctopus/docker/Dockerfile.formal-verifiers" \
+            "Applications/Agent Octopus.app/Contents/Info.plist" \
+            "Applications/Agent Octopus.app/Contents/Resources/AppIcon.icns"
         do
             if ! printf '%s\n' "${PKG_LIST}" | grep -qF "${check_path}"; then
                 echo "[-] macOS .pkg verification failed: missing ${check_path}" >&2

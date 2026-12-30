@@ -297,7 +297,9 @@ impl DreamRsiOptimizerArm {
         let (evolved_policy, plan, receipt) = {
             let mut opt = self.optimizer.write().await;
             let prev_policy = opt.active_policy().clone();
-            let evolved_policy = opt.optimize_policy(iterations, steps_per_candidate);
+            let mut evolved_policy = opt.optimize_policy(iterations, steps_per_candidate);
+            canonicalize_policy_floats(&mut evolved_policy);
+            opt.set_policy(evolved_policy.clone());
             let plan = opt.generate_experiment_plan();
 
             if evolved_policy.generation < prev_policy.generation {
@@ -408,21 +410,58 @@ impl DreamRsiOptimizerArm {
     }
 }
 
+/// Quantizes a finite `f64` to 9 decimal places so `serde_json` serialize/deserialize
+/// round-trips preserve exact IEEE-754 bits across all platforms without `float_roundtrip`.
+fn canonical_f64_9dp(v: f64) -> f64 {
+    if v.is_finite() {
+        let q = (v * 1_000_000_000.0).round() / 1_000_000_000.0;
+        if q == 0.0 {
+            0.0
+        } else {
+            q
+        }
+    } else {
+        v
+    }
+}
+
+fn canonicalize_policy_floats(policy: &mut ResearchPolicy) {
+    policy.exploration_temperature = canonical_f64_9dp(policy.exploration_temperature);
+    policy.fitness_score = canonical_f64_9dp(policy.fitness_score);
+    for w in policy.rfc_weights.values_mut() {
+        *w = canonical_f64_9dp(*w);
+    }
+    for w in policy.mutation_weights.values_mut() {
+        *w = canonical_f64_9dp(*w);
+    }
+}
+
+fn hash_canonical_f64(hasher: &mut Sha256, v: f64) {
+    if v.is_finite() {
+        let scaled = (v * 1_000_000_000.0).round() as i128;
+        hasher.update([1u8]);
+        hasher.update(scaled.to_le_bytes());
+    } else {
+        hasher.update([0u8]);
+        hasher.update(v.to_bits().to_le_bytes());
+    }
+}
+
 fn canonical_policy_digest_hex(policy: &ResearchPolicy) -> String {
     let mut hasher = Sha256::new();
     hasher.update(policy.policy_id.as_bytes());
     hasher.update([0u8]);
     hasher.update((policy.generation as u64).to_le_bytes());
     hasher.update((policy.default_trial_budget as u64).to_le_bytes());
-    hasher.update(policy.exploration_temperature.to_bits().to_le_bytes());
-    hasher.update(policy.fitness_score.to_bits().to_le_bytes());
+    hash_canonical_f64(&mut hasher, policy.exploration_temperature);
+    hash_canonical_f64(&mut hasher, policy.fitness_score);
     hasher.update(policy.created_at.to_le_bytes());
 
     let sorted_rfc: BTreeMap<u32, f64> = policy.rfc_weights.iter().map(|(k, v)| (*k, *v)).collect();
     for (k, v) in sorted_rfc {
         hasher.update(k.to_le_bytes());
         hasher.update([0u8]);
-        hasher.update(v.to_bits().to_le_bytes());
+        hash_canonical_f64(&mut hasher, v);
     }
 
     let sorted_mut: BTreeMap<&String, f64> = policy
@@ -433,7 +472,7 @@ fn canonical_policy_digest_hex(policy: &ResearchPolicy) -> String {
     for (k, v) in sorted_mut {
         hasher.update(k.as_bytes());
         hasher.update([0u8]);
-        hasher.update(v.to_bits().to_le_bytes());
+        hash_canonical_f64(&mut hasher, v);
     }
 
     hasher
@@ -448,8 +487,8 @@ fn canonical_policy_proposal(policy: &ResearchPolicy) -> TightenProposal {
         policy_id: policy.policy_id.clone(),
         generation: policy.generation as u64,
         prev_generation: policy.generation.saturating_sub(1) as u64,
-        fitness_score: policy.fitness_score,
-        exploration_temperature: policy.exploration_temperature,
+        fitness_score: canonical_f64_9dp(policy.fitness_score),
+        exploration_temperature: canonical_f64_9dp(policy.exploration_temperature),
         default_trial_budget: policy.default_trial_budget,
         source_kind: format!("dream_rsi_policy:{}", canonical_policy_digest_hex(policy)),
     }
@@ -579,7 +618,9 @@ mod tests {
         // 2. Reloading verified checkpoint succeeds with valid receipt + healthy latch
         let arm_reload = DreamRsiOptimizerArm::new_in_workspace(temp_dir.clone())
             .with_formal_attestation(Arc::new(FormalGateAttestation::new_for_test(true)));
-        assert!(arm_reload.reload_verified_checkpoint().is_ok());
+        arm_reload
+            .reload_verified_checkpoint()
+            .expect("verified checkpoint reload must succeed");
 
         // 2b. Tampering active_policy.json while keeping the same policy_id and valid receipt
         // must fail closed on digest mismatch (no policy_id bypass).

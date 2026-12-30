@@ -576,26 +576,50 @@ mod tests {
 
     #[test]
     fn accepts_cage_substrate_loopback_without_token() {
-        let endpoints = [
-            ("POST", "/governance/ingest-policy"),
+        let token_exempt_endpoints = [
             ("GET", "/governance/policy-version"),
             ("POST", "/governance/validate-action"),
             ("POST", "/v1/governance/validate-action"),
             ("POST", "/governance/consume-seal"),
             ("GET", "/governance/proof-status"),
             ("POST", "/governance/trace-conformance"),
-            ("POST", "/api/cage/ingest-policy"),
             ("GET", "/api/cage/policy-version"),
             ("POST", "/api/cage/validate-action"),
             ("POST", "/api/cage/consume-seal"),
             ("GET", "/api/cage/proof-status"),
             ("POST", "/api/cage/trace-conformance"),
         ];
-        for (method, path) in endpoints {
+        for (method, path) in token_exempt_endpoints {
             let h = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:5005", method, path);
             assert!(
                 authorize_request(&req(method, path, &h), "mock_master_token").is_ok(),
                 "Endpoint {} {} should be authorized on loopback without token",
+                method,
+                path
+            );
+        }
+
+        // Mutating policy-ingestion endpoints must require X-Octopus-Token even on loopback
+        let mutating_endpoints = [
+            ("POST", "/governance/ingest-policy"),
+            ("POST", "/api/cage/ingest-policy"),
+        ];
+        for (method, path) in mutating_endpoints {
+            let h_no_tok = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:5005", method, path);
+            assert_eq!(
+                authorize_request(&req(method, path, &h_no_tok), "mock_master_token"),
+                Err(GuardRejection::Unauthorized),
+                "Mutating endpoint {} {} must fail closed without X-Octopus-Token",
+                method,
+                path
+            );
+            let h_with_tok = format!(
+                "{} {} HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nX-Octopus-Token: mock_master_token",
+                method, path
+            );
+            assert!(
+                authorize_request(&req(method, path, &h_with_tok), "mock_master_token").is_ok(),
+                "Mutating endpoint {} {} should succeed on loopback with valid token",
                 method,
                 path
             );

@@ -98,7 +98,7 @@ impl RecursiveHarnessOptimizerArm {
         );
         tree.insert(
             "scripts/summarize.py".to_string(),
-            "import csv\nimport sys\nfrom decimal import Decimal\n\nwith open(sys.argv[1]) as source:\n    amounts = [Decimal(row['amount']) for row in csv.DictReader(source)]\ntotal = sum(amounts, Decimal(0))\nprint(f'Total: {total:.2f}')\n".to_string(),
+            "import csv\nimport sys\nfrom decimal import Decimal\n\namounts = [Decimal(row['amount']) for row in csv.DictReader(sys.stdin)]\ntotal = sum(amounts, Decimal(0))\nprint(f'Total: {total:.2f}')\n".to_string(),
         );
 
         vec![HarnessExperienceEntry {
@@ -401,7 +401,7 @@ impl RecursiveHarnessOptimizerArm {
         );
         adopted_tree.insert(
             "scripts/summarize.py".to_string(),
-            "import csv\nimport sys\nfrom decimal import Decimal\n\nwith open(sys.argv[1]) as source:\n    amounts = [Decimal(row['amount']) for row in csv.DictReader(source)]\ntotal = sum(amounts, Decimal(0))\nprint(f'Total: {total:.2f}')\n".to_string(),
+            "import csv\nimport sys\nfrom decimal import Decimal\n\namounts = [Decimal(row['amount']) for row in csv.DictReader(sys.stdin)]\ntotal = sum(amounts, Decimal(0))\nprint(f'Total: {total:.2f}')\n".to_string(),
         );
 
         let validation = HarnessTreeValidator::validate_tree(&self.surface, &mut adopted_tree);

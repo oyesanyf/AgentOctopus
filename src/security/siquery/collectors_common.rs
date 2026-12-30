@@ -417,6 +417,7 @@ pub fn populate_coding_tools(tx: &Transaction) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let path_env = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut path_dirs: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
 
     #[cfg(windows)]

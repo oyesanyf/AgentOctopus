@@ -84,6 +84,7 @@ pub fn print_octopus_help() {
          \x20 protocols    Show Universal Protocol Catalog summary (JSON)\n\
          \x20 hook           Evaluate or install AI coding-agent RT-ASP hooks\n\
          \x20 harness        Run deterministic AgentHarness doctor, self-check, or PreToolUse eval\n\
+         \x20 scope-check    Evaluate Kani-verified CIDR/port/SSRF/kernel-safety JSON intent on stdin\n\
          \x20 verify-signals Verify multi-prover SHA-256 manifests, static hygiene, live provers & STRIDE archive\n\
          \x20 formal-verify  Run 8-ecosystem formal verification engine (status|verify|verify-core|audit|emit-suites)\n\
          \x20 cage           Verify/export offline CAGE Ed25519 evidence bundles and BFS proof status\n\
@@ -138,10 +139,10 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
         "--version" | "-V" => return CliParseResult::Version,
         "run" => {}
         "verify" | "--verify" | "--check" | "-v" | "verify-signals" | "formal-verify" | "cage"
-        | "status" | "protocols" | "hook" | "harness" | "mcp-proxy" | "siquery" | "killswitch"
-        | "isolate" | "engage" | "restore" | "disarm" | "service" | "--service" | "start"
-        | "serve" | "ui" | "patch-kernel" | "kernel-patch" | "sbom-guard" | "latent-shield"
-        | "abibo" | "evolve-abibo" | "dwm" | "adaptive" => {
+        | "status" | "protocols" | "hook" | "harness" | "scope-check" | "mcp-proxy" | "siquery"
+        | "killswitch" | "isolate" | "engage" | "restore" | "disarm" | "service" | "--service"
+        | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch" | "sbom-guard"
+        | "latent-shield" | "abibo" | "evolve-abibo" | "dwm" | "adaptive" => {
             return CliParseResult::Delegate(first.to_string())
         }
         other => {
@@ -742,18 +743,8 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
                 );
                 tokio::spawn(async move {
                     tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
-                    #[cfg(target_os = "windows")]
-                    {
-                        let mut explorer = std::process::Command::new("explorer");
-                        explorer.arg(&url_for_browser);
-                        let _ = crate::security::spawn_hidden(&mut explorer, "cli: open dashboard");
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        let _ = std::process::Command::new("xdg-open")
-                            .arg(&url_for_browser)
-                            .spawn();
-                    }
+                    let _ =
+                        crate::security::open_url_in_default_browser_no_console(&url_for_browser);
                 });
             }
             println!(
@@ -771,6 +762,45 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
         "harness" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);
             Some(execute_harness_cli(sub_args))
+        }
+        "scope-check" => {
+            if cli_args
+                .iter()
+                .skip(2)
+                .any(|a| a == "--help" || a == "-h" || a == "help")
+            {
+                println!(
+                    "octopus scope-check — Evaluate Kani-verified CIDR/port/SSRF/kernel-safety JSON intent on stdin\n\n\
+                     USAGE:\n\
+                     \x20 echo '{{\"allowed_cidr\":\"8.8.8.0/24\",\"allowed_port\":443,\"target_ip\":\"8.8.8.8\",\"target_port\":443,\"is_destructive\":false}}' | octopus scope-check"
+                );
+                return Some(0);
+            }
+            use crate::security::scope_gatekeeper::{
+                evaluate_bridge_request, ScopeBridgeRequest, ScopeBridgeResponse,
+            };
+            use std::io::Read;
+
+            let mut raw = String::new();
+            let _ = std::io::stdin().read_to_string(&mut raw);
+            let resp = match serde_json::from_str::<ScopeBridgeRequest>(&raw) {
+                Ok(req) => evaluate_bridge_request(&req),
+                Err(e) => ScopeBridgeResponse {
+                    authorized: false,
+                    denial_reason: Some(format!("InvalidScopeBridgeJson: {e}")),
+                },
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&resp).unwrap_or_else(|_| {
+                    r#"{"authorized":false,"denial_reason":"SerializationError"}"#.to_string()
+                })
+            );
+            if resp.authorized {
+                Some(0)
+            } else {
+                Some(EXIT_PREFLIGHT_DENIED)
+            }
         }
         "verify-signals" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);

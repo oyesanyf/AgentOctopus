@@ -3428,7 +3428,8 @@ mod tests {
             HttpFramingVerdict::DenyConflictingTransferEncodingAndContentLength
         );
 
-        let dup_cl = b"POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nContent-Length: 10";
+        let dup_cl =
+            b"POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nContent-Length: 10";
         assert_eq!(
             validate_http_request_head_bytes(dup_cl, 1024),
             HttpFramingVerdict::DenyDuplicateContentLength
@@ -4003,7 +4004,8 @@ mod kani_proofs {
         let cl1: Option<usize> = kani::any();
         let s0 = HttpFramingState::new();
         let s_cl = step_http_framing_header(s0, HttpHeaderKind::ContentLength, cl1, max_body);
-        let s_cl_te = step_http_framing_header(s_cl, HttpHeaderKind::TransferEncoding, None, max_body);
+        let s_cl_te =
+            step_http_framing_header(s_cl, HttpHeaderKind::TransferEncoding, None, max_body);
         kani::assert(
             !finalize_http_framing(s_cl_te, max_body).is_allowed(),
             "Primitive7: CL+TE smuggling must never be allowed",
