@@ -48,6 +48,8 @@ from .lean_provisioner import (
     build_lean_process_env,
     get_lean_versions,
     hydrate_formal_papers_cache,
+    is_wdac_blocked_exception,
+    is_wdac_blocked_returncode,
 )
 
 _CREATE_NO_WINDOW: int = 0x08000000 if sys.platform == "win32" else 0
@@ -616,6 +618,7 @@ class FormalPapersPeriodRegistry:
 
         notes = self.parse_formalization_notes(local_pkg / "README.md")
         lean_verified = False
+        wdac_blocked = False
         build_detail = "Lean build not requested."
         hydration: Optional[Dict[str, Any]] = None
 
@@ -631,28 +634,64 @@ class FormalPapersPeriodRegistry:
                     elan_home=elan_home,
                     min_free_ram_gb=min_free_ram_gb,
                 )
-                lean_info = get_lean_versions(
-                    elan_home=elan_home,
-                    cwd=local_pkg if local_pkg.is_dir() else None,
-                )
-                if lean_info["installed"]:
-                    lake_bin = lean_info["binaries"]["lake"] or "lake"
-                    env = build_lean_process_env(elan_home=elan_home)
-                    proc_b = subprocess.run(
-                        [lake_bin, "build"],
-                        cwd=str(local_pkg),
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=600,
-                        creationflags=_CREATE_NO_WINDOW,
+                if hydration.get("wdac_blocked"):
+                    wdac_blocked = True
+                    build_detail = (
+                        "Skipped period Lean build: Windows Application Control (WDAC) policy "
+                        "block (0xC0E90002 / WinError 4551) during cache hydration."
                     )
-                    lean_verified = proc_b.returncode == 0
-                    build_detail = ((proc_b.stdout or "") + "\n" + (proc_b.stderr or "")).strip()[-500:]
                 else:
-                    build_detail = "Lean toolchain not installed."
+                    lean_info = get_lean_versions(
+                        elan_home=elan_home,
+                        cwd=local_pkg if local_pkg.is_dir() else None,
+                    )
+                    if lean_info.get("wdac_blocked"):
+                        wdac_blocked = True
+                        build_detail = (
+                            "Skipped period Lean build: Lean/lake blocked by Windows Application "
+                            "Control (WDAC) policy (0xC0E90002 / WinError 4551)."
+                        )
+                    elif lean_info["installed"]:
+                        lake_bin = lean_info["binaries"]["lake"] or "lake"
+                        env = build_lean_process_env(elan_home=elan_home)
+                        try:
+                            proc_b = subprocess.run(
+                                [lake_bin, "build"],
+                                cwd=str(local_pkg),
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=600,
+                                creationflags=_CREATE_NO_WINDOW,
+                            )
+                            b_out = ((proc_b.stdout or "") + "\n" + (proc_b.stderr or "")).strip()
+                            if is_wdac_blocked_returncode(proc_b.returncode) or any(
+                                tok in b_out.lower()
+                                for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+                            ):
+                                wdac_blocked = True
+                                lean_verified = False
+                                build_detail = (
+                                    "Skipped period Lean build: lake build blocked by WDAC policy "
+                                    "(0xC0E90002 / WinError 4551)."
+                                )
+                            else:
+                                lean_verified = proc_b.returncode == 0
+                                build_detail = b_out[-500:]
+                        except OSError as exc:
+                            if is_wdac_blocked_exception(exc):
+                                wdac_blocked = True
+                                lean_verified = False
+                                build_detail = (
+                                    f"Skipped period Lean build: WDAC policy block ({exc})."
+                                )
+                            else:
+                                lean_verified = False
+                                build_detail = f"{type(exc).__name__}: {str(exc)[:300]}"
+                    else:
+                        build_detail = "Lean toolchain not installed."
 
         return {
             "exists_in_period_repo": True,
@@ -662,6 +701,8 @@ class FormalPapersPeriodRegistry:
             "formalization_notes": notes,
             "hydration": hydration,
             "lean_verified": lean_verified,
+            "wdac_blocked": wdac_blocked,
+            "status": "skipped_unverified" if wdac_blocked else ("verified" if lean_verified else "unverified"),
             "detail": build_detail,
         }
 
@@ -1263,6 +1304,7 @@ def main : IO UInt32 := do
     lean_files = list(spec_root.glob("*.lean")) + list((spec_root / lib_name).glob("*.lean"))
     source_escape_hatches = scan_lean_source_for_escape_hatches(lean_files)
 
+    wdac_blocked = False
     with tempfile.TemporaryDirectory(prefix="arxiv_axiom_audit_") as tmpdir:
         audit_file = Path(tmpdir) / "AxiomCheck.lean"
         audit_file.write_text(audit_code, encoding="utf-8")
@@ -1281,9 +1323,41 @@ def main : IO UInt32 := do
             )
             audit_rc = int(proc.returncode)
             out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if is_wdac_blocked_returncode(audit_rc) or any(
+                tok in out.lower()
+                for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+            ):
+                wdac_blocked = True
         except subprocess.TimeoutExpired as exc:
             audit_rc = -1
             out = f"TimeoutExpired after {timeout_sec}s: {exc}"
+        except OSError as exc:
+            audit_rc = -2
+            out = f"{type(exc).__name__}: {exc}"
+            if is_wdac_blocked_exception(exc):
+                wdac_blocked = True
+
+    if wdac_blocked:
+        return {
+            "executed": False,
+            "status": "skipped_unverified",
+            "wdac_blocked": True,
+            "exit_code": audit_rc,
+            "passed": False,
+            "checked_declarations": 0,
+            "allowed_axioms": sorted(ALLOWED_LEAN_AXIOMS),
+            "forbidden_axioms_detected": False,
+            "forbidden_axioms": [],
+            "source_escape_hatches": source_escape_hatches,
+            "leanchecker_executed": False,
+            "leanchecker_passed": False,
+            "leanchecker_output": "",
+            "output_excerpt": (
+                "Skipped axiom audit: Lean/lake blocked by Windows Application Control "
+                f"(WDAC) policy (0xC0E90002 / WinError 4551). {out[-300:]}"
+            ),
+        }
+
     forbidden_axioms: List[str] = []
     checked_decls = 0
     for ln in out.splitlines():
@@ -1313,13 +1387,42 @@ def main : IO UInt32 := do
             timeout=timeout_sec,
             creationflags=_CREATE_NO_WINDOW,
         )
-        checker_executed = True
-        checker_passed = proc_chk.returncode == 0
         checker_out = ((proc_chk.stdout or "") + "\n" + (proc_chk.stderr or "")).strip()[-400:]
+        if is_wdac_blocked_returncode(proc_chk.returncode) or any(
+            tok in checker_out.lower()
+            for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+        ):
+            wdac_blocked = True
+        else:
+            checker_executed = True
+            checker_passed = proc_chk.returncode == 0
     except Exception as exc:
         checker_executed = False
         checker_passed = False
         checker_out = f"{type(exc).__name__}: {exc}"
+        if is_wdac_blocked_exception(exc):
+            wdac_blocked = True
+
+    if wdac_blocked:
+        return {
+            "executed": False,
+            "status": "skipped_unverified",
+            "wdac_blocked": True,
+            "exit_code": audit_rc,
+            "passed": False,
+            "checked_declarations": checked_decls,
+            "allowed_axioms": sorted(ALLOWED_LEAN_AXIOMS),
+            "forbidden_axioms_detected": bool(forbidden_axioms or source_escape_hatches),
+            "forbidden_axioms": forbidden_axioms,
+            "source_escape_hatches": source_escape_hatches,
+            "leanchecker_executed": False,
+            "leanchecker_passed": False,
+            "leanchecker_output": checker_out,
+            "output_excerpt": (
+                "Skipped leanchecker kernel replay: blocked by Windows Application Control "
+                f"(WDAC) policy (0xC0E90002 / WinError 4551). {checker_out[-300:]}"
+            ),
+        }
 
     audit_ok = (
         audit_rc == 0
@@ -1332,6 +1435,8 @@ def main : IO UInt32 := do
     )
     return {
         "executed": True,
+        "status": "verified" if audit_ok else "failed",
+        "wdac_blocked": False,
         "exit_code": audit_rc,
         "passed": audit_ok,
         "checked_declarations": checked_decls,
@@ -1469,8 +1574,10 @@ def verify_generated_code_with_formal_papers(
             "skipped_reason": "",
             "exit_code": None,
             "output_tail": "",
+            "wdac_blocked": False,
         }
-        axiom_res: Dict[str, Any] = {"executed": False, "passed": False}
+        axiom_res: Dict[str, Any] = {"executed": False, "passed": False, "wdac_blocked": False}
+        wdac_blocked = bool(lean_info.get("wdac_blocked", False))
 
         if not run_lean_build:
             lean_build_res["skipped_reason"] = "disabled_by_caller"
@@ -1478,6 +1585,12 @@ def verify_generated_code_with_formal_papers(
             lean_build_res["skipped_reason"] = (
                 f"free_ram_gb ({hw.free_ram_gb}) < {min_free_ram_gb} GB low-RAM guard"
             )
+        elif wdac_blocked:
+            lean_build_res["skipped_reason"] = (
+                "wdac_blocked_on_host: Lean/lake blocked by Windows Application Control "
+                "(0xC0E90002 / WinError 4551)"
+            )
+            lean_build_res["wdac_blocked"] = True
         elif not lean_info["installed"]:
             lean_build_res["skipped_reason"] = "lean_toolchain_not_installed"
         elif not spec_info["ast_coupling_passed"]:
@@ -1501,25 +1614,52 @@ def verify_generated_code_with_formal_papers(
                 )
                 b_rc = int(proc_b.returncode)
                 b_out = ((proc_b.stdout or "") + "\n" + (proc_b.stderr or "")).strip()
+                if is_wdac_blocked_returncode(b_rc) or any(
+                    tok in b_out.lower()
+                    for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+                ):
+                    wdac_blocked = True
             except subprocess.TimeoutExpired as exc:
                 b_rc = -1
                 b_out = f"lake build TimeoutExpired after {timeout_sec}s: {exc}"
-            lean_build_res = {
-                "executed": True,
-                "passed": b_rc == 0,
-                "skipped_reason": "",
-                "exit_code": b_rc,
-                "output_tail": b_out[:900] if len(b_out) <= 900 else (b_out[:500] + "\n...\n" + b_out[-400:]),
-            }
-            if b_rc == 0:
-                axiom_res = _audit_spec_axioms_with_lean(
-                    spec_root=effective_spec_dir,
-                    lib_name=spec_info["lib_name"],
-                    lean_bin=lean_bin,
-                    lake_bin=lake_bin,
-                    env=env_lean,
-                    timeout_sec=min(max(timeout_sec, 120), 240),
-                )
+            except OSError as exc:
+                b_rc = -2
+                b_out = f"{type(exc).__name__}: {exc}"
+                if is_wdac_blocked_exception(exc):
+                    wdac_blocked = True
+
+            if wdac_blocked:
+                lean_build_res = {
+                    "executed": False,
+                    "passed": False,
+                    "skipped_reason": (
+                        "wdac_blocked_on_host: lake build blocked by Windows Application Control "
+                        "(0xC0E90002 / WinError 4551)"
+                    ),
+                    "exit_code": b_rc,
+                    "output_tail": b_out[-500:],
+                    "wdac_blocked": True,
+                }
+            else:
+                lean_build_res = {
+                    "executed": True,
+                    "passed": b_rc == 0,
+                    "skipped_reason": "",
+                    "exit_code": b_rc,
+                    "output_tail": b_out[:900] if len(b_out) <= 900 else (b_out[:500] + "\n...\n" + b_out[-400:]),
+                    "wdac_blocked": False,
+                }
+                if b_rc == 0:
+                    axiom_res = _audit_spec_axioms_with_lean(
+                        spec_root=effective_spec_dir,
+                        lib_name=spec_info["lib_name"],
+                        lean_bin=lean_bin,
+                        lake_bin=lake_bin,
+                        env=env_lean,
+                        timeout_sec=min(max(timeout_sec, 120), 240),
+                    )
+                    if axiom_res.get("wdac_blocked"):
+                        wdac_blocked = True
 
         # Fail-closed verdict: never return `passed: True` when Lean was skipped
         scripts_ok = (script_checks["source_options_passed"] is not False) and (
@@ -1528,7 +1668,7 @@ def verify_generated_code_with_formal_papers(
         lean_kernel_verified = bool(lean_build_res["passed"] and axiom_res.get("passed", False))
         if not spec_info["ast_coupling_passed"] or not scripts_ok:
             status = "failed"
-        elif not lean_build_res["executed"]:
+        elif wdac_blocked or not lean_build_res["executed"]:
             status = "skipped_unverified"
         elif lean_kernel_verified:
             status = "verified"
@@ -1540,6 +1680,7 @@ def verify_generated_code_with_formal_papers(
             "arxiv_id": clean_id,
             "status": status,
             "passed": passed,
+            "wdac_blocked": wdac_blocked,
             "lean_kernel_verified": lean_kernel_verified,
             "trust_boundary": (
                 "Lean 4.36.0 kernel-verified companion mathematical specification and 1-to-1 "

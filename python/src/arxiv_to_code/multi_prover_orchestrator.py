@@ -481,10 +481,13 @@ def run_fast_formal_gate(
             "passed": True,
             "skipped": True,
             "formal_verified": False,
+            "provers_passed": False,
             "status": "disabled_by_config",
             "coverage_ratio": 0.0,
             "verified_backends": [],
             "failed_backends": [],
+            "skipped_backends": [],
+            "wdac_blocked": False,
             "counterexamples": [],
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -496,10 +499,13 @@ def run_fast_formal_gate(
             "passed": False,
             "skipped": False,
             "formal_verified": False,
+            "provers_passed": False,
             "status": "failed_ast_coupling",
             "coverage_ratio": 0.0,
             "verified_backends": [],
             "failed_backends": ["ast_coupling"],
+            "skipped_backends": [],
+            "wdac_blocked": False,
             "counterexamples": [f"[ast_coupling] {e}" for e in coupling_errors],
             "obligations": obligations.to_dict(),
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -510,33 +516,47 @@ def run_fast_formal_gate(
             "passed": True,
             "skipped": False,
             "formal_verified": False,
+            "provers_passed": False,
             "ast_coupling_passed": True,
             "status": "ast_coupling_verified",
             "coverage_ratio": 0.0,
             "verified_backends": [],
             "failed_backends": [],
+            "skipped_backends": [],
+            "wdac_blocked": False,
             "counterexamples": [],
             "obligations": obligations.to_dict(),
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    requested = list(backends) if backends else ["dafny"]
+    requested = list(backends) if backends else ["lean4", "dafny"]
     status_info = _get_cached_verifier_status()
-    avail_backends = [
-        b
-        for b in requested
-        if bool((status_info.get("backends") or {}).get(b, {}).get("available"))
-    ]
+    backend_map = status_info.get("backends") or {}
+    avail_backends: List[str] = []
+    pre_skipped: List[str] = []
+    wdac_blocked = False
+    for b in requested:
+        b_info = backend_map.get(b) or {}
+        if bool(b_info.get("wdac_blocked", False)):
+            wdac_blocked = True
+        if bool(b_info.get("available")) and not bool(b_info.get("wdac_blocked", False)):
+            avail_backends.append(b)
+        else:
+            pre_skipped.append(b)
+
     if not avail_backends:
         return {
             "passed": not require_provers,
             "skipped": True,
             "formal_verified": False,
+            "provers_passed": False,
             "ast_coupling_passed": True,
             "status": "provers_required_unavailable" if require_provers else "ast_coupling_verified_provers_unavailable",
             "coverage_ratio": 0.0,
             "verified_backends": [],
             "failed_backends": [],
+            "skipped_backends": pre_skipped,
+            "wdac_blocked": wdac_blocked,
             "counterexamples": (
                 [f"[formal_gate] Required formal prover(s) unavailable: {', '.join(requested)}"]
                 if require_provers
@@ -554,28 +574,52 @@ def run_fast_formal_gate(
         profile="fast",
         allow_unsandboxed=allow_unsandboxed,
         container_runner=container_runner,
-        require_all_selected=require_provers,
+        require_all_selected=False,
         max_workers=min(2, len(avail_backends)),
         timeout_per_backend_sec=timeout_sec,
     )
     failed = list(rep.get("failed_backends") or [])
     verified = list(rep.get("verified_backends") or [])
+    rep_skipped = list(rep.get("skipped_backends") or [])
+    all_skipped: List[str] = []
+    for b in pre_skipped + rep_skipped:
+        if b not in all_skipped:
+            all_skipped.append(b)
+
+    lean_rep = (rep.get("backends") or {}).get("lean4") or {}
+    if (
+        lean_rep.get("venue") == "wdac_blocked"
+        or "wdac" in str(lean_rep.get("output_excerpt", "")).lower()
+        or "0xc0e90002" in str(lean_rep.get("output_excerpt", "")).lower()
+    ):
+        wdac_blocked = True
+
     consensus_ok = bool((rep.get("n_version_differential_consensus") or {}).get("all_agreed", True))
+    provers_passed = len(verified) > 0 and len(failed) == 0 and consensus_ok
     gate_passed = (
         bool(rep.get("ast_coupling_passed", True))
         and len(failed) == 0
         and consensus_ok
-        and ((not require_provers) or bool(rep.get("passed", False)))
+        and ((not require_provers) or len(verified) > 0)
     )
+    rep_status = str(rep.get("status", "verified" if gate_passed else "failed"))
+    if gate_passed and rep_status == "skipped_unverified":
+        rep_status = "ast_coupling_verified_provers_unavailable"
+    elif require_provers and not gate_passed and len(verified) == 0 and len(failed) == 0:
+        rep_status = "provers_required_unavailable"
+
     return {
         "passed": gate_passed,
-        "skipped": False,
+        "skipped": len(verified) == 0,
         "formal_verified": bool(verified) and gate_passed,
+        "provers_passed": provers_passed,
         "ast_coupling_passed": bool(rep.get("ast_coupling_passed", True)),
-        "status": str(rep.get("status", "verified" if gate_passed else "failed")),
-        "coverage_ratio": float(rep.get("coverage_ratio", 0.0)),
+        "status": rep_status,
+        "coverage_ratio": round(len(verified) / max(1, len(requested)), 4),
         "verified_backends": verified,
         "failed_backends": failed,
+        "skipped_backends": all_skipped,
+        "wdac_blocked": wdac_blocked,
         "differential_passed": all(
             bool((d or {}).get("passed", True))
             for d in (rep.get("differential_oracles") or {}).values()

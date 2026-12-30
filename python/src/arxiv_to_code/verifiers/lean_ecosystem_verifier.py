@@ -19,8 +19,8 @@ Unifies:
 from __future__ import annotations
 
 import contextlib
-import platform
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -29,7 +29,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..formal_papers_verifier import verify_generated_code_with_formal_papers
-from ..lean_provisioner import build_lean_process_env
+from ..lean_provisioner import (
+    build_lean_process_env,
+    is_wdac_blocked_exception,
+    is_wdac_blocked_returncode,
+)
 from ..models import PaperSpecification
 from ..proof_obligations import (
     ProofObligationSet,
@@ -45,7 +49,7 @@ from ..verifier_provisioner import (
     run_in_verifier_container,
 )
 
-_CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
+_CREATE_NO_WINDOW: int = 0x08000000 if sys.platform == "win32" else 0
 
 
 def _build_lean_profile_theorems(obligations: ProofObligationSet) -> str:
@@ -515,18 +519,40 @@ def _run_lean_python_differential_check(
     driver = spec_root / "LeanDiffDriver.lean"
     driver.write_text("\n".join(lean_lines) + "\n", encoding="utf-8")
     env = build_lean_process_env()
-    proc = subprocess.run(
-        [lake_bin, "env", lean_bin, "--run", str(driver)],
-        cwd=str(spec_root),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        creationflags=_CREATE_NO_WINDOW,
-    )
+    try:
+        proc = subprocess.run(
+            [lake_bin, "env", lean_bin, "--run", str(driver)],
+            cwd=str(spec_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except OSError as exc:
+        if is_wdac_blocked_exception(exc):
+            return {
+                "executed": False,
+                "passed": False,
+                "wdac_blocked": True,
+                "reason": f"WDAC policy block (0xC0E90002 / WinError 4551): {exc}",
+            }
+        return {"executed": False, "passed": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+    diff_combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    if is_wdac_blocked_returncode(proc.returncode) or any(
+        tok in diff_combined.lower()
+        for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+    ):
+        return {
+            "executed": False,
+            "passed": False,
+            "wdac_blocked": True,
+            "reason": f"WDAC policy block (exit_code={proc.returncode}): {diff_combined[-200:]}",
+        }
     if proc.returncode != 0:
         return {"executed": False, "passed": False, "reason": (proc.stderr or proc.stdout)[-240:]}
     lean_bools = [ln.strip() == "true" for ln in proc.stdout.splitlines() if ln.strip() in ("true", "false")]
@@ -716,15 +742,21 @@ def verify_with_lean_ecosystem(
 
         # Short-circuit skipped Lean runs BEFORE launching Docker containers (non-limiting on low-RAM/offline hosts)
         fp_status = fp_res.get("status", "failed")
-        if fp_status == "skipped_unverified":
+        fp_wdac = bool(fp_res.get("wdac_blocked") or lean_eco.get("wdac_blocked"))
+        if fp_status == "skipped_unverified" or fp_wdac:
             skip_reason = fp_res.get("lean_build", {}).get("skipped_reason", "")
-            status = "skipped_low_resources" if "low-RAM" in skip_reason else "skipped_unavailable"
+            if fp_wdac or "wdac" in skip_reason.lower():
+                status = "skipped_unavailable"
+                excerpt = skip_reason or "WDAC policy block (0xC0E90002 / WinError 4551) on Lean/lake."
+            else:
+                status = "skipped_low_resources" if "low-RAM" in skip_reason else "skipped_unavailable"
+                excerpt = skip_reason or "Lean 4 toolchain skipped."
             return ProverVerificationResult(
                 backend="lean4",
                 status=status,
                 passed=False,
                 kernel_or_solver_verified=False,
-                venue=str(lean_eco.get("venue", "missing")),
+                venue="wdac_blocked" if fp_wdac else str(lean_eco.get("venue", "missing")),
                 ast_coupling_passed=bool(coupling_ok and (not obligations.require_security_shell or fp_res.get("companion_spec", {}).get("ast_coupling_passed"))),
                 ast_coupling_errors=coupling_errors,
                 soundness_audit_passed=soundness_ok,
@@ -732,7 +764,7 @@ def verify_with_lean_ecosystem(
                 obligations_checked=list(obligations.obligation_ids),
                 libraries_used=libs_used,
                 duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                output_excerpt=skip_reason or "Lean 4 toolchain skipped.",
+                output_excerpt=excerpt,
             )
 
         lean_bin = lean_eco.get("executable")
@@ -742,26 +774,42 @@ def verify_with_lean_ecosystem(
         scilean_ok = True
         diff_res: Optional[Dict[str, Any]] = None
         extra_errors: List[str] = []
+        runtime_wdac_blocked = False
 
         if fp_res.get("status") == "verified" and lean_bin and lake_bin:
             env = build_lean_process_env()
-            proc_cs = subprocess.run(
-                [lake_bin, "env", lean_bin, str(cslib_file)],
-                cwd=str(work_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            cslib_ok = proc_cs.returncode == 0
-            if not cslib_ok:
-                extra_errors.append(((proc_cs.stderr or proc_cs.stdout) or "CSLibMonitor.lean failed")[-240:])
+            try:
+                proc_cs = subprocess.run(
+                    [lake_bin, "env", lean_bin, str(cslib_file)],
+                    cwd=str(work_dir),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                cs_out = ((proc_cs.stderr or "") + "\n" + (proc_cs.stdout or "")).strip()
+                if is_wdac_blocked_returncode(proc_cs.returncode) or any(
+                    tok in cs_out.lower()
+                    for tok in ("application control policy", "0xc0e90002", "winerror 4551", "device guard", "wdac")
+                ):
+                    runtime_wdac_blocked = True
+                    cslib_ok = False
+                else:
+                    cslib_ok = proc_cs.returncode == 0
+                    if not cslib_ok:
+                        extra_errors.append((cs_out or "CSLibMonitor.lean failed")[-240:])
+            except OSError as exc:
+                cslib_ok = False
+                if is_wdac_blocked_exception(exc):
+                    runtime_wdac_blocked = True
+                else:
+                    extra_errors.append(f"{type(exc).__name__}: {exc}"[-240:])
             lib_name = fp_res.get("companion_spec", {}).get("lib_name", "")
-            if lib_name:
+            if lib_name and not runtime_wdac_blocked:
                 diff_res = _run_lean_python_differential_check(
                     source_code,
                     str(lean_bin),
@@ -772,6 +820,8 @@ def verify_with_lean_ecosystem(
                     container_runner=container_runner,
                     is_rust_source=obligations.is_rust_source,
                 )
+                if diff_res and diff_res.get("wdac_blocked"):
+                    runtime_wdac_blocked = True
 
         # Real Mathlib v4.36.0 + CSLib v4.36.0 + SciLean v4.20.1 proofs inside `rust-lean` container
         if enable_scilean_docker and lean_eco.get("libraries", {}).get("scilean_docker"):
@@ -819,6 +869,23 @@ def verify_with_lean_ecosystem(
             libs_used.append("CSLib_v4.36.0_cached")
         else:
             libs_used.append("CSLib_LTS_discipline")
+
+        if runtime_wdac_blocked and not (enable_scilean_docker and lean_eco.get("libraries", {}).get("scilean_docker")):
+            return ProverVerificationResult(
+                backend="lean4",
+                status="skipped_unavailable",
+                passed=False,
+                kernel_or_solver_verified=False,
+                venue="wdac_blocked",
+                ast_coupling_passed=bool(coupling_ok and (not obligations.require_security_shell or fp_res.get("companion_spec", {}).get("ast_coupling_passed"))),
+                ast_coupling_errors=coupling_errors,
+                soundness_audit_passed=soundness_ok,
+                escape_hatches_found=escapes,
+                obligations_checked=list(obligations.obligation_ids),
+                libraries_used=libs_used,
+                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                output_excerpt="WDAC policy block (0xC0E90002 / WinError 4551) during Lean verification.",
+            )
 
         diff_ok = True if diff_res is None else bool(diff_res.get("passed"))
         kernel_ok = bool(fp_res.get("lean_kernel_verified") and cslib_ok and mathlib_cslib_ok and scilean_ok and diff_ok)

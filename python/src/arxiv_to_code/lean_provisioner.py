@@ -18,7 +18,6 @@ Mirrors `ollama_provisioner.py` zero-Registry/PATH safety invariants:
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import stat
 import subprocess
@@ -40,7 +39,37 @@ FORMAL_PAPERS_REPO_URL: str = "https://github.com/google-deepmind/formal-papers.
 FORMAL_PAPERS_GCS_BASE: str = "https://storage.googleapis.com/formal-papers-cache"
 TAUCETI_CACHE_BASE: str = "https://cache.taucetiproject.org"
 
-_CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
+_CREATE_NO_WINDOW: int = 0x08000000 if sys.platform == "win32" else 0
+
+WDAC_BLOCKED_EXIT_CODES: Tuple[int, ...] = (3236495362, -1058471934)
+WDAC_BLOCKED_WINERRORS: Tuple[int, ...] = (4551,)
+
+
+def is_wdac_blocked_returncode(rc: Optional[int]) -> bool:
+    """True when a process exit code represents Windows WDAC policy block (0xC0E90002 / -1058471934)."""
+    if rc is None:
+        return False
+    return (rc & 0xFFFFFFFF) == 0xC0E90002 or rc in WDAC_BLOCKED_EXIT_CODES
+
+
+def is_wdac_blocked_exception(exc: BaseException, stderr_text: str = "") -> bool:
+    """True when an OS exception or stderr output indicates Windows Application Control (WDAC) blocking."""
+    if getattr(exc, "winerror", None) in WDAC_BLOCKED_WINERRORS:
+        return True
+    rc = getattr(exc, "returncode", None)
+    if isinstance(rc, int) and is_wdac_blocked_returncode(rc):
+        return True
+    combined = f"{exc} {stderr_text}".lower()
+    return any(
+        tok in combined
+        for tok in (
+            "application control policy",
+            "0xc0e90002",
+            "winerror 4551",
+            "device guard",
+            "wdac",
+        )
+    )
 
 
 def is_lean_autoprovision_disabled() -> bool:
@@ -57,7 +86,7 @@ def win_long_path(path: Path) -> str:
     or exceed MAX_PATH (needed for `.lake/packages/cslib-frontier/...`).
     """
     raw = str(path.resolve(strict=False))
-    if platform.system() != "Windows":
+    if sys.platform != "win32":
         return raw
     if raw.startswith("\\\\?\\"):
         return raw
@@ -111,7 +140,7 @@ def detect_lean_executables(elan_home: Optional[Path] = None) -> Dict[str, Optio
     """
     resolved_home = get_elan_home(elan_home)
     bin_dir = resolved_home / "bin"
-    ext = ".exe" if platform.system() == "Windows" else ""
+    ext = ".exe" if sys.platform == "win32" else ""
 
     found: Dict[str, Optional[str]] = {}
     for tool in ("elan", "lean", "lake"):
@@ -180,6 +209,7 @@ def get_lean_versions(
     resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd is not None else None
     versions: Dict[str, str] = {}
     exit_codes: Dict[str, int] = {}
+    wdac_blocked_tools: List[str] = []
 
     for tool in ("elan", "lean", "lake"):
         exe = binaries.get(tool)
@@ -199,16 +229,38 @@ def get_lean_versions(
                 timeout=timeout_sec,
                 creationflags=_CREATE_NO_WINDOW,
             )
-            exit_codes[tool] = int(proc.returncode)
-            out_line = ((proc.stdout or "") or (proc.stderr or "")).strip().splitlines()
+            rc = int(proc.returncode)
+            exit_codes[tool] = rc
+            stdout_s = proc.stdout or ""
+            stderr_s = proc.stderr or ""
+            out_line = (stdout_s or stderr_s).strip().splitlines()
             versions[tool] = out_line[0].strip() if out_line else ""
+            combined_low = f"{stdout_s} {stderr_s}".lower()
+            if is_wdac_blocked_returncode(rc) or any(
+                tok in combined_low
+                for tok in (
+                    "application control policy",
+                    "0xc0e90002",
+                    "winerror 4551",
+                    "device guard",
+                    "wdac",
+                )
+            ):
+                wdac_blocked_tools.append(tool)
         except Exception as exc:
             exit_codes[tool] = -2
             versions[tool] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            if is_wdac_blocked_exception(exc):
+                wdac_blocked_tools.append(tool)
 
-    all_ok = all(binaries.get(t) is not None and exit_codes.get(t) == 0 for t in ("elan", "lean", "lake"))
+    wdac_blocked = bool(wdac_blocked_tools)
+    all_ok = (not wdac_blocked) and all(
+        binaries.get(t) is not None and exit_codes.get(t) == 0 for t in ("elan", "lean", "lake")
+    )
     return {
         "installed": all_ok,
+        "wdac_blocked": wdac_blocked,
+        "wdac_blocked_tools": wdac_blocked_tools,
         "elan_home": str(get_elan_home(elan_home)),
         "binaries": binaries,
         "versions": versions,
@@ -250,6 +302,21 @@ def ensure_lean_installed(
     modifying the Windows Registry or persistent User/System `PATH`.
     """
     existing = get_lean_versions(elan_home=elan_home, cwd=cwd)
+    if existing.get("wdac_blocked"):
+        blocked_tools = list(existing.get("wdac_blocked_tools", []))
+        return {
+            **existing,
+            "installed": False,
+            "wdac_blocked": True,
+            "wdac_blocked_tools": blocked_tools,
+            "action": "wdac_blocked_on_host",
+            "toolchain_requested": toolchain,
+            "registry_modified": False,
+            "detail": (
+                "Lean 4 binaries are present on host but blocked by Windows Application Control "
+                f"(WDAC) policy (0xC0E90002 / WinError 4551) for: {', '.join(blocked_tools) or 'lean/lake/elan'}."
+            ),
+        }
     if existing["installed"] and not force_install:
         return {
             **existing,
@@ -259,13 +326,13 @@ def ensure_lean_installed(
             "detail": f"Lean toolchain ready at {existing['elan_home']}: {existing['versions'].get('lean', '')}",
         }
 
-    system = platform.system()
+    is_windows = sys.platform == "win32"
     manual_cmd = (
         'Invoke-WebRequest -Uri "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1" '
         '-OutFile "elan-init.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -Command '
         f'"& .\\elan-init.ps1 -NoPrompt:$true -NoModifyPath:$true -DefaultToolchain {toolchain}"; '
         'Remove-Item elan-init.ps1'
-        if system == "Windows"
+        if is_windows
         else f"curl -sSfL {ELAN_INIT_SH_URL} | sh -s -- -y --no-modify-path --default-toolchain {toolchain}"
     )
 
@@ -289,7 +356,7 @@ def ensure_lean_installed(
     with tempfile.TemporaryDirectory(prefix="arxiv_elan_") as tmpdir:
         tmp_path = Path(tmpdir)
         try:
-            if system == "Windows":
+            if is_windows:
                 ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
                 ps1_succeeded = False
                 if ps_exe:
@@ -376,9 +443,15 @@ def ensure_lean_installed(
             installer_tail = f"{type(exc).__name__}: {str(exc)[:220]}"
 
     verified = get_lean_versions(elan_home=resolved_home, cwd=cwd)
+    if verified.get("wdac_blocked"):
+        action = "wdac_blocked_on_host"
+    elif verified["installed"]:
+        action = action_taken
+    else:
+        action = "install_failed"
     return {
         **verified,
-        "action": action_taken if verified["installed"] else "install_failed",
+        "action": action,
         "toolchain_requested": toolchain,
         "installer_exit_code": installer_rc,
         "installer_output_tail": installer_tail,
@@ -386,7 +459,11 @@ def ensure_lean_installed(
         "detail": (
             f"Lean 4 provisioned cleanly without Registry/PATH modification: {verified['versions'].get('lean', '')}"
             if verified["installed"]
-            else f"Lean 4 provisioning failed (rc={installer_rc}): {installer_tail}"
+            else (
+                "Lean 4 binaries installed but blocked by WDAC policy (0xC0E90002 / WinError 4551)"
+                if verified.get("wdac_blocked")
+                else f"Lean 4 provisioning failed (rc={installer_rc}): {installer_tail}"
+            )
         ),
     }
 
@@ -570,9 +647,19 @@ def hydrate_formal_papers_cache(
         }
 
     lean_info = get_lean_versions(elan_home=elan_home, cwd=pkg_root if pkg_root.is_dir() else None)
+    if lean_info.get("wdac_blocked"):
+        return {
+            "hydrated": False,
+            "wdac_blocked": True,
+            "wdac_blocked_tools": list(lean_info.get("wdac_blocked_tools", [])),
+            "skipped_missing_lean": False,
+            "detail": "Skipped cache hydration: Lean/lake execution blocked by WDAC policy (0xC0E90002 / WinError 4551).",
+            "lean_info": lean_info,
+        }
     if not lean_info["installed"]:
         return {
             "hydrated": False,
+            "wdac_blocked": False,
             "skipped_missing_lean": True,
             "detail": "Lean/lake executables unavailable for cache hydration.",
             "lean_info": lean_info,
@@ -592,13 +679,35 @@ def hydrate_formal_papers_cache(
     if preseed.get("preseeded"):
         steps.append({"step": "preseed_paperlib", **preseed})
 
-    rc_deps, out_deps = _run_subprocess_checked(
-        [lake_bin, "resolve-deps"],
-        cwd=pkg_root,
-        env=env,
-        timeout_sec=timeout_sec,
-    )
+    def _wdac_abort_result(detail_msg: str) -> Dict[str, Any]:
+        return {
+            "hydrated": False,
+            "wdac_blocked": True,
+            "skipped_low_ram": False,
+            "free_ram_gb": hw.free_ram_gb,
+            "total_ram_gb": hw.total_ram_gb,
+            "steps": steps,
+            "detail": detail_msg,
+        }
+
+    try:
+        rc_deps, out_deps = _run_subprocess_checked(
+            [lake_bin, "resolve-deps"],
+            cwd=pkg_root,
+            env=env,
+            timeout_sec=timeout_sec,
+        )
+    except OSError as exc:
+        if is_wdac_blocked_exception(exc):
+            steps.append({"step": "lake_resolve_deps", "exit_code": -2, "tail": str(exc)[:400]})
+            return _wdac_abort_result(f"Cache hydration blocked by WDAC policy: {exc}")
+        raise
+
     steps.append({"step": "lake_resolve_deps", "exit_code": rc_deps, "tail": out_deps[-400:]})
+    if is_wdac_blocked_returncode(rc_deps):
+        return _wdac_abort_result(
+            f"Cache hydration blocked by WDAC policy (exit_code={rc_deps}) during lake resolve-deps."
+        )
 
     manifest_file = pkg_root / "lake-manifest.json"
     manifest_text = manifest_file.read_text(encoding="utf-8", errors="replace") if manifest_file.is_file() else ""
@@ -607,19 +716,29 @@ def hydrate_formal_papers_cache(
     if '"mathlib"' in manifest_text or (packages_dir / "mathlib").is_dir():
         math_env = dict(env)
         math_env.setdefault("MATHLIB_CACHE_GET_URL", "https://cache.mathlib.org/mathlib4")
-        rc_math, out_math = _run_subprocess_checked(
-            [lake_bin, "exe", "mathlib/cache", "get"],
-            cwd=pkg_root,
-            env=math_env,
-            timeout_sec=timeout_sec,
-        )
+        try:
+            rc_math, out_math = _run_subprocess_checked(
+                [lake_bin, "exe", "mathlib/cache", "get"],
+                cwd=pkg_root,
+                env=math_env,
+                timeout_sec=timeout_sec,
+            )
+        except OSError as exc:
+            if is_wdac_blocked_exception(exc):
+                steps.append({"step": "mathlib_cache_get", "exit_code": -2, "tail": str(exc)[:400]})
+                return _wdac_abort_result(f"Cache hydration blocked by WDAC policy: {exc}")
+            raise
         steps.append({"step": "mathlib_cache_get", "exit_code": rc_math, "tail": out_math[-400:]})
+        if is_wdac_blocked_returncode(rc_math):
+            return _wdac_abort_result(
+                f"Cache hydration blocked by WDAC policy (exit_code={rc_math}) during mathlib cache get."
+            )
 
     scripts_owner = formal_papers_root if formal_papers_root and (formal_papers_root / "scripts" / "lake_cache_fast_get.py").is_file() else pkg_root
     fast_get_script = scripts_owner / "scripts" / "lake_cache_fast_get.py"
 
     if fast_get_script.is_file():
-        def _run_fast_layer(target_dir: Path, slug: str, base_url: str, no_unpack: bool) -> None:
+        def _run_fast_layer(target_dir: Path, slug: str, base_url: str, no_unpack: bool) -> Optional[Dict[str, Any]]:
             cmd = [
                 sys.executable,
                 str(fast_get_script),
@@ -648,7 +767,13 @@ def hydrate_formal_papers_cache(
                 cmd.extend(["--packages-root", str(packages_dir)])
             if no_unpack:
                 cmd.append("--no-unpack")
-            rc_fg, out_fg = _run_subprocess_checked(cmd, cwd=pkg_root, env=env, timeout_sec=timeout_sec)
+            try:
+                rc_fg, out_fg = _run_subprocess_checked(cmd, cwd=pkg_root, env=env, timeout_sec=timeout_sec)
+            except OSError as exc:
+                if is_wdac_blocked_exception(exc):
+                    steps.append({"step": f"fast_get:{slug}", "target": str(target_dir), "exit_code": -2, "tail": str(exc)[:400]})
+                    return _wdac_abort_result(f"Cache hydration blocked by WDAC policy: {exc}")
+                raise
             steps.append(
                 {
                     "step": f"fast_get:{slug}",
@@ -657,26 +782,38 @@ def hydrate_formal_papers_cache(
                     "tail": out_fg[-400:],
                 }
             )
+            if is_wdac_blocked_returncode(rc_fg):
+                return _wdac_abort_result(
+                    f"Cache hydration blocked by WDAC policy (exit_code={rc_fg}) during fast_get:{slug}."
+                )
+            return None
 
         tau_dir = packages_dir / "TauCeti"
         if tau_dir.is_dir():
-            _run_fast_layer(tau_dir, "TauCetiProject/TauCeti", TAUCETI_CACHE_BASE, no_unpack=False)
+            aborted = _run_fast_layer(tau_dir, "TauCetiProject/TauCeti", TAUCETI_CACHE_BASE, no_unpack=False)
+            if aborted is not None:
+                return aborted
 
         paperlib_dir = packages_dir / "PaperLib"
         if paperlib_dir.is_dir() and formal_papers_root != pkg_root:
-            _run_fast_layer(
+            aborted = _run_fast_layer(
                 paperlib_dir,
                 "google-deepmind/formal-papers",
                 FORMAL_PAPERS_GCS_BASE,
                 no_unpack=not unpack_deps,
             )
+            if aborted is not None:
+                return aborted
 
         if repo_slug:
-            _run_fast_layer(pkg_root, repo_slug, FORMAL_PAPERS_GCS_BASE, no_unpack=False)
+            aborted = _run_fast_layer(pkg_root, repo_slug, FORMAL_PAPERS_GCS_BASE, no_unpack=False)
+            if aborted is not None:
+                return aborted
 
     all_ok = rc_deps == 0 and all(int(s.get("exit_code", 0)) == 0 for s in steps if "exit_code" in s)
     return {
         "hydrated": all_ok,
+        "wdac_blocked": False,
         "skipped_low_ram": False,
         "free_ram_gb": hw.free_ram_gb,
         "total_ram_gb": hw.total_ram_gb,

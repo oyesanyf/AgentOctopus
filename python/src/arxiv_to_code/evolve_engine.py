@@ -602,6 +602,248 @@ def scan_and_score_payload(
 ]
 
 
+def _inspect_evolve_kernel(block_code: str) -> Dict[str, Any]:
+    """
+    Dynamically extracts the primary function name and signature from an `# EVOLVE-BLOCK`
+    snippet via `ast.parse` so ShinkaEvolve and OpenEvolve generalize beyond
+    hardcoded `scan_and_score_payload` kernels.
+    """
+    func_name = "scan_and_score_payload"
+    arg_names: List[str] = ["payload_corpus", "indicators", "prior_wealth", "alpha"]
+    signature_str = "def scan_and_score_payload(payload_corpus, indicators, prior_wealth=1.0, alpha=0.01)"
+    is_scan_kernel = False
+    try:
+        tree = ast.parse(block_code)
+        funcs = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+        target = next((f for f in funcs if f.name == "scan_and_score_payload"), None)
+        if target is None:
+            target = next((f for f in funcs if not f.name.startswith("_")), funcs[0] if funcs else None)
+        if target is not None:
+            func_name = target.name
+            arg_names = [a.arg for a in target.args.args]
+            signature_str = f"def {func_name}({ast.unparse(target.args)})"
+            is_scan_kernel = (
+                func_name == "scan_and_score_payload"
+                and "payload_corpus" in arg_names
+                and "indicators" in arg_names
+            )
+    except Exception:
+        pass
+    return {
+        "func_name": func_name,
+        "arg_names": arg_names,
+        "signature_str": signature_str,
+        "is_scan_and_score_payload": is_scan_kernel,
+    }
+
+
+def _ast_hoist_builtin_calls(block_code: str, func_name: str) -> Optional[str]:
+    """Hoists repeated builtin calls (len/min/max/sum/abs) to local bindings inside `func_name`."""
+    try:
+        tree = ast.parse(block_code)
+    except SyntaxError:
+        return None
+    target = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name), None)
+    if target is None:
+        return None
+    builtins_to_hoist = ("len", "min", "max", "sum", "abs")
+    used: List[str] = []
+    assigned_names: set[str] = {a.arg for a in target.args.args}
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            assigned_names.add(sub.id)
+    for sub in ast.walk(target):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id in builtins_to_hoist
+            and f"_local_{sub.func.id}" not in assigned_names
+            and sub.func.id not in used
+        ):
+            used.append(sub.func.id)
+    if not used:
+        return None
+
+    class _Replacer(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Load) and node.id in used:
+                return ast.copy_location(ast.Name(id=f"_local_{node.id}", ctx=ast.Load()), node)
+            return node
+
+    _Replacer().visit(target)
+    insert_idx = 1 if (
+        target.body
+        and isinstance(target.body[0], ast.Expr)
+        and isinstance(target.body[0].value, ast.Constant)
+        and isinstance(target.body[0].value.value, str)
+    ) else 0
+    hoists = [
+        ast.Assign(
+            targets=[ast.Name(id=f"_local_{b}", ctx=ast.Store())],
+            value=ast.Name(id=b, ctx=ast.Load()),
+        )
+        for b in used
+    ]
+    target.body = target.body[:insert_idx] + hoists + target.body[insert_idx:]
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
+def _ast_listcomp_to_genexp(block_code: str) -> Optional[str]:
+    """Converts `sum([...])` / `any([...])` / `all([...])` / `tuple([...])` to generator expressions."""
+    try:
+        tree = ast.parse(block_code)
+    except SyntaxError:
+        return None
+    changed = False
+
+    class _GenTransformer(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            nonlocal changed
+            self.generic_visit(node)
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in ("sum", "any", "all", "tuple")
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(node.args[0], ast.ListComp)
+            ):
+                lc = node.args[0]
+                node.args[0] = ast.copy_location(
+                    ast.GeneratorExp(elt=lc.elt, generators=lc.generators), lc
+                )
+                changed = True
+            return node
+
+    new_tree = _GenTransformer().visit(tree)
+    if not changed:
+        return None
+    ast.fix_missing_locations(new_tree)
+    return ast.unparse(new_tree)
+
+
+def _wrap_generic_inline_memo_cache(block_code: str, func_name: str, cache_limit: int = 64) -> Optional[str]:
+    """Adds a bounded inline memoization cache around arbitrary pure-compatible `# EVOLVE-BLOCK` functions."""
+    if "_GENERIC_EVOLVE_CACHE" in block_code:
+        for old_lim in ("64", "32", "16"):
+            if old_lim != str(cache_limit) and f"len(_GENERIC_EVOLVE_CACHE) >= {old_lim}" in block_code:
+                return block_code.replace(
+                    f"len(_GENERIC_EVOLVE_CACHE) >= {old_lim}",
+                    f"len(_GENERIC_EVOLVE_CACHE) >= {cache_limit}",
+                )
+        return None
+    try:
+        tree = ast.parse(block_code)
+    except SyntaxError:
+        return None
+    target = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name), None)
+    if target is None or target.args.vararg is not None or target.args.kwarg is not None:
+        return None
+    arg_names = [a.arg for a in target.args.args]
+    if not arg_names:
+        return None
+    # Rename original function to _inner_<func_name> and expose a caching wrapper with the exact original signature
+    inner_name = f"_evolve_inner_{func_name}"
+    if any(isinstance(n, ast.FunctionDef) and n.name == inner_name for n in tree.body):
+        return None
+    orig_args_src = ast.unparse(target.args)
+    ret_ann = f" -> {ast.unparse(target.returns)}" if target.returns is not None else ""
+    target.name = inner_name
+    ast.fix_missing_locations(tree)
+    inner_src = ast.unparse(tree)
+    key_tuple = f"({', '.join(arg_names)},)" if len(arg_names) == 1 else f"({', '.join(arg_names)})"
+    call_args = ", ".join(arg_names)
+    wrapper = (
+        f"_GENERIC_EVOLVE_CACHE: dict = {{}}\n\n"
+        f"{inner_src}\n\n"
+        f"def {func_name}({orig_args_src}){ret_ann}:\n"
+        f"    _ck = {key_tuple}\n"
+        f"    try:\n"
+        f"        _hit = _GENERIC_EVOLVE_CACHE.get(_ck, _GENERIC_EVOLVE_CACHE)\n"
+        f"        if _hit is not _GENERIC_EVOLVE_CACHE:\n"
+        f"            return _hit\n"
+        f"    except TypeError:\n"
+        f"        return {inner_name}({call_args})\n"
+        f"    _val = {inner_name}({call_args})\n"
+        f"    if len(_GENERIC_EVOLVE_CACHE) >= {cache_limit}:\n"
+        f"        _GENERIC_EVOLVE_CACHE.pop(next(iter(_GENERIC_EVOLVE_CACHE)))\n"
+        f"    _GENERIC_EVOLVE_CACHE[_ck] = _val\n"
+        f"    return _val"
+    )
+    return wrapper
+
+
+def _apply_generic_structural_transform(
+    block_code: str,
+    gen_idx: int,
+    kernel_info: Dict[str, Any],
+) -> Tuple[str, str, str]:
+    """Applies general AST-safe structural transforms to arbitrary non-`scan_and_score_payload` kernels."""
+    func_name = str(kernel_info.get("func_name") or "kernel")
+    candidates: List[Tuple[str, str, Optional[str]]] = [
+        (
+            "shinka_generic_hoist_builtins",
+            f"Hoisted builtin calls to local scope bindings inside `{func_name}`.",
+            _ast_hoist_builtin_calls(block_code, func_name),
+        ),
+        (
+            "shinka_generic_generator_expression",
+            f"Replaced intermediate list comprehensions inside `{func_name}` with zero-alloc generators.",
+            _ast_listcomp_to_genexp(block_code),
+        ),
+        (
+            "shinka_generic_inline_memoization",
+            f"Wrapped `{func_name}` with a bounded O(1) collision-free inline memoization cache.",
+            _wrap_generic_inline_memo_cache(block_code, func_name, cache_limit=64),
+        ),
+        (
+            "shinka_generic_cache_compact_32",
+            f"Compacted `{func_name}` inline cache bound to 32 entries for lower memory footprint.",
+            _wrap_generic_inline_memo_cache(block_code, func_name, cache_limit=32),
+        ),
+    ]
+    start = (max(1, gen_idx) - 1) % len(candidates)
+    ordered = candidates[start:] + candidates[:start]
+    for op_name, insight, transformed in ordered:
+        if transformed is not None and transformed != block_code:
+            return op_name, insight, transformed
+    return "shinka_generic_identity", f"Retained verified `{func_name}` structure.", block_code
+
+
+def _apply_generic_micro_mutation(
+    block_code: str,
+    gen_idx: int,
+    island_idx: int,
+    kernel_info: Dict[str, Any],
+) -> Tuple[str, str, str]:
+    """Applies general AST-safe micro-mutations to arbitrary non-`scan_and_score_payload` kernels."""
+    func_name = str(kernel_info.get("func_name") or "kernel")
+    cache_limit = (16, 32, 48)[(gen_idx + island_idx) % 3]
+    candidates: List[Tuple[str, str, Optional[str]]] = [
+        (
+            "openevolve_generic_generator_shortcircuit",
+            f"Converted list comprehensions in `{func_name}` to zero-alloc generator expressions.",
+            _ast_listcomp_to_genexp(block_code),
+        ),
+        (
+            "openevolve_generic_hoist_local_builtins",
+            f"Hoisted hot builtin lookups in `{func_name}` to local variables.",
+            _ast_hoist_builtin_calls(block_code, func_name),
+        ),
+        (
+            f"openevolve_generic_cache_bound_{cache_limit}",
+            f"Tuned bounded inline cache capacity for `{func_name}` to {cache_limit} entries.",
+            _wrap_generic_inline_memo_cache(block_code, func_name, cache_limit=cache_limit),
+        ),
+    ]
+    start = (gen_idx + island_idx) % len(candidates)
+    ordered = candidates[start:] + candidates[:start]
+    for op_name, rationale, transformed in ordered:
+        if transformed is not None and transformed != block_code:
+            return op_name, rationale, transformed
+    return "openevolve_generic_noop", f"Retained `{func_name}` micro-baseline.", block_code
+
+
 class ShinkaEvolveEngine:
     """
     Stage 1 Discovery Engine: ShinkaEvolve.
@@ -619,48 +861,60 @@ class ShinkaEvolveEngine:
         self.novelty_archive = ShinkaNoveltyArchive()
         self.ollama_endpoint = ollama_endpoint
         self.archive: List[EvolutionCandidate] = []
+        self.mutation_sources: Dict[str, str] = {}
 
     def _try_ollama_structural_mutation(
         self,
         model_tag: str,
         current_block: str,
         stepping_stones: List[Dict[str, Any]],
+        *,
+        generation_timeout_sec: float = 15.0,
+        kernel_info: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         """
-        Attempts a fast bounded structural mutation query against local Ollama if online.
-        Falls back immediately (<350ms) if Ollama is offline or model is not yet pulled.
+        Attempts a bounded structural mutation query against local Ollama if online.
+        Uses a strict 400ms health probe (`probe_ollama_models`) and configurable
+        `generation_timeout_sec` (default 15.0s) for `/api/generate`.
         """
-        online, installed = probe_ollama_models(self.ollama_endpoint)
+        online, installed = probe_ollama_models(self.ollama_endpoint, timeout_sec=0.4)
         if not online or not is_model_installed(model_tag, installed):
             return None
+        info = kernel_info or _inspect_evolve_kernel(current_block)
+        func_name = str(info.get("func_name") or "scan_and_score_payload")
+        sig_str = str(info.get("signature_str") or f"def {func_name}(...)")
         url = f"{self.ollama_endpoint.rstrip('/')}/api/generate"
         stones_summary = "; ".join(s.get("insight", "") for s in stepping_stones[:2])
         prompt = (
-            "Optimize the Python function `scan_and_score_payload` for lower latency and memory "
-            "while keeping the exact signature and return tuple `(matched_tuple, nonconformity, wealth, triggered)`. "
+            f"Optimize the Python function `{func_name}` (`{sig_str}`) for lower latency and memory "
+            "while keeping the exact function name, parameter signature, and return semantics. "
             f"Prior stepping stones: {stones_summary}\n"
-            f"Current code:\n{current_block}\nReturn ONLY valid Python code for `scan_and_score_payload`."
+            f"Current code:\n{current_block}\nReturn ONLY valid Python code defining `{func_name}`."
         )
         body = json.dumps(
             {
                 "model": sanitize_model_tag(model_tag),
                 "prompt": prompt,
                 "stream": False,
-                "options": {"num_predict": 220, "temperature": 0.2},
+                "options": {"num_predict": 320, "temperature": 0.2},
             }
         ).encode("utf-8")
         req = urllib.request.Request(
             url, data=body, method="POST", headers={"Content-Type": "application/json"}
         )
         opener = build_no_proxy_opener()
+        eff_timeout = max(0.5, float(generation_timeout_sec))
         try:
-            with opener.open(req, timeout=0.45) as resp:
+            with opener.open(req, timeout=eff_timeout) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     raw = (data.get("response") or "").strip()
-                    if "def scan_and_score_payload" in raw:
-                        cleaned = re.sub(r"^```(?:python)?|```$", "", raw, flags=re.MULTILINE).strip()
-                        ast.parse(cleaned)
+                    cleaned = re.sub(r"^```(?:python)?|```$", "", raw, flags=re.MULTILINE).strip()
+                    parsed_tree = ast.parse(cleaned)
+                    if any(
+                        isinstance(node, ast.FunctionDef) and node.name == func_name
+                        for node in parsed_tree.body
+                    ):
                         return cleaned
         except Exception:
             pass
@@ -675,6 +929,8 @@ class ShinkaEvolveEngine:
         progress_cb: Optional[Any] = None,
         allow_unsandboxed: bool = False,
         container_runner: Optional[str] = None,
+        generation_timeout_sec: float = 15.0,
+        deadline_monotonic: Optional[float] = None,
     ) -> List[EvolutionCandidate]:
         """Runs ShinkaEvolve structural search for `generations` steps."""
         self.novelty_archive.is_novel_and_register(
@@ -688,6 +944,7 @@ class ShinkaEvolveEngine:
             else os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER")
         )
         is_no_detector = 'DETECTOR_STATUS: str = "no_detector_implemented"' in seed_candidate.source_code
+        kernel_info = _inspect_evolve_kernel(seed_candidate.evolve_block_code)
         if use_ollama_llm:
             ensure_exec_allowed(
                 untrusted_llm=True,
@@ -697,6 +954,8 @@ class ShinkaEvolveEngine:
             )
 
         for gen in range(1, generations + 1):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             routed_model = self.ucb_router.select_model()
             stones = self.scratchpad.summarize_stepping_stones(top_k=3)
 
@@ -708,12 +967,26 @@ class ShinkaEvolveEngine:
                     )
                 continue
 
-            template_idx = (gen - 1) % len(SHINKA_STRUCTURAL_BREAKTHROUGHS)
-            op_name, insight, structural_block = SHINKA_STRUCTURAL_BREAKTHROUGHS[template_idx]
+            if kernel_info["is_scan_and_score_payload"]:
+                template_idx = (gen - 1) % len(SHINKA_STRUCTURAL_BREAKTHROUGHS)
+                op_name, insight, structural_block = SHINKA_STRUCTURAL_BREAKTHROUGHS[template_idx]
+            else:
+                op_name, insight, structural_block = _apply_generic_structural_transform(
+                    best_so_far.evolve_block_code, gen, kernel_info
+                )
+
+            eff_gen_timeout = float(generation_timeout_sec)
+            if deadline_monotonic is not None:
+                rem = max(0.5, deadline_monotonic - time.monotonic())
+                eff_gen_timeout = min(eff_gen_timeout, rem)
 
             llm_block = (
                 self._try_ollama_structural_mutation(
-                    routed_model, best_so_far.evolve_block_code, stones
+                    routed_model,
+                    best_so_far.evolve_block_code,
+                    stones,
+                    generation_timeout_sec=eff_gen_timeout,
+                    kernel_info=kernel_info,
                 )
                 if use_ollama_llm
                 else None
@@ -722,8 +995,16 @@ class ShinkaEvolveEngine:
                 candidate_block = llm_block
                 op_name = f"shinka_llm_structural_synthesis_{routed_model}"
                 insight = f"Synthesized structural rewrite via {routed_model} guided by Meta-Scratchpad"
+                used_model_label = routed_model
+                mut_source = "ollama_llm"
             else:
                 candidate_block = structural_block
+                used_model_label = f"deterministic:{op_name}"
+                mut_source = (
+                    "deterministic_template"
+                    if kernel_info["is_scan_and_score_payload"]
+                    else "deterministic_generic"
+                )
 
             fp = compute_ast_structural_fingerprint(candidate_block)
             cand_id = f"shinka-gen{gen}-{fp[:6]}"
@@ -765,12 +1046,13 @@ class ShinkaEvolveEngine:
 
             fitness_delta = metrics.total_fitness - best_so_far.metrics.total_fitness
             self.ucb_router.update(routed_model, fitness_delta)
+            self.mutation_sources[cand_id] = mut_source
 
             cand = EvolutionCandidate(
                 candidate_id=cand_id,
                 engine_origin="ShinkaEvolve",
                 generation=gen,
-                model_used=routed_model,
+                model_used=used_model_label,
                 mutation_operator=op_name,
                 rationale=insight,
                 source_code=mutated_source,
@@ -784,7 +1066,7 @@ class ShinkaEvolveEngine:
                 self.scratchpad.record_breakthrough(
                     candidate_id=cand_id,
                     operator=op_name,
-                    model_used=routed_model,
+                    model_used=used_model_label,
                     old_fitness=best_so_far.metrics.total_fitness,
                     new_fitness=metrics.total_fitness,
                     speed_us=metrics.execution_time_us,
@@ -803,7 +1085,7 @@ class ShinkaEvolveEngine:
             if progress_cb is not None:
                 progress_cb(
                     stage=f"ShinkaEvolve Gen {gen}/{generations}",
-                    detail=f"model={routed_model} | best={best_so_far.metrics.total_fitness:.1f} | {best_so_far.metrics.execution_time_us:.1f}us",
+                    detail=f"model={used_model_label} | best={best_so_far.metrics.total_fitness:.1f} | {best_so_far.metrics.execution_time_us:.1f}us",
                 )
 
         self.archive.sort(key=lambda c: _candidate_lex_key(c.metrics), reverse=True)
@@ -836,6 +1118,73 @@ class ShinkaEvolveEngine:
 # 3. Stage 2: OpenEvolve (Multi-Island MAP-Elites Behavioral Niche Fine-Tuner)
 # =============================================================================
 
+def _openevolve_micro_zero_alloc_any(code: str) -> str:
+    if "not any(" in code:
+        return code
+    replacements = (
+        (
+            "matched_tuple = tuple(pat for pat in indicators if pat in corpus_lc)",
+            "matched_tuple = () if not any(pat in corpus_lc for pat in indicators) else tuple(pat for pat in indicators if pat in corpus_lc)",
+        ),
+        (
+            "matched_tuple = tuple(pat for pat in indicators if pat and pat.lower() in corpus_lc)",
+            "matched_tuple = () if not any(pat and pat.lower() in corpus_lc for pat in indicators) else tuple(pat for pat in indicators if pat and pat.lower() in corpus_lc)",
+        ),
+        (
+            "matched_tuple = tuple(pat for pat in ind_key if pat and pat.lower() in corpus_lc)",
+            "matched_tuple = () if not any(pat and pat.lower() in corpus_lc for pat in ind_key) else tuple(pat for pat in ind_key if pat and pat.lower() in corpus_lc)",
+        ),
+    )
+    for target_expr, repl_expr in replacements:
+        if target_expr in code:
+            return code.replace(target_expr, repl_expr, 1)
+    if (
+        "for pat in indicators:" in code
+        and "if not any(pat and pat.lower() in corpus_lc for pat in indicators):" not in code
+        and "safe_prior" in code
+        and "safe_alpha" in code
+    ):
+        return code.replace(
+            "for pat in indicators:",
+            "if not any(pat and pat.lower() in corpus_lc for pat in indicators):\n"
+            "        wealth = safe_prior * 0.25\n"
+            "        return (), 0.0, wealth, (wealth * safe_alpha >= 1.0)\n"
+            "    for pat in indicators:",
+            1,
+        )
+    gen_res = _ast_listcomp_to_genexp(code)
+    return gen_res if gen_res is not None else code
+
+
+def _openevolve_micro_reciprocal_alpha(code: str) -> str:
+    rewritten = (
+        code.replace("(martingale_wealth >= (1.0 / alpha))", "(martingale_wealth * alpha >= 1.0)")
+        .replace("(martingale_wealth >= (1.0 / safe_alpha))", "(martingale_wealth * safe_alpha >= 1.0)")
+        .replace("(wealth >= (1.0 / safe_alpha))", "(wealth * safe_alpha >= 1.0)")
+        .replace("(safe_prior >= (1.0 / safe_alpha))", "(safe_prior * safe_alpha >= 1.0)")
+    )
+    if rewritten != code:
+        return rewritten
+    if (
+        "safe_alpha = alpha if alpha > 1e-6 else 1e-6" in code
+        and "* safe_alpha >= 1.0" in code
+        and "_inv_alpha" not in code
+    ):
+        out = code.replace(
+            "safe_alpha = alpha if alpha > 1e-6 else 1e-6",
+            "safe_alpha = alpha if alpha > 1e-6 else 1e-6\n    _inv_alpha = 1.0 / safe_alpha",
+            1,
+        )
+        out = (
+            out.replace("(safe_prior * safe_alpha >= 1.0)", "(safe_prior >= _inv_alpha)")
+            .replace("(martingale_wealth * safe_alpha >= 1.0)", "(martingale_wealth >= _inv_alpha)")
+            .replace("(wealth * safe_alpha >= 1.0)", "(wealth >= _inv_alpha)")
+        )
+        if out != code:
+            return out
+    return code
+
+
 OPENEVOLVE_MICRO_MUTATIONS: List[Tuple[str, str, Any]] = [
     (
         "openevolve_micro_hoist_empty_tuple_and_bound_constants",
@@ -847,23 +1196,12 @@ OPENEVOLVE_MICRO_MUTATIONS: List[Tuple[str, str, Any]] = [
     (
         "openevolve_micro_zero_alloc_generator_any_shortcircuit",
         "Optimized benign check with C-level any() short-circuit before tuple materialization to reduce peak memory.",
-        lambda code: (
-            code.replace(
-                "matched_tuple = tuple(pat for pat in indicators if pat in corpus_lc)",
-                "matched_tuple = () if not any(pat in corpus_lc for pat in indicators) else tuple(pat for pat in indicators if pat in corpus_lc)",
-            )
-            if "not any(pat in corpus_lc" not in code
-            else code
-        ),
+        _openevolve_micro_zero_alloc_any,
     ),
     (
         "openevolve_micro_reciprocal_alpha_multiplication",
-        "Replaced division `1.0 / alpha` with reciprocal multiplication `wealth * alpha >= 1.0` for CPU pipeline efficiency.",
-        lambda code: code.replace(
-            "(martingale_wealth >= (1.0 / alpha))", "(martingale_wealth * alpha >= 1.0)"
-        ).replace(
-            "(martingale_wealth >= (1.0 / safe_alpha))", "(martingale_wealth * safe_alpha >= 1.0)"
-        ),
+        "Applied reciprocal alpha threshold hoisting/multiplication to reduce branch arithmetic overhead.",
+        _openevolve_micro_reciprocal_alpha,
     ),
     (
         "openevolve_micro_compact_cache_bound_16",
@@ -938,18 +1276,21 @@ class OpenEvolveEngine:
     Stage 2 Fine-Tuning Engine: OpenEvolve.
     Seeds its multi-island population pool from ShinkaEvolve's top-performing programs
     and performs high-volume micro-mutations across a multi-island MAP-Elites grid
-    using a fast, lightweight local model.
+    using a fast, lightweight local model or deterministic AST/micro-mutation operators.
     """
 
     def __init__(
         self,
         fast_mutation_model: str = "qwen2.5:1.5b",
         num_islands: int = 3,
+        ollama_endpoint: str = "http://127.0.0.1:11434",
     ) -> None:
         self.fast_mutation_model = sanitize_model_tag(fast_mutation_model)
         self.num_islands = max(1, num_islands)
+        self.ollama_endpoint = ollama_endpoint
         self.islands: List[List[EvolutionCandidate]] = [[] for _ in range(self.num_islands)]
         self.map_elites = MapElitesGrid(grid_size=4)
+        self.mutation_sources: Dict[str, str] = {}
 
     def seed_from_shinka_elites(self, shinka_elites: List[EvolutionCandidate]) -> None:
         """Seeds OpenEvolve's initial island populations directly with ShinkaEvolve's top programs."""
@@ -958,16 +1299,96 @@ class OpenEvolveEngine:
             self.islands[island_idx].append(elite)
             self.map_elites.try_insert(elite)
 
+    def _try_ollama_micro_mutation(
+        self,
+        current_block: str,
+        *,
+        generation_timeout_sec: float = 15.0,
+        ollama_endpoint: Optional[str] = None,
+        kernel_info: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """
+        Attempts a bounded fast-model Ollama micro-mutation using a strict 400ms
+        health probe (`probe_ollama_models`) and configurable `generation_timeout_sec`.
+        Returns `None` immediately when Ollama is offline, the configured model is absent,
+        or the response fails AST/signature validation.
+        """
+        ep = (ollama_endpoint or self.ollama_endpoint).rstrip("/")
+        online, installed = probe_ollama_models(ep, timeout_sec=0.4)
+        if not online or not is_model_installed(self.fast_mutation_model, installed):
+            return None
+        info = kernel_info or _inspect_evolve_kernel(current_block)
+        func_name = str(info.get("func_name") or "scan_and_score_payload")
+        sig_str = str(info.get("signature_str") or f"def {func_name}(...)")
+        prompt = (
+            f"Apply a micro-optimization (reduce allocations, hoist constants, or short-circuit fast paths) "
+            f"to `{func_name}` (`{sig_str}`) while preserving exact semantics, signature, and return values.\n"
+            f"Current code:\n{current_block}\nReturn ONLY valid Python code defining `{func_name}`."
+        )
+        body = json.dumps(
+            {
+                "model": self.fast_mutation_model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"num_predict": 260, "temperature": 0.15},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{ep}/api/generate",
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        opener = build_no_proxy_opener()
+        eff_timeout = max(0.5, float(generation_timeout_sec))
+        try:
+            with opener.open(req, timeout=eff_timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    raw = (data.get("response") or "").strip()
+                    cleaned = re.sub(r"^```(?:python)?|```$", "", raw, flags=re.MULTILINE).strip()
+                    parsed_tree = ast.parse(cleaned)
+                    if any(
+                        isinstance(node, ast.FunctionDef) and node.name == func_name
+                        for node in parsed_tree.body
+                    ):
+                        return cleaned
+        except Exception:
+            pass
+        return None
+
     def run_fine_tuning(
         self,
         generations: int = 4,
         elites_dir: Optional[Path] = None,
         progress_cb: Optional[Any] = None,
         container_runner: Optional[str] = None,
+        use_ollama_llm: bool = False,
+        allow_unsandboxed: bool = False,
+        generation_timeout_sec: float = 15.0,
+        ollama_endpoint: Optional[str] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> List[EvolutionCandidate]:
         """Executes multi-island MAP-Elites micro-mutations across all islands."""
+        effective_runner = (
+            container_runner
+            if container_runner is not None
+            else os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER")
+        )
+        if use_ollama_llm:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                allow_unsandboxed=allow_unsandboxed,
+                container_runner=effective_runner,
+                operation="OpenEvolve LLM micro-mutation",
+            )
+
         for gen in range(1, generations + 1):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             for island_idx in range(self.num_islands):
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    break
                 island_pop = self.islands[island_idx]
                 if not island_pop:
                     if progress_cb is not None:
@@ -977,24 +1398,74 @@ class OpenEvolveEngine:
                         )
                     continue
                 parent = max(island_pop, key=lambda c: _candidate_lex_key(c.metrics))
+                kernel_info = _inspect_evolve_kernel(parent.evolve_block_code)
                 mut_idx = (gen + island_idx - 1) % len(OPENEVOLVE_MICRO_MUTATIONS)
                 op_name, rationale, mut_fn = OPENEVOLVE_MICRO_MUTATIONS[mut_idx]
 
                 new_block = mut_fn(parent.evolve_block_code)
+                if new_block == parent.evolve_block_code and not kernel_info["is_scan_and_score_payload"]:
+                    op_name, rationale, new_block = _apply_generic_micro_mutation(
+                        parent.evolve_block_code, gen, island_idx, kernel_info
+                    )
+
+                eff_gen_timeout = float(generation_timeout_sec)
+                if deadline_monotonic is not None:
+                    eff_gen_timeout = min(eff_gen_timeout, max(0.5, deadline_monotonic - time.monotonic()))
+
+                llm_block = (
+                    self._try_ollama_micro_mutation(
+                        parent.evolve_block_code,
+                        generation_timeout_sec=eff_gen_timeout,
+                        ollama_endpoint=ollama_endpoint,
+                        kernel_info=kernel_info,
+                    )
+                    if use_ollama_llm
+                    else None
+                )
+
+                used_llm_for_cand = False
+                if llm_block is not None:
+                    mutated_source_try = replace_evolve_block(parent.source_code, llm_block)
+                    from .llm_verifier import _analyze_ast_security
+
+                    try:
+                        dangerous, _, _, _ = _analyze_ast_security(ast.parse(mutated_source_try))
+                    except SyntaxError as exc:
+                        dangerous = [f"syntax:{exc}"]
+                    if not dangerous:
+                        new_block = llm_block
+                        op_name = f"openevolve_llm_micro_mutation_{self.fast_mutation_model}"
+                        rationale = f"Fast-model LLM micro-mutation via {self.fast_mutation_model}"
+                        used_llm_for_cand = True
+
+                if used_llm_for_cand:
+                    used_model_label = self.fast_mutation_model
+                    mut_source = "ollama_llm"
+                else:
+                    used_model_label = f"deterministic:{op_name}"
+                    mut_source = (
+                        "deterministic_micro_mutation"
+                        if kernel_info["is_scan_and_score_payload"]
+                        else "deterministic_generic_micro"
+                    )
+
                 mutated_source = replace_evolve_block(parent.source_code, new_block)
                 fp = compute_ast_structural_fingerprint(new_block)
                 cand_id = f"openevolve-isl{island_idx}-gen{gen}-{fp[:6]}"
+                self.mutation_sources[cand_id] = mut_source
 
                 metrics = evaluate_python_candidate(
                     mutated_source,
                     candidate_id=cand_id,
-                    container_runner=container_runner,
+                    untrusted_llm=used_llm_for_cand,
+                    allow_unsandboxed=allow_unsandboxed,
+                    container_runner=effective_runner,
                 )
                 cand = EvolutionCandidate(
                     candidate_id=cand_id,
                     engine_origin="OpenEvolve",
                     generation=gen,
-                    model_used=self.fast_mutation_model,
+                    model_used=used_model_label,
                     mutation_operator=op_name,
                     rationale=f"[Island {island_idx}] {rationale}",
                     source_code=mutated_source,
@@ -1017,7 +1488,7 @@ class OpenEvolveEngine:
                     best_fit = best_e.metrics.total_fitness if best_e else 0.0
                     progress_cb(
                         stage=f"OpenEvolve Isl {island_idx + 1}/{self.num_islands} Gen {gen}/{generations}",
-                        detail=f"model={self.fast_mutation_model} | niches={len(self.map_elites.cells)}/16 | best={best_fit:.1f}",
+                        detail=f"model={used_model_label} | niches={len(self.map_elites.cells)}/16 | best={best_fit:.1f}",
                     )
 
             # Island ring migration every 2 generations
@@ -1041,7 +1512,7 @@ class OpenEvolveEngine:
 def run_combined_shinka_openevolve(
     seed_python_code: str,
     arxiv_id: str = "2603.02277",
-    mode: str = "hybrid",  # "sequential" | "parallel" | "hybrid"
+    mode: str = "hybrid",  # "sequential" | "parallel" | "hybrid" | "both" | "shinka" | "openevolve"
     generations: int = 4,
     num_islands: int = 3,
     evolve_count: int = 1,
@@ -1054,6 +1525,11 @@ def run_combined_shinka_openevolve(
     verify_formal_gate: bool = True,
     run_formal_provers: bool = False,
     formal_backends: Optional[List[str]] = None,
+    strategy: Optional[Any] = None,
+    enable_rl_feedback: bool = False,
+    generation_timeout_sec: float = 15.0,
+    budget_seconds: Optional[float] = None,
+    ollama_endpoint: str = "http://127.0.0.1:11434",
 ) -> Dict[str, Any]:
     """
     Executes `evolve_count` rounds of the combined ShinkaEvolve + OpenEvolve pipeline with
@@ -1061,9 +1537,15 @@ def run_combined_shinka_openevolve(
     multi-island MAP-Elites, and bidirectional cross-pollination.
     """
     t_start = time.perf_counter()
+    t_mono_start = time.monotonic()
+    deadline_monotonic = (
+        t_mono_start + max(0.5, float(budget_seconds))
+        if budget_seconds is not None
+        else None
+    )
     rounds = max(1, int(evolve_count))
     if dynarot_decision is None:
-        router = DynaRotModelRouter()
+        router = DynaRotModelRouter(endpoint=ollama_endpoint)
         dynarot_decision = router.route(
             prompt=f"Evolve Python implementation for arXiv:{arxiv_id} with ShinkaEvolve and OpenEvolve"
         )
@@ -1099,11 +1581,19 @@ def run_combined_shinka_openevolve(
     )
     shared_elites_path.mkdir(parents=True, exist_ok=True)
 
-    mode_norm = mode.lower().strip()
+    raw_mode_norm = mode.lower().strip()
+    mode_norm = "hybrid" if raw_mode_norm == "both" else raw_mode_norm
+    if mode_norm not in ("sequential", "parallel", "hybrid", "shinka", "openevolve"):
+        mode_norm = "hybrid"
+
     par_gens = max(2, generations // 2)
     per_round_steps = 0
     if mode_norm in ("sequential", "hybrid"):
         per_round_steps += generations + (generations * num_islands)
+    elif mode_norm == "shinka":
+        per_round_steps += generations
+    elif mode_norm == "openevolve":
+        per_round_steps += generations * num_islands
     if mode_norm in ("parallel", "hybrid"):
         per_round_steps += par_gens + (par_gens * num_islands) + num_islands
     total_steps = 1 + (rounds * max(1, per_round_steps))
@@ -1152,16 +1642,50 @@ def run_combined_shinka_openevolve(
         seed_file.write_text(seed_python_code, encoding="utf-8")
         seed_candidate.file_path = str(seed_file)
 
-        shinka = ShinkaEvolveEngine(heavy_models=heavy_models)
-        openevolve = OpenEvolveEngine(fast_mutation_model=fast_model, num_islands=num_islands)
+        shinka = ShinkaEvolveEngine(heavy_models=heavy_models, ollama_endpoint=ollama_endpoint)
+        openevolve = OpenEvolveEngine(
+            fast_mutation_model=fast_model,
+            num_islands=num_islands,
+            ollama_endpoint=ollama_endpoint,
+        )
         cross_pollination_events: List[Dict[str, Any]] = []
         current_seed = seed_candidate
 
         for round_idx in range(1, rounds + 1):
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                break
             round_prefix = f"R{round_idx}/{rounds} " if rounds > 1 else ""
 
             def _round_tick(stage: str, detail: str, _pref: str = round_prefix) -> None:
                 _tick(stage=f"{_pref}{stage}", detail=detail)
+
+            if mode_norm == "shinka":
+                shinka.run_discovery(
+                    seed_candidate=current_seed,
+                    generations=generations,
+                    elites_dir=shared_elites_path,
+                    use_ollama_llm=use_ollama_llm,
+                    progress_cb=_round_tick,
+                    allow_unsandboxed=allow_unsandboxed,
+                    container_runner=effective_runner,
+                    generation_timeout_sec=generation_timeout_sec,
+                    deadline_monotonic=deadline_monotonic,
+                )
+
+            if mode_norm == "openevolve":
+                if not openevolve.map_elites.cells:
+                    openevolve.seed_from_shinka_elites([current_seed])
+                openevolve.run_fine_tuning(
+                    generations=generations,
+                    elites_dir=shared_elites_path,
+                    progress_cb=_round_tick,
+                    container_runner=effective_runner,
+                    use_ollama_llm=use_ollama_llm,
+                    allow_unsandboxed=allow_unsandboxed,
+                    generation_timeout_sec=generation_timeout_sec,
+                    ollama_endpoint=ollama_endpoint,
+                    deadline_monotonic=deadline_monotonic,
+                )
 
             if mode_norm in ("sequential", "hybrid"):
                 # Stage 1: ShinkaEvolve Structural Discovery
@@ -1173,6 +1697,8 @@ def run_combined_shinka_openevolve(
                     progress_cb=_round_tick,
                     allow_unsandboxed=allow_unsandboxed,
                     container_runner=effective_runner,
+                    generation_timeout_sec=generation_timeout_sec,
+                    deadline_monotonic=deadline_monotonic,
                 )
                 # Seed Stage 2 OpenEvolve directly with ShinkaEvolve's top-performing programs
                 top_shinka_seeds = shinka_elites[: max(2, num_islands)]
@@ -1192,6 +1718,11 @@ def run_combined_shinka_openevolve(
                     elites_dir=shared_elites_path,
                     progress_cb=_round_tick,
                     container_runner=effective_runner,
+                    use_ollama_llm=use_ollama_llm,
+                    allow_unsandboxed=allow_unsandboxed,
+                    generation_timeout_sec=generation_timeout_sec,
+                    ollama_endpoint=ollama_endpoint,
+                    deadline_monotonic=deadline_monotonic,
                 )
 
             if mode_norm in ("parallel", "hybrid"):
@@ -1211,6 +1742,8 @@ def run_combined_shinka_openevolve(
                         progress_cb=_round_tick,
                         allow_unsandboxed=allow_unsandboxed,
                         container_runner=effective_runner,
+                        generation_timeout_sec=generation_timeout_sec,
+                        deadline_monotonic=deadline_monotonic,
                     )
 
                 def _openevolve_worker() -> List[EvolutionCandidate]:
@@ -1219,6 +1752,11 @@ def run_combined_shinka_openevolve(
                         elites_dir=shared_elites_path,
                         progress_cb=_round_tick,
                         container_runner=effective_runner,
+                        use_ollama_llm=use_ollama_llm,
+                        allow_unsandboxed=allow_unsandboxed,
+                        generation_timeout_sec=generation_timeout_sec,
+                        ollama_endpoint=ollama_endpoint,
+                        deadline_monotonic=deadline_monotonic,
                     )
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -1259,6 +1797,11 @@ def run_combined_shinka_openevolve(
                             elites_dir=shared_elites_path,
                             progress_cb=_round_tick,
                             container_runner=effective_runner,
+                            use_ollama_llm=use_ollama_llm,
+                            allow_unsandboxed=allow_unsandboxed,
+                            generation_timeout_sec=generation_timeout_sec,
+                            ollama_endpoint=ollama_endpoint,
+                            deadline_monotonic=deadline_monotonic,
                         )
 
             # Carry best candidate forward to next --evolve-count round
@@ -1340,9 +1883,33 @@ def run_combined_shinka_openevolve(
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
 
-    return {
+    all_sources = {**shinka.mutation_sources, **openevolve.mutation_sources}
+    llm_count = sum(1 for v in all_sources.values() if v == "ollama_llm")
+    det_count = len(all_sources) - llm_count
+
+    rl_feedback_bundle: Optional[Dict[str, Any]] = None
+    if enable_rl_feedback:
+        from .rlvr_dapo_grpo import build_autoresearch_feedback_bundle
+
+        strat_dict: Dict[str, Any] = {}
+        if strategy is not None:
+            if isinstance(strategy, dict):
+                strat_dict = dict(strategy)
+            elif hasattr(strategy, "to_dict"):
+                strat_dict = strategy.to_dict()
+        rl_feedback_bundle = build_autoresearch_feedback_bundle(
+            code_source=champion.source_code,
+            strategy_dict=strat_dict,
+            formal_gate=formal_champion_gate,
+            world_traces=None,
+            seed=42,
+            arxiv_id=arxiv_id,
+        )
+
+    result_payload: Dict[str, Any] = {
         "arxiv_id": arxiv_id,
         "evolve_mode": mode_norm,
+        "requested_evolve_mode": raw_mode_norm,
         "evolve_count": rounds,
         "round_history": round_history,
         "evolve_block_convention_verified": True,
@@ -1367,15 +1934,32 @@ def run_combined_shinka_openevolve(
         "speedup_ratio": round(
             seed_metrics.execution_time_us / max(0.05, champion.metrics.execution_time_us), 3
         ),
+        "mutation_sources_summary": {
+            "ollama_llm_candidates": llm_count,
+            "deterministic_candidates": det_count,
+            "champion_mutation_source": all_sources.get(
+                champion.candidate_id,
+                "seed" if champion.engine_origin == "seed" else "deterministic",
+            ),
+            "shinka_sources": dict(shinka.mutation_sources),
+            "openevolve_sources": dict(openevolve.mutation_sources),
+        },
         "shinkaevolve_summary": {
             "ucb1_model_scores": shinka.ucb_router.get_ucb_table(),
             "unique_ast_structures_explored": shinka.novelty_archive.unique_structures_count,
             "novelty_rejections_saved": shinka.novelty_archive.rejected_count,
             "meta_scratchpad_stepping_stones": shinka.scratchpad.summarize_stepping_stones(top_k=5),
+            "mutation_sources": dict(shinka.mutation_sources),
         },
-        "openevolve_map_elites_summary": openevolve.map_elites.to_summary_dict(),
+        "openevolve_map_elites_summary": {
+            **openevolve.map_elites.to_summary_dict(),
+            "mutation_sources": dict(openevolve.mutation_sources),
+        },
         "cross_pollination_events": cross_pollination_events,
         "champion_candidate": champion.to_dict(),
         "top_elites": [c.to_dict() for c in sorted_all[:5]],
         "evolution_duration_ms": elapsed_ms,
     }
+    if rl_feedback_bundle is not None:
+        result_payload["rl_feedback"] = rl_feedback_bundle
+    return result_payload

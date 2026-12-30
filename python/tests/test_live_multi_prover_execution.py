@@ -87,8 +87,16 @@ def test_live_lean4_cslib_and_differential_conformance(tmp_path: Path) -> None:
         allow_unsandboxed=True,
         require_all_selected=True,
     )
+    lean4_res = rep["backends"]["lean4"]
+    if lean4_res.get("status") == "skipped_unavailable" and (
+        lean4_res.get("venue") == "wdac_blocked"
+        or bool(lean4_res.get("details", {}).get("wdac_blocked"))
+        or bool(rep.get("wdac_blocked"))
+        or "wdac" in str(lean4_res.get("output_excerpt", "")).lower()
+    ):
+        pytest.skip("Lean4/leanchecker blocked by host WDAC policy")
     assert rep["passed"] is True, rep
-    assert rep["backends"]["lean4"]["differential_conformance"]["passed"] is True
+    assert lean4_res["differential_conformance"]["passed"] is True
 
 
 @pytest.mark.skipif(not _has_backend("fstar"), reason="F* not provisioned")

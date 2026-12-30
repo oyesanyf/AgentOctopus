@@ -7,7 +7,7 @@ Every operation in the repository (arXiv search, Google LangExtract document ext
 HTML visualization, Paper-to-Python code generation, ModelFusion DynaRot hardware sizing,
 automatic Ollama model installation, combined ShinkaEvolve + OpenEvolve evolutionary search,
 4-Arm LangGraph swarm, multi-target defense coverage audit, MCP server startup, MCP tool
-catalog listing, 8-step self-test, and pytest execution) is controlled directly via flags
+catalog listing, 10-step self-test, and pytest execution) is controlled directly via flags
 on `python arixv_to_code.py`.
 """
 
@@ -27,7 +27,12 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-from .autoresearch_engine import run_autoresearch_paper_pipeline
+from .autoresearch_engine import (
+    PaperPipelineStrategy,
+    load_autoresearch_program,
+    run_autoresearch_paper_pipeline,
+    run_topic_autoresearch_pipeline,
+)
 from .code_repair import auto_repair_generated_code
 from .dream_rsi_engine import run_dream_rsi_rl_optimization
 from .rlvr_dapo_grpo import DAPOConfig
@@ -48,6 +53,7 @@ from .langextract_engine import (
     fetch_paper_by_id,
     generate_interactive_html,
     search_and_rank_articles,
+    search_and_rank_papers_and_repos,
 )
 from .lean_provisioner import DEFAULT_LEAN_TOOLCHAIN, ensure_lean_installed
 from .llm_verifier import (
@@ -64,11 +70,20 @@ from .ollama_provisioner import (
 )
 from .panel_verifier import run_model_panel_verification
 from .progress import create_progress_bar, spinner
-from .python_code_generator import synthesize_production_python_code
+from .python_code_generator import synthesize_code_from_repo, synthesize_production_python_code
+from .repo_discovery import fetch_github_repo_context, search_github_repositories
 from .sandbox_runner import ensure_exec_allowed
-from .spec_extractor import extract_paper_specification, render_traceability_markdown
+from .spec_extractor import (
+    extract_paper_specification,
+    extract_repo_specification,
+    render_traceability_markdown,
+)
 from .swarm import run_langgraph_research_swarm
-from .workspace_layout import prepare_paper_workspace, write_organized_paper_artifacts
+from .workspace_layout import (
+    prepare_paper_workspace,
+    write_organized_paper_artifacts,
+    write_topic_autoresearch_artifacts,
+)
 
 CLI_EPILOG = """
 ================================================================================
@@ -95,7 +110,7 @@ COMBINED SHINKAEVOLVE + OPENEVOLVE PAIRING MODES (--evolve / --evolves)
 ================================================================================
 EXECUTABLE CLI EXAMPLES (ALL FLAGS VIA python arixv_to_code.py)
 ================================================================================
-  # 1. Run 8-step automated end-to-end self-test suite
+  # 1. Run 10-step automated end-to-end self-test suite
   python arixv_to_code.py --test
 
   # 2. Run full Pytest suite directly via flag
@@ -135,7 +150,10 @@ EXECUTABLE CLI EXAMPLES (ALL FLAGS VIA python arixv_to_code.py)
   # 13. Run Autonomous Research Loop (--autoresearch) over upstream grounding, ranking & synthesis
   python arixv_to_code.py --autoresearch --autoresearch-iters 6 --autoresearch-budget-secs 60 --autoresearch-out ./generated/autoresearch
 
-  # 14. List all 14 registered MCP tools or start the stdio JSON-RPC MCP server
+  # 14. Run 8-ecosystem multi-prover formal verification (or pure-Rust verifier engine)
+  python arixv_to_code.py --arxiv-id 2608.15888 --verify-formal --formal-profile all --use-rust-verifier
+
+  # 15. List all 16 registered MCP tools or start the stdio JSON-RPC MCP server
   python arixv_to_code.py --list-tools
   python arixv_to_code.py --mcp
 """
@@ -402,6 +420,20 @@ def run_self_test() -> bool:
     return True
 
 
+class _ExplicitQueryAction(argparse.Action):
+    """Records when `--search` / `--query` was explicitly supplied on the CLI."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        namespace._explicit_query = True
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arixv_to_code.py",
@@ -432,6 +464,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--query",
         dest="query",
         type=str,
+        action=_ExplicitQueryAction,
         default="LLM agent sandbox escape breakout",
         help="Search query for discovering and ranking arXiv papers (default: 'LLM agent sandbox escape breakout')",
     )
@@ -442,6 +475,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Specific arXiv paper ID to fetch, ground, and synthesize into Python (e.g., 2603.02277, 2608.15888, 2503.00061)",
+    )
+    g_search.add_argument(
+        "--repo-url",
+        "--github-repo",
+        dest="repo_url",
+        type=str,
+        default=None,
+        help="GitHub repository slug/URL (e.g. 'karpathy/autoresearch' or 'https://github.com/org/repo') or local repo path to ingest and synthesize",
+    )
+    g_search.add_argument(
+        "--search-repos",
+        dest="search_repos",
+        type=str,
+        default=None,
+        help="Topic query to search GitHub repositories (live GitHub API + offline deterministic fixture fallback)",
     )
     g_search.add_argument(
         "--max-results",
@@ -751,9 +799,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_evolve.add_argument(
         "--evolve-mode",
         type=str,
-        choices=["sequential", "parallel", "hybrid"],
+        choices=["sequential", "parallel", "hybrid", "both", "shinka", "openevolve"],
         default="hybrid",
-        help="Pairing mode for ShinkaEvolve + OpenEvolve: 'sequential', 'parallel', or 'hybrid' (default: hybrid)",
+        help="Pairing mode for ShinkaEvolve + OpenEvolve: 'sequential', 'parallel', 'hybrid', 'both', 'shinka', or 'openevolve' (default: hybrid)",
     )
     g_evolve.add_argument(
         "--evolve-count",
@@ -927,9 +975,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     g_auto.add_argument(
         "--autoresearch-budget-secs",
+        "--autoresearch-budget-sec",
+        dest="autoresearch_budget_secs",
         type=float,
         default=60.0,
         help="Wall-clock budget in seconds for the autoresearch loop (default: 60.0)",
+    )
+    g_auto.add_argument(
+        "--autoresearch-program",
+        dest="autoresearch_program",
+        type=str,
+        default=None,
+        help="Optional path to custom AUTORESEARCH_PROGRAM.md guiding topic autoresearch priorities",
+    )
+    g_auto.add_argument(
+        "--unified-pipeline",
+        dest="unified_pipeline",
+        action="store_true",
+        help=(
+            "Run unified end-to-end topic/repo autoresearch pipeline chaining discovery, "
+            "synthesis, ShinkaEvolve + OpenEvolve, Dream-RSI, NextGen RL, RLVR-DAPO, and formal gates"
+        ),
     )
     g_auto.add_argument(
         "--autoresearch-llm",
@@ -1155,9 +1221,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 flush=True,
             )
 
+    explicit_query = bool(getattr(args, "_explicit_query", False))
+    offline_env = os.environ.get("ARXIV_TO_CODE_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
+
     has_post_auto_work = bool(
         args.arxiv_id
         or args.extract_doc
+        or args.repo_url
+        or args.search_repos
+        or args.unified_pipeline
+        or explicit_query
         or args.evolve
         or args.use_rl
         or args.rl_nextgen
@@ -1171,6 +1244,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         or args.langgraph
         or args.dynarot
         or args.audit
+        or args.verify_formal
+        or args.formal_papers
     )
     if args.autoresearch and not has_post_auto_work:
         print("================================================================================", flush=True)
@@ -1181,6 +1256,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
         print("================================================================================", flush=True)
+        if args.autoresearch_program:
+            load_autoresearch_program(args.autoresearch_program)
         with spinner("Running autonomous paper grounding, ranking & synthesis ratchet", enabled=show_ui):
             auto_res = run_autoresearch_paper_pipeline(
                 max_iterations=args.autoresearch_iters,
@@ -1204,6 +1281,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         has_downstream_work = bool(
             args.arxiv_id
             or args.extract_doc
+            or args.repo_url
+            or args.search_repos
+            or args.unified_pipeline
+            or explicit_query
             or args.evolve
             or args.use_rl
             or args.audit
@@ -1213,6 +1294,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             or args.verify_panel
             or args.auto_repair
             or args.langextract_llm
+            or args.verify_formal
+            or args.formal_papers
         )
         if not has_downstream_work:
             return 0
@@ -1232,10 +1315,73 @@ def main(argv: Optional[List[str]] = None) -> int:
             or args.auto_repair
             or args.langextract_llm
             or args.extract_doc
+            or args.repo_url
+            or args.search_repos
+            or args.unified_pipeline
+            or explicit_query
         )
         if not has_post_audit_work:
             return 0 if audit_res.get("success") else 1
 
+    if args.unified_pipeline:
+        topic_str = (
+            args.query
+            if explicit_query
+            else (args.search_repos or (f"arXiv:{args.arxiv_id}" if args.arxiv_id else (args.repo_url or args.query)))
+        )
+        use_unified_llm = bool(args.autoresearch_llm or args.evolve_llm or args.synth_llm or args.rl_llm)
+        if use_unified_llm:
+            try:
+                ensure_exec_allowed(
+                    untrusted_llm=True,
+                    allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                    container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                    operation="--unified-pipeline with LLM enabled",
+                )
+            except PermissionError as exc:
+                print(f"[!] {exc}", file=sys.stderr, flush=True)
+                return 2
+        print("================================================================================", flush=True)
+        print(
+            f"[UNIFIED AUTORESEARCH PIPELINE] topic={topic_str!r} | iters={args.autoresearch_iters} | "
+            f"budget={args.autoresearch_budget_secs}s | mode={args.evolve_mode}",
+            flush=True,
+        )
+        print("================================================================================", flush=True)
+        with spinner("Running unified topic autoresearch, discovery, synthesis, evolve & RL pipeline", enabled=show_ui):
+            topic_res = run_topic_autoresearch_pipeline(
+                topic=topic_str,
+                arxiv_id=args.arxiv_id,
+                repo_url=args.repo_url,
+                max_iterations=args.autoresearch_iters,
+                budget_seconds=args.autoresearch_budget_secs,
+                program_path=args.autoresearch_program,
+                evolve_generations=args.generations,
+                evolve_mode=args.evolve_mode,
+                enable_dream_rsi=True,
+                enable_nextgen_rl=True,
+                enable_rlvr_dapo=True,
+                run_provers=bool(args.verify_formal),
+                allow_network=not offline_env,
+                allow_local_repo_path=True,
+                use_llm=use_unified_llm,
+                allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                output_dir=args.autoresearch_out,
+                seed=args.autoresearch_seed,
+                num_islands=args.islands,
+            )
+        if args.output_dir:
+            write_topic_autoresearch_artifacts(args.output_dir, topic_res)
+        topic_summary = {
+            k: v
+            for k, v in topic_res.items()
+            if k not in ("synthesized_code", "evolve_result", "dream_rsi_result")
+        }
+        print(json.dumps(topic_summary, indent=2), flush=True)
+        return 0 if topic_res.get("invariants_all_satisfied") else 1
+
+    active_autoresearch_strategy: Optional[PaperPipelineStrategy] = None
     if args.autoresearch:
         print("================================================================================", flush=True)
         print(
@@ -1245,6 +1391,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
         print("================================================================================", flush=True)
+        if args.autoresearch_program:
+            load_autoresearch_program(args.autoresearch_program)
         with spinner("Running autonomous paper grounding, ranking & synthesis ratchet", enabled=show_ui):
             auto_res = run_autoresearch_paper_pipeline(
                 max_iterations=args.autoresearch_iters,
@@ -1253,20 +1401,35 @@ def main(argv: Optional[List[str]] = None) -> int:
                 out_dir=args.autoresearch_out,
                 seed=args.autoresearch_seed,
             )
+        active_autoresearch_strategy = PaperPipelineStrategy.from_dict(auto_res["best_strategy"])
         summary_out = {k: v for k, v in auto_res.items() if k != "history"}
         print(json.dumps(summary_out, indent=2), flush=True)
-        has_post_auto_work = bool(
+        print(
+            f"[AUTORESEARCH] Applied winning strategy {active_autoresearch_strategy.strategy_hash()} "
+            f"(score={auto_res.get('best_score')}) to downstream pipeline.",
+            flush=True,
+        )
+        has_downstream_after_auto = bool(
             args.arxiv_id
             or args.extract_doc
+            or args.repo_url
+            or args.search_repos
+            or explicit_query
             or args.evolve
             or args.use_rl
+            or args.rl_nextgen
+            or args.rl_handoff
+            or args.rl_skills
+            or args.export_rlvr_dapo
             or args.generate
             or args.verify_llm
             or args.verify_panel
             or args.auto_repair
             or args.langgraph
+            or args.verify_formal
+            or args.formal_papers
         )
-        if not has_post_auto_work:
+        if not has_downstream_after_auto:
             return 0 if auto_res.get("invariants_all_satisfied") else 1
 
     only_novel = not args.include_implemented
@@ -1280,6 +1443,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.formal_backends
             else None
         )
+        if args.evolve_llm:
+            try:
+                ensure_exec_allowed(
+                    untrusted_llm=True,
+                    allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                    container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                    operation="--langgraph --evolve-llm",
+                )
+            except PermissionError as exc:
+                print(f"[!] {exc}", file=sys.stderr, flush=True)
+                return 2
         with spinner("Running 4-Arm HMAC-SHA256 Signed LangGraph Research & Evolution Swarm", enabled=show_ui):
             final_state = run_langgraph_research_swarm(
                 query=args.query,
@@ -1290,6 +1464,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evolve_mode=args.evolve_mode,
                 run_formal_provers=bool(args.verify_formal),
                 formal_backends=explicit_swarm_backends,
+                generations=args.generations,
+                num_islands=args.islands,
+                evolve_count=args.evolve_count,
+                use_ollama_llm=bool(args.evolve_llm),
+                allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                repo_url=args.repo_url,
+                enable_autoresearch=bool(args.autoresearch),
+                enable_dream_rsi=True,
+                enable_nextgen_rl=True,
             )
         print(json.dumps(final_state, indent=2), flush=True)
         has_post_swarm_work = bool(
@@ -1301,11 +1484,57 @@ def main(argv: Optional[List[str]] = None) -> int:
             or args.auto_repair
             or args.langextract_llm
             or args.extract_doc
+            or args.repo_url
+            or args.search_repos
         )
         if not has_post_swarm_work:
             return 0
 
-    # Gather target paper(s) with animated console spinner
+    def _repo_context_to_ranked_item(repo_ctx: Any, rank_pos: int = 1) -> Dict[str, Any]:
+        repo_meta = repo_ctx.repo
+        summary_text = (
+            repo_ctx.readme_excerpt
+            or repo_ctx.architecture_summary
+            or repo_meta.description
+            or repo_meta.full_name
+        )
+        pseudo_paper: Dict[str, Any] = {
+            "arxiv_id": f"repo:{repo_meta.full_name}",
+            "title": f"{repo_meta.full_name}: {repo_meta.description}".strip(": "),
+            "published": "2026-01-01",
+            "published_year": 2026,
+            "url": repo_meta.html_url,
+            "pdf_url": "",
+            "authors": [repo_meta.full_name.split("/", 1)[0]],
+            "summary": summary_text,
+            "comments": "",
+            "has_code_repo": True,
+            "code_repo_url": repo_meta.html_url,
+            "source_type": "github_repo",
+            "repo_context": repo_ctx,
+        }
+        exts, _ = extract_grounded_breakouts(
+            pseudo_paper,
+            use_llm_extract=args.langextract_llm,
+            llm_model_id=args.langextract_model,
+            strategy=active_autoresearch_strategy,
+        )
+        r_info = compute_article_rank(pseudo_paper, exts, strategy=active_autoresearch_strategy)
+        pseudo_paper.update(
+            {
+                "rank_position": rank_pos,
+                "rank_score": max(float(repo_meta.relevance_score or 0.0), float(r_info["total_score"])),
+                "priority_tier": r_info["priority_tier"],
+                "is_novel_to_codebase": True,
+                "enhances_codebase": r_info["enhances_codebase"],
+                "target_crates_enhanced": r_info["target_crates_enhanced"],
+                "score_breakdown": r_info["breakdown"],
+                "extractions": exts,
+            }
+        )
+        return pseudo_paper
+
+    # Gather target paper(s) / repositories with animated console spinner
     if args.extract_doc:
         with spinner(f"Extracting local document '{args.extract_doc}' with Google LangExtract", enabled=show_ui):
             doc_text = extract_text_from_document_path(args.extract_doc)
@@ -1325,8 +1554,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 paper,
                 use_llm_extract=args.langextract_llm,
                 llm_model_id=args.langextract_model,
+                strategy=active_autoresearch_strategy,
             )
-            rank_info = compute_article_rank(paper, extractions)
+            rank_info = compute_article_rank(paper, extractions, strategy=active_autoresearch_strategy)
         if args.html_report:
             with spinner(f"Rendering Google LangExtract interactive HTML -> {args.html_report}", enabled=show_ui):
                 saved = generate_interactive_html(annotated_doc, args.html_report)
@@ -1348,6 +1578,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "extractions": extractions,
             }
         ]
+    elif args.repo_url and not args.arxiv_id:
+        with spinner(f"Fetching GitHub repository '{args.repo_url}' & grounding context", enabled=show_ui):
+            repo_ctx = fetch_github_repo_context(
+                args.repo_url,
+                allow_network=not offline_env,
+                allow_local_path=True,
+            )
+            ranked_articles = [_repo_context_to_ranked_item(repo_ctx, rank_pos=1)]
     elif args.arxiv_id:
         with spinner(f"Fetching arXiv:{args.arxiv_id} & running Google LangExtract 3-class grounding", enabled=show_ui):
             fetched_paper = fetch_paper_by_id(args.arxiv_id)
@@ -1359,8 +1597,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 paper,
                 use_llm_extract=args.langextract_llm,
                 llm_model_id=args.langextract_model,
+                strategy=active_autoresearch_strategy,
             )
-            rank_info = compute_article_rank(paper, extractions)
+            rank_info = compute_article_rank(paper, extractions, strategy=active_autoresearch_strategy)
         if args.html_report:
             with spinner(f"Rendering Google LangExtract interactive HTML -> {args.html_report}", enabled=show_ui):
                 saved = generate_interactive_html(annotated_doc, args.html_report)
@@ -1383,6 +1622,41 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "extractions": extractions,
             }
         ]
+    elif args.search_repos:
+        with spinner(
+            f"Searching GitHub repositories for '{args.search_repos}' & extracting specs",
+            enabled=show_ui,
+        ):
+            if explicit_query:
+                combined_res = search_and_rank_papers_and_repos(
+                    query=args.query,
+                    max_papers=args.max_results,
+                    max_repos=args.max_results,
+                    allow_network=not offline_env,
+                    min_score=args.min_score,
+                    only_novel_enhancements=only_novel,
+                    use_llm_extract=args.langextract_llm,
+                    llm_model_id=args.langextract_model,
+                    strategy=active_autoresearch_strategy,
+                )
+                ranked_articles = list(combined_res.get("papers") or [])
+                repo_hits = list(combined_res.get("repositories") or [])
+            else:
+                ranked_articles = []
+                repo_res = search_github_repositories(
+                    topic=args.search_repos,
+                    max_results=args.max_results,
+                    allow_network=not offline_env,
+                )
+                repo_hits = list(repo_res.get("repositories") or [])
+
+            for r_idx, r_meta in enumerate(repo_hits[: max(1, int(args.max_results))], start=len(ranked_articles) + 1):
+                r_ctx = fetch_github_repo_context(
+                    str(r_meta.get("html_url") or r_meta.get("full_name")),
+                    allow_network=not offline_env,
+                    allow_local_path=False,
+                )
+                ranked_articles.append(_repo_context_to_ranked_item(r_ctx, rank_pos=r_idx))
     else:
         with spinner(
             f"Searching arXiv for '{args.query}' & grounding spans with Google LangExtract",
@@ -1395,6 +1669,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 only_novel_enhancements=only_novel,
                 use_llm_extract=args.langextract_llm,
                 llm_model_id=args.langextract_model,
+                strategy=active_autoresearch_strategy,
             )
 
     print("\n================================================================================", flush=True)
@@ -1456,32 +1731,58 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.extract_spec_llm
                 or os.environ.get("ARXIV_TO_CODE_EXTRACT_SPEC_LLM", "").strip().lower() in ("1", "true", "yes", "on")
             )
-            with spinner(f"Extracting PaperSpecification for arXiv:{item['arxiv_id']}", enabled=show_ui):
-                paper_spec = extract_paper_specification(
-                    item,
-                    local_doc_path=args.extract_doc if args.extract_doc else None,
-                    fetch_full_text=bool(
-                        args.fetch_full_text
-                        or args.extract_doc
-                        or use_spec_llm
-                        or os.environ.get("ARXIV_TO_CODE_FETCH_FULL_TEXT", "").strip().lower() in ("1", "true", "yes", "on")
-                    ),
-                    use_llm=use_spec_llm,
-                    llm_model=args.spec_llm_model,
-                )
+            if item.get("source_type") == "github_repo" and item.get("repo_context") is not None:
+                with spinner(f"Extracting Repository Specification for {item['arxiv_id']}", enabled=show_ui):
+                    paper_spec = extract_repo_specification(
+                        item["repo_context"],
+                        topic=args.search_repos or args.query,
+                        allow_network=not offline_env,
+                        allow_local_path=True,
+                        use_llm=use_spec_llm,
+                        llm_model=args.spec_llm_model,
+                    )
+                with spinner(f"Synthesizing Python code from GitHub repo {item['arxiv_id']}", enabled=show_ui):
+                    code_bundle = synthesize_code_from_repo(
+                        item["repo_context"],
+                        topic=args.search_repos or args.query,
+                        spec=paper_spec,
+                        use_llm=use_synth_llm,
+                        allow_network=not offline_env,
+                        allow_local_path=True,
+                        strategy=active_autoresearch_strategy,
+                        llm_synth_model=args.synth_llm_model,
+                        allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                        container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                        verify_formal_provers=bool(args.verify_formal),
+                    )
+            else:
+                with spinner(f"Extracting PaperSpecification for arXiv:{item['arxiv_id']}", enabled=show_ui):
+                    paper_spec = extract_paper_specification(
+                        item,
+                        local_doc_path=args.extract_doc if args.extract_doc else None,
+                        fetch_full_text=bool(
+                            args.fetch_full_text
+                            or args.extract_doc
+                            or use_spec_llm
+                            or os.environ.get("ARXIV_TO_CODE_FETCH_FULL_TEXT", "").strip().lower() in ("1", "true", "yes", "on")
+                        ),
+                        use_llm=use_spec_llm,
+                        llm_model=args.spec_llm_model,
+                    )
 
-            with spinner(f"Synthesizing Python code from PaperSpecification for arXiv:{item['arxiv_id']}", enabled=show_ui):
-                code_bundle = synthesize_production_python_code(
-                    item,
-                    item["extractions"],
-                    output_dir=None,
-                    spec=paper_spec,
-                    use_llm_synth=use_synth_llm,
-                    llm_synth_model=args.synth_llm_model,
-                    allow_unsandboxed=bool(args.allow_unsandboxed_exec),
-                    container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
-                    verify_formal_provers=bool(args.verify_formal),
-                )
+                with spinner(f"Synthesizing Python code from PaperSpecification for arXiv:{item['arxiv_id']}", enabled=show_ui):
+                    code_bundle = synthesize_production_python_code(
+                        item,
+                        item["extractions"],
+                        output_dir=None,
+                        strategy=active_autoresearch_strategy,
+                        spec=paper_spec,
+                        use_llm_synth=use_synth_llm,
+                        llm_synth_model=args.synth_llm_model,
+                        allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                        container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
+                        verify_formal_provers=bool(args.verify_formal),
+                    )
             trace_md = render_traceability_markdown(
                 paper_spec,
                 code_bundle["production_python_code"],
@@ -1569,6 +1870,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
                     run_formal_provers=bool(args.verify_formal),
                     formal_backends=explicit_evo_backends,
+                    strategy=active_autoresearch_strategy,
                 )
                 print(
                     f"  Baseline Seed Fitness : {evo_report['baseline_seed_metrics']['total_fitness']}/100 "
@@ -1637,6 +1939,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     export_dapo_jsonl_path=args.export_rlvr_dapo,
                     dapo_config=dapo_cfg,
                     run_formal_provers=bool(args.verify_formal),
+                    strategy_dict=(
+                        active_autoresearch_strategy.to_dict()
+                        if active_autoresearch_strategy is not None
+                        else None
+                    ),
                 )
                 rl_pol = rl_report["promoted_policy"]
                 rl_pool = rl_report["replay_world_pool_summary"]
@@ -2067,6 +2374,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     dev_scorecard=dev_eval_report.get("scorecard") if dev_eval_report else None,
                     heldout_scorecard=heldout_eval_report,
                     multi_prover_report=multi_prover_report,
+                    repo_context=item.get("repo_context"),
                 )
 
             print("\n  [ORGANIZED OUTPUT ARTIFACTS]", flush=True)

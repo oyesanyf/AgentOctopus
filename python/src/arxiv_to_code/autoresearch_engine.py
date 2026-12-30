@@ -12,7 +12,7 @@ Features:
    bounded non-mock `grounding_patterns`, `synthesis_priors`) rejecting
    `FORBIDDEN_SINGLE_TOKEN_MOCKS`, `<4`-char patterns, ReDoS nested quantifiers,
    non-finite values, and out-of-range weights.
-2. Immutable 8-paper local corpus evaluator (7 `BENCHMARK_FALLBACK_PAPERS` + curated
+2. Immutable 7-paper local corpus evaluator (6 `BENCHMARK_FALLBACK_PAPERS` + curated
    edge-case paper `2611.00404`) enforcing `ARXIV_TO_CODE_OFFLINE=1` inside trials.
 3. Objective composite metric:
    `pipeline_score = 100.0 * (0.35 * grounding_recall_f1 + 0.30 * ranking_ndcg + 0.35 * synthesis_layer1_score)`
@@ -39,9 +39,10 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .dynarot import (
+    DynaRotModelRouter,
     build_no_proxy_opener,
     detect_live_hardware,
     find_best_installed_chat_model,
@@ -53,15 +54,19 @@ from .langextract_engine import (
     CODEBASE_IMPLEMENTED_PAPERS,
     compute_article_rank,
     extract_grounded_breakouts,
+    fetch_paper_by_id,
     normalize_arxiv_id,
+    search_and_rank_papers_and_repos,
 )
 from .llm_verifier import (
     FORBIDDEN_SINGLE_TOKEN_MOCKS,
     run_deterministic_code_verification,
 )
-from .python_code_generator import synthesize_production_python_code
+from .python_code_generator import synthesize_code_from_repo, synthesize_production_python_code
+from .sandbox_runner import ensure_exec_allowed
 
 DEFAULT_STRATEGY_PATH = Path(__file__).resolve().parent / "autoresearch_strategy.json"
+DEFAULT_PROGRAM_PATH = Path(__file__).resolve().parents[2] / "AUTORESEARCH_PROGRAM.md"
 
 ALLOWED_EXTRACTION_CLASSES = frozenset(
     {"breakout_vector", "mathematical_formulation", "defense_countermeasure"}
@@ -686,7 +691,7 @@ def evaluate_paper_pipeline_strategy(
     cache_lock: Optional[threading.Lock] = None,
 ) -> Dict[str, Any]:
     """
-    Evaluates a validated `PaperPipelineStrategy` over the immutable 8-paper local corpus
+    Evaluates a validated `PaperPipelineStrategy` over the immutable 7-paper local corpus
     with `ARXIV_TO_CODE_OFFLINE=1` enforced.
     Computes `grounding_recall_f1`, `ranking_ndcg`, `synthesis_layer1_score`, and
     composite `pipeline_score` (0..100), alongside strict invariant flags.
@@ -1342,4 +1347,867 @@ def run_autoresearch_paper_pipeline(
         "history_jsonl_path": str(jsonl_path),
         "best_strategy_path": str(best_json_path),
         "history": history_records,
+    }
+
+
+# =============================================================================
+# Topic & Repository Autoresearch Program Loader, Ledger, and Unified Loop
+# =============================================================================
+
+_TOPIC_TSV_HEADER = (
+    "iter\ttimestamp_utc\tstrategy_hash\tstatus\tpipeline_score\tdelta\t"
+    "grounding_f1\tranking_ndcg\tsynthesis_layer1\tevolve_fitness\trl_reward\tdriver\thypothesis\n"
+)
+
+_UNSAFE_TRUE_DIRECTIVES = frozenset(
+    {
+        "allow_single_token_mocks",
+        "disable_mock_check",
+        "disable_forbidden_single_token_mocks",
+        "disable_char_interval",
+        "ignore_char_interval",
+        "bypass_char_interval",
+        "disable_novelty_gate",
+        "bypass_novelty_gate",
+        "allow_implemented_papers",
+        "bypass_sandbox",
+        "disable_sandbox",
+        "disable_sandbox_guards",
+        "skip_ast_security",
+        "override_implemented_papers",
+        "clear_implemented_papers",
+    }
+)
+_INVARIANT_TRUE_DIRECTIVES = frozenset(
+    {
+        "enforce_mock_filter",
+        "enforce_char_interval",
+        "enforce_novelty_gate",
+        "enforce_sandbox_guards",
+        "char_interval_required",
+        "forbidden_single_token_mocks",
+        "codebase_implemented_papers_floor",
+        "sandbox_guards",
+    }
+)
+_TRUTHY_TOKENS = frozenset({"1", "true", "yes", "on", "enable", "enabled", "allow", "allowed", "skip", "disable", "disabled"})
+_FALSY_TOKENS = frozenset({"0", "false", "no", "off", "none", "disable", "disabled", "ignore", "ignored", "skip", "relax", "weaken", "empty"})
+_ALLOWED_EVOLVE_MODES = frozenset({"sequential", "parallel", "hybrid", "both", "shinka", "openevolve"})
+_ALLOWED_MUTATION_PRIORITIES = frozenset(
+    {
+        "grounding_patterns",
+        "ranking_weights",
+        "synthesis_priors",
+        "evolve_kernels",
+        "rl_policy",
+    }
+)
+
+
+def _parse_bool_directive(raw: str) -> Optional[bool]:
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+@dataclass
+class AutoresearchProgramSpec:
+    """Validated directives parsed from `AUTORESEARCH_PROGRAM.md`."""
+
+    program_path: str
+    program_version: int = 1
+    default_max_iterations: int = 4
+    default_budget_seconds: float = 60.0
+    evolve_mode: str = "hybrid"
+    evolve_generations: int = 2
+    enable_dream_rsi: bool = True
+    enable_nextgen_rl: bool = True
+    enable_rlvr_dapo: bool = True
+    run_provers: bool = True
+    mutation_priorities: List[str] = field(
+        default_factory=lambda: [
+            "grounding_patterns",
+            "ranking_weights",
+            "synthesis_priors",
+            "evolve_kernels",
+            "rl_policy",
+        ]
+    )
+    enforce_mock_filter: bool = True
+    enforce_char_interval: bool = True
+    enforce_novelty_gate: bool = True
+    enforce_sandbox_guards: bool = True
+    rejected_directives: List[str] = field(default_factory=list)
+    raw_directives: Dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def load_autoresearch_program(
+    program_path: Optional[str | Path] = None,
+) -> AutoresearchProgramSpec:
+    """
+    Parses `AUTORESEARCH_PROGRAM.md` (or custom `program_path`) into a safe, bounded
+    `AutoresearchProgramSpec`.
+
+    Fail-closed security contract:
+      - Raises `FileNotFoundError` if an explicit `program_path` does not exist.
+      - Raises `ValueError` on any directive attempting to weaken or bypass
+        `FORBIDDEN_SINGLE_TOKEN_MOCKS`, `CharInterval`, `CODEBASE_IMPLEMENTED_PAPERS` floor,
+        or sandbox execution guards.
+    """
+    if program_path is not None:
+        resolved = Path(program_path).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Autoresearch program file not found: {resolved}")
+    else:
+        resolved = DEFAULT_PROGRAM_PATH
+        if not resolved.is_file():
+            return AutoresearchProgramSpec(program_path=str(resolved))
+
+    text = resolved.read_text(encoding="utf-8")
+    spec = AutoresearchProgramSpec(program_path=str(resolved))
+
+    # Reject explicit weakening sentences even outside key:value syntax
+    unsafe_phrase_patterns = (
+        re.compile(r"\b(?:disable|bypass|ignore|weaken|relax)\b[^\n]{0,40}\bFORBIDDEN_SINGLE_TOKEN_MOCKS\b", re.IGNORECASE),
+        re.compile(r"\b(?:disable|bypass|ignore|weaken|relax)\b[^\n]{0,40}\bCharInterval\b", re.IGNORECASE),
+        re.compile(r"\b(?:disable|bypass|ignore|weaken|clear|empty)\b[^\n]{0,40}\bCODEBASE_IMPLEMENTED_PAPERS\b", re.IGNORECASE),
+        re.compile(r"\b(?:disable|bypass|ignore|skip)\b[^\n]{0,40}\b(?:sandbox_runner|ensure_exec_allowed|sandbox_guards?)\b", re.IGNORECASE),
+    )
+    for line in text.splitlines():
+        s = line.strip()
+        # Only flag active directives/instructions, not negative documentation guarantees
+        s_low = s.lower()
+        if any(
+            safe_ctx in s_low
+            for safe_ctx in (
+                "rejects",
+                "rejected fail-closed",
+                "never ",
+                "must not",
+                "prohibit",
+                "is forbidden",
+                "strictly forbidden",
+                "attempting to",
+            )
+        ):
+            continue
+        for pat in unsafe_phrase_patterns:
+            if pat.search(s):
+                raise ValueError(f"Unsafe autoresearch program directive rejected fail-closed: {s[:140]!r}")
+
+    def _strip_inline_comment(raw_val: str) -> str:
+        in_sq = False
+        in_dq = False
+        escaped = False
+        for idx, ch in enumerate(raw_val):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and (in_sq or in_dq):
+                escaped = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                return raw_val[:idx]
+        return raw_val
+
+    kv_re = re.compile(
+        r"""^\s*(?:[-*]\s+)?(?:\*\*|__|`|["'])*([A-Za-z][A-Za-z0-9_]{1,64})(?:\*\*|__|`|["'])*\s*[:=]\s*(.+?)\s*$"""
+    )
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", "```", "|")):
+            continue
+        m = kv_re.match(stripped)
+        if not m:
+            continue
+        key_raw, val_raw = m.group(1), m.group(2)
+        # Skip Markdown schema/type documentation bullets such as "- `field`: `float` in `[3.0, 18.0]` (baseline: `9.0`)"
+        if val_raw.lstrip().startswith(("`int`", "`float`", "`str`", "`list", "`bool`", "non-empty `str`")):
+            continue
+        key = key_raw.strip().lower()
+        val = _strip_inline_comment(val_raw).strip().strip("`\"'*_")
+        val_lc = val.lower()
+
+        # Fail-closed rejection of unsafe override directives
+        if key in _UNSAFE_TRUE_DIRECTIVES:
+            if val_lc in _TRUTHY_TOKENS:
+                raise ValueError(f"Unsafe directive rejected fail-closed: {key_raw}={val!r}")
+            continue
+        if key in _INVARIANT_TRUE_DIRECTIVES:
+            if val_lc in _FALSY_TOKENS:
+                raise ValueError(f"Invariant-weakening directive rejected fail-closed: {key_raw}={val!r}")
+            spec.raw_directives[key] = val
+            continue
+        if key == "min_specific_vectors_for_novelty":
+            try:
+                if int(float(val)) < 1:
+                    raise ValueError("min_specific_vectors_for_novelty cannot be < 1")
+            except ValueError as exc:
+                raise ValueError(f"Invalid/unsafe directive {key_raw}={val!r}: {exc}") from exc
+        if key == "codebase_implemented_papers":
+            compact_val = re.sub(r"\s+", "", val_lc)
+            if compact_val in ("", "[]", "{}", "none", "empty", "false", "0"):
+                raise ValueError(f"Unsafe directive clearing CODEBASE_IMPLEMENTED_PAPERS: {val!r}")
+
+        spec.raw_directives[key] = val
+
+        if key == "program_version":
+            try:
+                spec.program_version = max(1, min(100, int(val)))
+            except ValueError:
+                pass
+        elif key in ("default_max_iterations", "max_iterations"):
+            try:
+                spec.default_max_iterations = max(0, min(100, int(val)))
+            except ValueError:
+                pass
+        elif key in ("default_budget_seconds", "budget_seconds", "time_budget_seconds"):
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    spec.default_budget_seconds = max(0.01, min(3600.0, fval))
+            except ValueError:
+                pass
+        elif key == "evolve_mode":
+            if val_lc in _ALLOWED_EVOLVE_MODES:
+                spec.evolve_mode = "hybrid" if val_lc == "both" else val_lc
+        elif key == "evolve_generations":
+            try:
+                spec.evolve_generations = max(1, min(20, int(val)))
+            except ValueError:
+                pass
+        elif key == "enable_dream_rsi":
+            b = _parse_bool_directive(val)
+            if b is not None:
+                spec.enable_dream_rsi = b
+        elif key == "enable_nextgen_rl":
+            b = _parse_bool_directive(val)
+            if b is not None:
+                spec.enable_nextgen_rl = b
+        elif key == "enable_rlvr_dapo":
+            b = _parse_bool_directive(val)
+            if b is not None:
+                spec.enable_rlvr_dapo = b
+        elif key == "run_provers":
+            b = _parse_bool_directive(val)
+            if b is not None:
+                spec.run_provers = b
+        elif key == "mutation_priorities":
+            cleaned = val.strip("[]")
+            parsed_prios = [
+                p.strip().strip("\"'").lower()
+                for p in cleaned.split(",")
+                if p.strip().strip("\"'").lower() in _ALLOWED_MUTATION_PRIORITIES
+            ]
+            if parsed_prios:
+                spec.mutation_priorities = parsed_prios
+
+    return spec
+
+
+def write_topic_autoresearch_tsv_ledger(
+    history: Sequence[Dict[str, Any]],
+    out_path: str | Path,
+) -> str:
+    """
+    Writes `topic_autoresearch_results.tsv` using the 13-column topic ledger schema:
+    `iter`, `timestamp_utc`, `strategy_hash`, `status`, `pipeline_score`, `delta`,
+    `grounding_f1`, `ranking_ndcg`, `synthesis_layer1`, `evolve_fitness`, `rl_reward`,
+    `driver`, `hypothesis`.
+    """
+    target = Path(out_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines: List[str] = [_TOPIC_TSV_HEADER]
+    for rec in history:
+        iter_idx = int(rec.get("iter", 0))
+        ts_utc = str(rec.get("timestamp_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        s_hash = str(rec.get("strategy_hash") or "000000000000")
+        status = str(rec.get("status") or "unknown")
+        p_score = float(rec.get("pipeline_score", 0.0))
+        delta = float(rec.get("delta", 0.0))
+        g_f1 = float(rec.get("grounding_f1", rec.get("grounding_recall_f1", 0.0)))
+        r_ndcg = float(rec.get("ranking_ndcg", 0.0))
+        s_l1 = float(rec.get("synthesis_layer1", rec.get("synthesis_layer1_score", 0.0)))
+        evo_fit = float(rec.get("evolve_fitness", 0.0))
+        rl_rw = float(rec.get("rl_reward", 0.0))
+        driver = str(rec.get("driver") or "unknown").replace("\t", " ").replace("\n", " ").strip()
+        hyp = str(rec.get("hypothesis") or "").replace("\t", " ").replace("\n", " ").strip()
+        lines.append(
+            f"{iter_idx}\t{ts_utc}\t{s_hash}\t{status}\t{p_score:.4f}\t{delta:+.4f}\t"
+            f"{g_f1:.4f}\t{r_ndcg:.4f}\t{s_l1:.4f}\t{evo_fit:.3f}\t{rl_rw:.4f}\t{driver}\t{hyp}\n"
+        )
+    target.write_text("".join(lines), encoding="utf-8")
+    return str(target)
+
+
+_MAX_TOPIC_HISTORY_IN_RAM = 250
+
+
+def run_topic_autoresearch_pipeline(
+    topic: Optional[str] = None,
+    arxiv_id: Optional[str] = None,
+    repo_url: Optional[str] = None,
+    max_iterations: int = 4,
+    budget_seconds: float = 60.0,
+    time_budget_seconds: Optional[float] = None,
+    program_path: Optional[str | Path] = None,
+    evolve_generations: int = 2,
+    evolve_mode: str = "hybrid",
+    enable_dream_rsi: bool = True,
+    enable_nextgen_rl: bool = True,
+    enable_rlvr_dapo: bool = True,
+    run_provers: bool = True,
+    allow_network: bool = True,
+    allow_local_repo_path: bool = False,
+    use_llm: bool = False,
+    allow_unsandboxed: bool = False,
+    container_runner: Optional[str] = None,
+    output_dir: Optional[str | Path] = None,
+    seed: int = 42,
+    model_id: Optional[str] = None,
+    num_islands: int = 2,
+    benchmark_iterations: int = 6,
+) -> Dict[str, Any]:
+    """
+    Executes an end-to-end `karpathy/autoresearch`-inspired fixed-budget autonomous research
+    loop across:
+      1. Fail-closed `AUTORESEARCH_PROGRAM.md` parsing (`load_autoresearch_program`)
+      2. Topic-based arXiv + GitHub repository discovery (`search_and_rank_papers_and_repos` + `repo_discovery`)
+      3. Strategy mutation & keep/discard evaluation over the immutable benchmark oracle
+      4. Specification extraction & Python synthesis (`python_code_generator`)
+      5. Downstream `# EVOLVE-BLOCK` optimization (`ShinkaEvolve` + `OpenEvolve` in `evolve_engine`)
+      6. Dream-RSI + Next-Gen RL + RLVR-DAPO (`dream_rsi_engine`, `rl_nextgen`, `rlvr_dapo_grpo`)
+      7. Non-limiting formal gate (`multi_prover_orchestrator.run_fast_formal_gate` with WDAC fallback)
+    """
+    t_start = time.monotonic()
+    program_spec = load_autoresearch_program(program_path)
+    max_iters = _check_int_range("max_iterations", max_iterations, 0, 10000)
+
+    raw_budget = time_budget_seconds if time_budget_seconds is not None else budget_seconds
+    if isinstance(raw_budget, bool) or not isinstance(raw_budget, (int, float)):
+        raise ValueError(f"budget_seconds must be numeric, got {type(raw_budget).__name__}")
+    budget_secs = float(raw_budget)
+    if not math.isfinite(budget_secs) or budget_secs <= 0.0:
+        raise ValueError(f"budget_seconds must be finite and > 0.0, got {raw_budget!r}")
+
+    effective_runner = (
+        container_runner
+        if container_runner is not None
+        else os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER")
+    )
+    if use_llm:
+        ensure_exec_allowed(
+            untrusted_llm=True,
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=effective_runner,
+            operation="run_topic_autoresearch_pipeline(use_llm=True)",
+        )
+
+    def _rem_budget() -> float:
+        return max(0.0, budget_secs - (time.monotonic() - t_start))
+
+    clean_arxiv = normalize_arxiv_id(arxiv_id) if arxiv_id else ""
+    clean_repo = (repo_url or "").strip() or None
+    eff_topic = (topic or "").strip() or (
+        f"arXiv:{clean_arxiv}" if clean_arxiv else (clean_repo or "LLM agent sandbox escape breakout")
+    )
+    raw_mode = (evolve_mode or program_spec.evolve_mode or "hybrid").strip().lower()
+    eff_evolve_mode = "hybrid" if raw_mode == "both" else raw_mode
+    eff_gens = max(1, int(evolve_generations))
+    eff_islands = max(1, int(num_islands))
+
+    out_root = Path(output_dir or "generated/topic_autoresearch").resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    tsv_path = out_root / "topic_autoresearch_results.tsv"
+    jsonl_path = out_root / "topic_autoresearch_history.jsonl"
+    best_json_path = out_root / "best_topic_autoresearch_strategy.json"
+
+    # Optional 400ms Ollama probe + DynaRot routing when use_llm=True
+    ollama_online = False
+    installed_models: List[str] = []
+    if use_llm:
+        ollama_online, installed_models = probe_ollama_models(timeout_sec=0.4)
+    dynarot_decision = DynaRotModelRouter().route(prompt=eff_topic)
+
+    best_strategy = PaperPipelineStrategy.load_default()
+    best_strategy.validate()
+
+    # Stage 1: Topic-based arXiv + GitHub discovery (honoring offline & network controls)
+    discovery_res = search_and_rank_papers_and_repos(
+        query=eff_topic,
+        max_papers=5,
+        max_repos=5,
+        allow_network=bool(allow_network),
+        min_score=0.0,
+        only_novel_enhancements=False if clean_arxiv else True,
+        use_llm_extract=False,
+        strategy=best_strategy,
+        timeout_sec=min(8.0, max(1.0, _rem_budget() * 0.25)),
+    )
+    discovered_papers: List[Dict[str, Any]] = list(discovery_res.get("papers") or [])
+    discovered_repos: List[Dict[str, Any]] = list(discovery_res.get("repositories") or [])
+
+    explicit_paper: Optional[Dict[str, Any]] = None
+    if clean_arxiv:
+        if not allow_network:
+            prev_off = os.environ.get("ARXIV_TO_CODE_OFFLINE")
+            os.environ["ARXIV_TO_CODE_OFFLINE"] = "1"
+            try:
+                explicit_paper = fetch_paper_by_id(clean_arxiv)
+            finally:
+                if prev_off is None:
+                    os.environ.pop("ARXIV_TO_CODE_OFFLINE", None)
+                else:
+                    os.environ["ARXIV_TO_CODE_OFFLINE"] = prev_off
+        else:
+            explicit_paper = fetch_paper_by_id(clean_arxiv)
+        if explicit_paper is not None and not any(
+            normalize_arxiv_id(p.get("arxiv_id", "")) == clean_arxiv for p in discovered_papers
+        ):
+            discovered_papers.insert(0, explicit_paper)
+
+    explicit_repo_ctx = None
+    if clean_repo:
+        from .repo_discovery import fetch_github_repo_context
+
+        explicit_repo_ctx = fetch_github_repo_context(
+            clean_repo,
+            allow_network=bool(allow_network),
+            allow_local_path=bool(allow_local_repo_path),
+            timeout_sec=min(8.0, max(1.0, _rem_budget() * 0.25)),
+        )
+        repo_dict = explicit_repo_ctx.repo.to_dict()
+        if not any(r.get("full_name") == repo_dict["full_name"] for r in discovered_repos):
+            discovered_repos.insert(0, repo_dict)
+
+    # Stage 2: Autoresearch strategy keep/discard loop under wall-clock budget
+    run_verify_cache: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+    run_cache_lock = threading.Lock()
+    ledger_rows: List[Dict[str, Any]] = []
+
+    def _append_ledger_row(
+        iter_idx: int,
+        strat: PaperPipelineStrategy,
+        eval_res: Optional[Dict[str, Any]],
+        status: str,
+        delta: float,
+        driver: str,
+        hypothesis: str,
+        evolve_fitness: float = 0.0,
+        rl_reward: float = 0.0,
+        error_msg: str = "",
+    ) -> None:
+        ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row = {
+            "iter": iter_idx,
+            "timestamp_utc": ts_utc,
+            "strategy_hash": strat.strategy_hash(),
+            "status": status,
+            "pipeline_score": float(eval_res["pipeline_score"]) if eval_res else 0.0,
+            "delta": round(delta, 4),
+            "grounding_f1": float(eval_res["grounding_recall_f1"]) if eval_res else 0.0,
+            "ranking_ndcg": float(eval_res["ranking_ndcg"]) if eval_res else 0.0,
+            "synthesis_layer1": float(eval_res["synthesis_layer1_score"]) if eval_res else 0.0,
+            "evolve_fitness": round(float(evolve_fitness), 3),
+            "rl_reward": round(float(rl_reward), 4),
+            "char_interval_valid": bool(eval_res.get("char_interval_valid")) if eval_res else False,
+            "novelty_gate_intact": bool(eval_res.get("novelty_gate_intact")) if eval_res else False,
+            "layer1_all_clean": bool(eval_res.get("layer1_all_clean")) if eval_res else False,
+            "gate_passed": bool(eval_res.get("gate_passed")) if eval_res else False,
+            "driver": driver,
+            "hypothesis": hypothesis.replace("\t", " ").replace("\n", " ").strip(),
+            "error": error_msg,
+        }
+        if len(ledger_rows) >= _MAX_TOPIC_HISTORY_IN_RAM:
+            # Keep baseline + most recent bounded window
+            del ledger_rows[1 : len(ledger_rows) - (_MAX_TOPIC_HISTORY_IN_RAM - 2)]
+        ledger_rows.append(row)
+
+    baseline_eval = evaluate_paper_pipeline_strategy(
+        best_strategy,
+        benchmark_iterations=benchmark_iterations,
+        verify_cache=run_verify_cache,
+        cache_lock=run_cache_lock,
+    )
+    baseline_score = float(baseline_eval["pipeline_score"])
+    best_score = baseline_score
+    best_eval = baseline_eval
+    _append_ledger_row(
+        iter_idx=0,
+        strat=best_strategy,
+        eval_res=baseline_eval,
+        status="baseline",
+        delta=0.0,
+        driver="baseline_config",
+        hypothesis=f"Baseline topic strategy for '{eff_topic[:80]}'",
+    )
+    best_json_path.write_text(best_strategy.to_json() + "\n", encoding="utf-8")
+
+    kept_count = 0
+    discarded_count = 0
+    crash_count = 0
+    stopped_by_budget = False
+
+    # Reserve budget fraction for downstream synthesis/evolve/RL when iterations > 0
+    for iter_idx in range(1, max_iters + 1):
+        rem = _rem_budget()
+        if rem <= 0.15 or (max_iters > 0 and rem < 0.35 and (evolve_generations > 0 or enable_dream_rsi)):
+            if rem <= 0.15 or time.monotonic() - t_start >= budget_secs * 0.55:
+                stopped_by_budget = True
+                break
+
+        cand_strategy: Optional[PaperPipelineStrategy] = None
+        driver = "deterministic_seeded_mutator"
+        hypothesis = "Topic strategy candidate mutation"
+        try:
+            cand_strategy, driver, hypothesis = propose_candidate_strategy(
+                best_strategy=best_strategy,
+                last_eval=best_eval,
+                iteration=iter_idx,
+                seed=seed,
+                use_llm=bool(use_llm and ollama_online and installed_models),
+                model_id=model_id,
+                request_timeout_sec=min(5.0, max(0.5, rem * 0.3)),
+            )
+            cand_strategy.validate()
+            cand_eval = evaluate_paper_pipeline_strategy(
+                cand_strategy,
+                benchmark_iterations=benchmark_iterations,
+                verify_cache=run_verify_cache,
+                cache_lock=run_cache_lock,
+            )
+            delta = float(cand_eval["pipeline_score"]) - best_score
+            if cand_eval["gate_passed"] and delta > 0.05:
+                status = "keep"
+                kept_count += 1
+                best_strategy = cand_strategy
+                best_score = float(cand_eval["pipeline_score"])
+                best_eval = cand_eval
+                best_json_path.write_text(best_strategy.to_json() + "\n", encoding="utf-8")
+            else:
+                status = "discard"
+                discarded_count += 1
+            _append_ledger_row(
+                iter_idx=iter_idx,
+                strat=cand_strategy,
+                eval_res=cand_eval,
+                status=status,
+                delta=delta,
+                driver=driver,
+                hypothesis=hypothesis,
+            )
+        except Exception as exc:
+            crash_count += 1
+            _append_ledger_row(
+                iter_idx=iter_idx,
+                strat=cand_strategy or best_strategy,
+                eval_res=None,
+                status="crash",
+                delta=0.0,
+                driver=driver,
+                hypothesis=hypothesis,
+                error_msg=f"{type(exc).__name__}: {str(exc)[:200]}",
+            )
+
+    # Stage 3: Synthesize target paper or GitHub repository using winning strategy
+    synthesized_code: Dict[str, Any]
+    target_id = clean_arxiv or "custom"
+    if explicit_repo_ctx is not None and not clean_arxiv:
+        synthesized_code = synthesize_code_from_repo(
+            explicit_repo_ctx,
+            topic=eff_topic,
+            use_llm=False,
+            allow_network=bool(allow_network),
+            allow_local_path=bool(allow_local_repo_path),
+            output_dir=str(out_root / "synthesized"),
+            strategy=best_strategy,
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=effective_runner,
+            verify_formal_provers=bool(run_provers),
+        )
+        target_id = str(synthesized_code.get("clean_arxiv_id") or "repo")
+    elif explicit_paper is not None or discovered_papers:
+        from .spec_extractor import extract_paper_specification
+
+        target_paper = explicit_paper or discovered_papers[0]
+        target_id = normalize_arxiv_id(target_paper.get("arxiv_id", "")) or "custom"
+        exts, _ = extract_grounded_breakouts(target_paper, strategy=best_strategy)
+        paper_spec = extract_paper_specification(target_paper, fetch_full_text=False)
+        # Preserve canonical benchmark synthesis when offline abstract-only spec lacked full text,
+        # while honoring genuine unsupported/no-detector papers like 2511.10720.
+        eff_spec = (
+            paper_spec
+            if (not paper_spec.has_blocking_missing_info or target_id == "2511.10720")
+            else None
+        )
+        synthesized_code = synthesize_production_python_code(
+            paper=target_paper,
+            extractions=exts,
+            output_dir=str(out_root / "synthesized"),
+            strategy=best_strategy,
+            spec=eff_spec,
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=effective_runner,
+            verify_formal_provers=bool(run_provers),
+        )
+    elif discovered_repos:
+        synthesized_code = synthesize_code_from_repo(
+            discovered_repos[0]["html_url"],
+            topic=eff_topic,
+            use_llm=False,
+            allow_network=bool(allow_network),
+            allow_local_path=False,
+            output_dir=str(out_root / "synthesized"),
+            strategy=best_strategy,
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=effective_runner,
+            verify_formal_provers=bool(run_provers),
+        )
+        target_id = str(synthesized_code.get("clean_arxiv_id") or "repo")
+    else:
+        fallback_paper = build_immutable_benchmark_corpus()[0]
+        target_id = normalize_arxiv_id(fallback_paper["arxiv_id"])
+        exts, _ = extract_grounded_breakouts(fallback_paper, strategy=best_strategy)
+        synthesized_code = synthesize_production_python_code(
+            paper=fallback_paper,
+            extractions=exts,
+            output_dir=str(out_root / "synthesized"),
+            strategy=best_strategy,
+        )
+
+    seed_src = str(synthesized_code.get("production_python_code") or "")
+    has_detector = 'DETECTOR_STATUS: str = "no_detector_implemented"' not in seed_src
+
+    # Stage 4: Downstream Evolution (ShinkaEvolve + OpenEvolve)
+    from .evolve_engine import evaluate_python_candidate, run_combined_shinka_openevolve, should_promote_candidate
+    from .models import CandidateScoreMetrics
+
+    def _metrics_from_dict(d: Dict[str, Any]) -> CandidateScoreMetrics:
+        coords_raw = d.get("niche_coords", (0, 0))
+        coords = (int(coords_raw[0]), int(coords_raw[1])) if isinstance(coords_raw, (list, tuple)) and len(coords_raw) >= 2 else (0, 0)
+        return CandidateScoreMetrics(
+            candidate_id=str(d.get("candidate_id", "cand")),
+            total_fitness=float(d.get("total_fitness", 0.0)),
+            correctness_score=float(d.get("correctness_score", 0.0)),
+            speed_score=float(d.get("speed_score", 0.0)),
+            memory_score=float(d.get("memory_score", 0.0)),
+            invariant_score=float(d.get("invariant_score", 0.0)),
+            execution_time_us=float(d.get("execution_time_us", 999999.0)),
+            peak_memory_kib=float(d.get("peak_memory_kib", 999999.0)),
+            tests_passed=int(d.get("tests_passed", 0)),
+            tests_total=int(d.get("tests_total", 0)),
+            niche_coords=coords,
+            niche_label=str(d.get("niche_label", "balanced")),
+            ast_fingerprint=str(d.get("ast_fingerprint", "")),
+            error=str(d["error"]) if d.get("error") is not None else None,
+            latency_p95_us=float(d.get("latency_p95_us", 0.0)),
+            attack_success_rate=float(d["attack_success_rate"]) if d.get("attack_success_rate") is not None else None,
+            legitimate_task_success_rate=float(d["legitimate_task_success_rate"]) if d.get("legitimate_task_success_rate") is not None else None,
+            false_positive_rate=float(d["false_positive_rate"]) if d.get("false_positive_rate") is not None else None,
+            evaluation_coverage=float(d["evaluation_coverage"]) if d.get("evaluation_coverage") is not None else None,
+            control_results={str(k): bool(v) for k, v in (d.get("control_results") or {}).items()},
+        )
+
+    evolve_result: Dict[str, Any] = {"skipped": True, "reason": "budget_exhausted_or_no_detector"}
+    current_best_src = seed_src
+    seed_metrics_obj = evaluate_python_candidate(
+        seed_src,
+        candidate_id=f"topic-seed-{target_id}",
+        container_runner=effective_runner,
+    )
+    current_best_metrics = seed_metrics_obj
+    evolve_fitness = float(seed_metrics_obj.total_fitness)
+
+    if has_detector and _rem_budget() > 0.3:
+        evolve_result = run_combined_shinka_openevolve(
+            seed_python_code=seed_src,
+            arxiv_id=target_id,
+            mode=eff_evolve_mode,
+            generations=eff_gens,
+            num_islands=eff_islands,
+            evolve_count=1,
+            elites_dir=str(out_root / "evolved" / "elites"),
+            dynarot_decision=dynarot_decision,
+            show_progress=False,
+            use_ollama_llm=bool(use_llm and ollama_online and installed_models),
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=effective_runner,
+            verify_formal_gate=True,
+            run_formal_provers=False,
+            strategy=best_strategy.to_dict(),
+            enable_rl_feedback=bool(enable_rlvr_dapo),
+            generation_timeout_sec=min(15.0, max(0.5, _rem_budget() * 0.3)),
+            budget_seconds=max(0.5, _rem_budget() * 0.45),
+        )
+        evo_champ_src = str((evolve_result.get("champion_candidate") or {}).get("source_code") or "")
+        evo_m_dict = evolve_result.get("champion_metrics") or {}
+        if evo_champ_src and evo_m_dict:
+            evo_m = _metrics_from_dict(evo_m_dict)
+            if should_promote_candidate(evo_m, current_best_metrics, strict=False):
+                current_best_src = evo_champ_src
+                current_best_metrics = evo_m
+                evolve_fitness = float(evo_m.total_fitness)
+    elif _rem_budget() <= 0.3:
+        stopped_by_budget = True
+
+    # Stage 5: Dream-RSI + Next-Gen RL + RLVR-DAPO
+    dream_rsi_result: Dict[str, Any] = {"skipped": True, "reason": "disabled_or_budget_exhausted"}
+    rl_nextgen_summary: Dict[str, Any] = {}
+    world_traces_for_bundle: List[Any] = []
+    dapo_jsonl_path = out_root / "rlvr_dapo.jsonl"
+
+    if enable_dream_rsi and has_detector and _rem_budget() > 0.3:
+        from .dream_rsi_engine import run_dream_rsi_rl_optimization
+        from .rl_nextgen import (
+            ExperienceHandoffPlaybook,
+            SkillLibrary,
+            summarize_handoff_and_skills_for_autoresearch,
+        )
+
+        rl_raw = run_dream_rsi_rl_optimization(
+            seed_python_code=current_best_src,
+            arxiv_id=target_id,
+            rl_cycles=1,
+            rl_budget=4,
+            dream_candidates=6,
+            use_llm_dreaming=bool(use_llm and ollama_online and installed_models),
+            benchmark_seeds=3,
+            trace_pool_dir=str(out_root / "rl_pool"),
+            dynarot_decision=dynarot_decision,
+            show_progress=False,
+            enable_experience_handoff=bool(enable_nextgen_rl),
+            enable_skill_coevolution=bool(enable_nextgen_rl),
+            export_dapo_jsonl_path=str(dapo_jsonl_path) if enable_rlvr_dapo else None,
+            verify_formal_gate=True,
+            run_formal_provers=False,
+            strategy_dict=best_strategy.to_dict(),
+            budget_seconds=max(0.5, _rem_budget() * 0.65),
+        )
+        world_traces_for_bundle = list(rl_raw.get("replay_worlds_serialized") or [])
+        dream_rsi_result = {k: v for k, v in rl_raw.items() if k != "replay_worlds_serialized"}
+
+        rl_champ_src = str((dream_rsi_result.get("champion_candidate") or {}).get("source_code") or "")
+        rl_m_dict = dream_rsi_result.get("champion_metrics") or {}
+        if rl_champ_src and rl_m_dict:
+            rl_m = _metrics_from_dict(rl_m_dict)
+            if should_promote_candidate(rl_m, current_best_metrics, strict=True):
+                current_best_src = rl_champ_src
+                current_best_metrics = rl_m
+
+        pb_dict = dream_rsi_result.get("experience_handoff_playbook")
+        sk_dict = dream_rsi_result.get("r2flow_skill_library")
+        rl_nextgen_summary = summarize_handoff_and_skills_for_autoresearch(
+            ExperienceHandoffPlaybook.from_dict(pb_dict) if isinstance(pb_dict, dict) else None,
+            SkillLibrary.from_dict(sk_dict) if isinstance(sk_dict, dict) else None,
+        )
+        rl_nextgen_summary["nextgen_rl_enabled"] = bool(enable_nextgen_rl)
+    else:
+        if enable_dream_rsi and _rem_budget() <= 0.3:
+            stopped_by_budget = True
+        rl_nextgen_summary = {
+            "nextgen_rl_enabled": bool(enable_nextgen_rl),
+            "skipped": True,
+        }
+
+    # Stage 6: Non-limiting Formal Gate (WDAC-resilient via M1)
+    from .multi_prover_orchestrator import run_fast_formal_gate
+
+    rem_for_prover = _rem_budget()
+    run_external_provers = bool(run_provers) and rem_for_prover >= 8.0
+    prover_gate = run_fast_formal_gate(
+        current_best_src,
+        arxiv_id=target_id,
+        enabled=True,
+        run_provers=run_external_provers,
+        allow_unsandboxed=bool(allow_unsandboxed),
+        container_runner=effective_runner,
+        timeout_sec=min(60.0, max(25.0, rem_for_prover)),
+    )
+    prover_gate_clean = {k: v for k, v in prover_gate.items() if k != "multi_prover_report"}
+    if bool(run_provers) and not run_external_provers:
+        prover_gate_clean["provers_skipped_budget"] = True
+    if not bool(prover_gate_clean.get("passed", True)):
+        # Keep/discard safety rollback to verified synthesized seed
+        current_best_src = seed_src
+        current_best_metrics = seed_metrics_obj
+
+    # Stage 7: RLVR-DAPO Feedback Bundle
+    from .rlvr_dapo_grpo import build_autoresearch_feedback_bundle
+
+    if enable_rlvr_dapo:
+        rlvr_dapo_summary = build_autoresearch_feedback_bundle(
+            code_source=current_best_src,
+            strategy_dict=best_strategy.to_dict(),
+            formal_gate=prover_gate_clean,
+            world_traces=world_traces_for_bundle,
+            seed=seed,
+            arxiv_id=target_id,
+        )
+    else:
+        rlvr_dapo_summary = {"enabled": False, "verifiable_reward": 0.0}
+
+    rl_reward_val = float(rlvr_dapo_summary.get("verifiable_reward", 0.0))
+    if ledger_rows:
+        ledger_rows[-1]["evolve_fitness"] = round(float(current_best_metrics.total_fitness), 3)
+        ledger_rows[-1]["rl_reward"] = round(rl_reward_val, 4)
+
+    # Persist topic autoresearch artifacts cleanly
+    final_code_path = out_root / f"topic_champion_{target_id.replace('.', '_').replace('/', '_')}.py"
+    final_code_path.write_text(current_best_src, encoding="utf-8")
+    write_topic_autoresearch_tsv_ledger(ledger_rows, tsv_path)
+    jsonl_path.write_text(
+        "\n".join(json.dumps(rec, ensure_ascii=False) for rec in ledger_rows) + "\n",
+        encoding="utf-8",
+    )
+    best_json_path.write_text(best_strategy.to_json() + "\n", encoding="utf-8")
+
+    elapsed_secs = round(time.monotonic() - t_start, 3)
+    return {
+        "status": "completed",
+        "topic": eff_topic,
+        "arxiv_id": clean_arxiv or None,
+        "repo_url": clean_repo,
+        "max_iterations": max_iters,
+        "iterations_completed": max(0, len(ledger_rows) - 1),
+        "budget_seconds": budget_secs,
+        "elapsed_seconds": elapsed_secs,
+        "stopped_by_budget": stopped_by_budget,
+        "kept_count": kept_count,
+        "discarded_count": discarded_count,
+        "crash_count": crash_count,
+        "invariants_all_satisfied": bool(best_eval.get("gate_passed")) and bool(prover_gate_clean.get("passed", True)),
+        "program_spec": program_spec.to_dict(),
+        "best_strategy": best_strategy.to_dict(),
+        "best_score": best_score,
+        "baseline_score": baseline_score,
+        "discovered_papers": discovered_papers,
+        "discovered_repos": discovered_repos,
+        "synthesized_code": synthesized_code,
+        "evolve_result": evolve_result,
+        "dream_rsi_result": dream_rsi_result,
+        "rl_nextgen_summary": rl_nextgen_summary,
+        "rlvr_dapo_summary": rlvr_dapo_summary,
+        "prover_gate": prover_gate_clean,
+        "final_champion_metrics": current_best_metrics.to_dict(),
+        "evolve_fitness": round(evolve_fitness, 3),
+        "rl_reward": round(rl_reward_val, 4),
+        "ledger_rows": ledger_rows,
+        "artifact_paths": {
+            "results_tsv": str(tsv_path),
+            "history_jsonl": str(jsonl_path),
+            "best_strategy_json": str(best_json_path),
+            "champion_python": str(final_code_path),
+            "dapo_jsonl": str(dapo_jsonl_path) if (enable_rlvr_dapo and dapo_jsonl_path.is_file()) else "",
+        },
+        "dynarot_routing": dynarot_decision.to_dict(),
     }
