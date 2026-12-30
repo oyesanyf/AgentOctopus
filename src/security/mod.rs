@@ -60,6 +60,7 @@ pub mod research_arms;
 pub mod rl_defense;
 pub mod safeagents_client;
 pub mod scope_gatekeeper;
+pub mod shirudo_shield;
 pub mod windows_sandbox;
 
 pub use atif_scan::{
@@ -253,6 +254,21 @@ pub use scope_gatekeeper::{
     contains_kernel_breakout_flag, evaluate_bridge_request, prefix_len_to_mask,
     prefix_len_to_mask_v6, ScopeActionRequest, ScopeActionRequestV6, ScopeBridgeRequest,
     ScopeBridgeResponse, ScopeDenialReason, ScopePolicy, ScopePolicyV6,
+};
+pub use shirudo_shield::{
+    build_bee_bundle, builtin_starter_upatch_specs, classify_health, decode_and_verify_upatch,
+    detect_os_attestation_backend, detect_os_enforcement_tier, encode_and_sign_upatch,
+    generate_spdx_sbom, global_shirudo_shield, parse_beefile, pcr_extend, verify_attestation_quote,
+    AppliedUpatchHandle, AttestationBackendKind, AttestationExpectation, AttestationQuote,
+    AttestationQuoteBody, AttestationVerifyError, BeeBundle, BeefileManifest, CrossOsUpatchBackend,
+    EnforcementTier, HostSelectorProfile, HybridSignature, IntegrityCounters,
+    IntegrityCountersSnapshot, KeyringError, MeasurementEvent, MeasurementEventKind,
+    OperatorKeypair, OperatorPublicKey, OtlpKeepaliveRecord, RuntimeObservationEvent,
+    RuntimeShieldDecision, SealedOperatorKeyring, ShieldHealthStatus, ShieldMeasurementLog,
+    ShirudoShieldCoordinator, ShirudoStatusReport, SignedUnloadToken, SignedUpatch,
+    SignedUpatchTree, TamperCounters, TamperCountersSnapshot, TargetSelector, TreeSyncReport,
+    UpatchBinaryHeader, UpatchFormatError, UpatchIdentity, UpatchPayload, UpatchPolicyLabels,
+    UpatchRuntimeBackend, UpatchSpec, UpatchTreeEntry, UpatchTreeOp, UpatchUnloadDescriptor,
 };
 pub use spider_physics::{OrbWebContainmentEngine, OrbWebEvaluationResult, SilkRegime};
 #[cfg(windows)]

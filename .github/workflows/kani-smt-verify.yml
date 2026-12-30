@@ -64,7 +64,10 @@ jobs:
             --harness verify_restricted_ipv4_ssrf_completeness \
             --harness verify_restricted_ipv6_ssrf_completeness \
             --harness verify_cbf_evaluate_step_safety \
-            --harness verify_policy_guard_cap_invariants
+            --harness verify_policy_guard_cap_invariants \
+            --harness verify_upatch_header_parse_no_overflow \
+            --harness verify_upatch_section_bounds_fail_closed \
+            --harness verify_selector_fail_closed
 
   z3-policy-audit:
     name: Offline Defensive Z3 SMT Policy Audit (${{ matrix.os }})

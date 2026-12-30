@@ -4,6 +4,7 @@ import AgentOctopusFormal.AdaptiveWatchDefense
 import AgentOctopusFormal.RecursiveSelfDefense
 import AgentOctopusFormal.AeneasContainment
 import AgentOctopusFormal.NoBreakInNoBreakOutSignals
+import AgentOctopusFormal.ShirudoUpatch
 
 -- M4 Master Theorems & Cross-Ring Halting
 #print axioms AgentOctopusFormal.no_breakout
@@ -157,3 +158,12 @@ import AgentOctopusFormal.NoBreakInNoBreakOutSignals
 -- CAGE Ed25519 JWKS Evidence-Anchored Seals & Refusals-are-Evidence
 #print axioms AgentOctopusFormal.unanchored_or_mismatched_seal_always_rejected
 #print axioms AgentOctopusFormal.refusals_are_evidence_fail_closed
+
+-- Cross-OS Shirudo Live-Micropatch Shield (ShirudoUpatch)
+#print axioms AgentOctopusFormal.ShirudoUpatch.unsigned_or_revoked_upatch_never_loads
+#print axioms AgentOctopusFormal.ShirudoUpatch.foreign_unload_preserves_loaded_set
+#print axioms AgentOctopusFormal.ShirudoUpatch.tamper_counter_monotonic_load
+#print axioms AgentOctopusFormal.ShirudoUpatch.tamper_counter_monotonic_unload
+#print axioms AgentOctopusFormal.ShirudoUpatch.positive_tamper_latches_tampered
+#print axioms AgentOctopusFormal.ShirudoUpatch.accepted_load_advances_pcr
+#print axioms AgentOctopusFormal.ShirudoUpatch.accepted_unload_advances_pcr

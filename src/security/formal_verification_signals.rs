@@ -32,7 +32,7 @@ use subtle::ConstantTimeEq;
 
 /// Canonical pinned uppercase 64-hex SHA-256 digest of `formal/proof_manifest.json`.
 pub const PROOF_MANIFEST_JSON_SHA256: &str =
-    "82BB60FE10E4E711A7D9A499468A62BDC96C13F2E6959021579E84BAE22D9F67";
+    "BDEC627EC7207C4B14693FBC4C1FAFBE4C4428FD547FE12F969F95C0ED45BE71";
 
 /// Maximum allowed byte size for any individual proof or STRIDE artifact (2 MiB).
 pub const MAX_PROOF_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -47,8 +47,8 @@ pub const MIN_PROVER_TIMEOUT_SECS: u64 = 5;
 pub const MAX_PROVER_TIMEOUT_SECS: u64 = 180;
 
 /// Exact compiled-in pinned `(relative_path, kind, sha256_uppercase_64hex)` table
-/// for all 36 finalized proof, mathlib_ext, STRIDE, & Rattle/AnTT baseline artifacts.
-pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
+/// for all 37 finalized proof, mathlib_ext, STRIDE, & Rattle/AnTT baseline artifacts.
+pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 37] = [
     (
         "formal/rust_kernel/src/lib.rs",
         "rust_kernel",
@@ -62,7 +62,7 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/AgentOctopusFormal.lean",
         "lean4",
-        "90DADBAD8F4D6A989A280CC3B786233D7E0826533C052642360BE400E603D5A5",
+        "424D980F149DF775DDAD37A27E8C976EAA49C35ADC34809E95DE9C761A908A72",
     ),
     (
         "formal/AgentOctopusFormal/AbiboPhysicsGateway.lean",
@@ -82,7 +82,7 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
     (
         "formal/AgentOctopusFormal/AxiomAudit.lean",
         "lean4",
-        "77951164F455963CDDEB96B278D0CDFD7D9863900877374DB4F8D111D8E420F8",
+        "DED12D3E04374D110F81A3393E46DEDEEC24AF1083B3C56245C56A851560A813",
     ),
     (
         "formal/AgentOctopusFormal/CageNoDirectBind.lean",
@@ -163,6 +163,11 @@ pub const PINNED_PROOF_ARTIFACTS: [(&str, &str, &str); 36] = [
         "formal/AgentOctopusFormal/RtAspAndCredentialMasking.lean",
         "lean4",
         "6F9B2E16E2DDE0326E5EBE57F5AB4193E0930CE1D87D489C39F36AFA94EC642A",
+    ),
+    (
+        "formal/AgentOctopusFormal/ShirudoUpatch.lean",
+        "lean4",
+        "3F00070A9D35A2D35C997635CCDF5AF2D493F403DC8CB2B4394D0457D245054E",
     ),
     (
         "formal/AgentOctopusFormal/WasmTier1Sandbox.lean",
