@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
 import pytest
-from hypothesis import given, settings, strategies as st
 
 from arxiv_to_code.formal_papers_verifier import verify_generated_code_with_formal_papers
 from arxiv_to_code.langextract_engine import extract_grounded_breakouts, fetch_paper_by_id
 from arxiv_to_code.lean_provisioner import build_lean_process_env, get_lean_versions
 from arxiv_to_code.python_code_generator import synthesize_production_python_code
+
+pytest.importorskip("hypothesis")
+from hypothesis import given, settings, strategies as st  # noqa: E402
 
 UNIVERSE_RES = ("r0", "r1", "r2", "r3")
 UNIVERSE_ACT = ("a0", "a1", "a2", "a3")
@@ -69,6 +71,11 @@ def test_differential_lean_python_delegation_and_nonce_conformance(tmp_path: Pat
         lean_spec_dir=spec_dir,
         run_lean_build=True,
     )
+    if rep.get("wdac_blocked"):
+        assert rep["status"] == "skipped_unverified"
+        assert rep["passed"] is False
+        assert rep["lean_kernel_verified"] is False
+        pytest.skip("Lean 4 / leanchecker blocked by host WDAC policy")
     assert rep["passed"] is True, rep
     assert rep["status"] == "verified"
     assert rep["lean_kernel_verified"] is True

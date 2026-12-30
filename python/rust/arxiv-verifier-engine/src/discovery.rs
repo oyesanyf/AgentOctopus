@@ -21,6 +21,31 @@ pub const DOCKER_IMAGE_RUST_LEAN: &str = "arxiv-to-code-verifiers:rust-lean";
 pub const DEFAULT_PROVER_TIMEOUT_SEC: u64 = 300;
 pub const DEFAULT_PROBE_TIMEOUT_SEC: u64 = 20;
 pub const DOCKER_INFO_PROBE_TIMEOUT_SEC: u64 = 35;
+pub const WDAC_BLOCKED_EXIT_CODE_SIGNED: i32 = -1058471934; // 0xC0E90002 (3236495362u32)
+pub const WDAC_BLOCKED_EXIT_CODE_U32: u32 = 3236495362;
+pub const WDAC_BLOCKED_WINERROR: i32 = 4551;
+
+pub fn is_wdac_blocked_returncode(rc: i32) -> bool {
+    rc == WDAC_BLOCKED_EXIT_CODE_SIGNED || (rc as u32) == WDAC_BLOCKED_EXIT_CODE_U32
+}
+
+pub fn is_wdac_blocked_os_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(WDAC_BLOCKED_WINERROR)
+}
+
+pub fn is_wdac_blocked_spawn_or_output(rc: i32, output: &str) -> bool {
+    if is_wdac_blocked_returncode(rc) {
+        return true;
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.contains("[winerror=4551]")
+        || lower.contains("os error 4551")
+        || lower.contains("winerror 4551")
+        || lower.contains("0xc0e90002")
+        || lower.contains("application control policy")
+        || lower.contains("device guard")
+        || lower.contains("wdac policy block")
+}
 
 static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -254,7 +279,16 @@ where
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (-1, String::new(), format!("spawn error: {e}"), false),
+        Err(e) => {
+            let msg = if is_wdac_blocked_os_error(&e) {
+                format!(
+                    "spawn error [winerror=4551] WDAC policy block (0xC0E90002 / WinError 4551): {e}"
+                )
+            } else {
+                format!("spawn error: {e}")
+            };
+            return (-1, String::new(), msg, false);
+        }
     };
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
@@ -436,17 +470,46 @@ pub fn detect_all_verifiers() -> VerifierEnvironment {
     let lean_avail = if let Some(bin) = lean_cand {
         let (rc, out, err) =
             run_probe_capture(&bin, &["--version"], &[], DEFAULT_PROBE_TIMEOUT_SEC);
-        BackendAvailability {
-            backend: Backend::Lean4,
-            available: rc == 0,
-            venue: if rc == 0 { "native" } else { "missing" }.to_string(),
-            executable: if rc == 0 {
-                Some(bin.display().to_string())
-            } else {
-                None
-            },
-            z3_executable: None,
-            version: first_non_empty_line(&format!("{out}\n{err}")),
+        let combined = format!("{out}\n{err}");
+        let mut wdac_blocked = is_wdac_blocked_spawn_or_output(rc, &combined);
+        if !wdac_blocked && rc == 0 {
+            if let Some(parent) = bin.parent() {
+                let lake_cand = parent.join(format!("lake{suffix}"));
+                if lake_cand.is_file() {
+                    let (l_rc, l_out, l_err) = run_probe_capture(
+                        &lake_cand,
+                        &["--version"],
+                        &[],
+                        DEFAULT_PROBE_TIMEOUT_SEC,
+                    );
+                    if is_wdac_blocked_spawn_or_output(l_rc, &format!("{l_out}\n{l_err}")) {
+                        wdac_blocked = true;
+                    }
+                }
+            }
+        }
+        if wdac_blocked {
+            BackendAvailability {
+                backend: Backend::Lean4,
+                available: false,
+                venue: "wdac_blocked".to_string(),
+                executable: None,
+                z3_executable: None,
+                version: "WDAC policy block (0xC0E90002 / WinError 4551)".to_string(),
+            }
+        } else {
+            BackendAvailability {
+                backend: Backend::Lean4,
+                available: rc == 0,
+                venue: if rc == 0 { "native" } else { "missing" }.to_string(),
+                executable: if rc == 0 {
+                    Some(bin.display().to_string())
+                } else {
+                    None
+                },
+                z3_executable: None,
+                version: first_non_empty_line(&combined),
+            }
         }
     } else {
         BackendAvailability {
@@ -829,4 +892,33 @@ pub fn run_in_verifier_container(
         }
     }
     (rc, out, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wdac_blocked_detection_helpers() {
+        assert!(is_wdac_blocked_returncode(-1058471934));
+        assert!(is_wdac_blocked_returncode(3236495362u32 as i32));
+        assert!(!is_wdac_blocked_returncode(0));
+        assert!(!is_wdac_blocked_returncode(1));
+        assert!(!is_wdac_blocked_returncode(-1));
+
+        let err_4551 = std::io::Error::from_raw_os_error(4551);
+        assert!(is_wdac_blocked_os_error(&err_4551));
+        let err_other = std::io::Error::from_raw_os_error(2);
+        assert!(!is_wdac_blocked_os_error(&err_other));
+
+        assert!(is_wdac_blocked_spawn_or_output(
+            -1,
+            "spawn error [winerror=4551] WDAC policy block (0xC0E90002 / WinError 4551)"
+        ));
+        assert!(is_wdac_blocked_spawn_or_output(
+            -1058471934,
+            "Application Control policy blocked this file"
+        ));
+        assert!(!is_wdac_blocked_spawn_or_output(1, "type mismatch"));
+    }
 }

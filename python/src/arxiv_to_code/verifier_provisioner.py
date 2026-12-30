@@ -17,10 +17,10 @@ Covers all 8 verification ecosystems without ever modifying Windows Registry key
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -128,8 +128,17 @@ CSLIB_TAG: str = "v4.36.0"
 SCILEAN_REPO_URL: str = "https://github.com/lecopivo/SciLean.git"
 SCILEAN_TAG: str = "v4.20.1"
 
-_CREATE_NO_WINDOW: int = 0x08000000 if platform.system() == "Windows" else 0
+_CREATE_NO_WINDOW: int = 0x08000000 if sys.platform == "win32" else 0
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _platform_system() -> str:
+    """Returns canonical OS name via `sys.platform` (avoids Python 3.12 WMI calls)."""
+    if sys.platform == "win32":
+        return "Windows"
+    if sys.platform == "darwin":
+        return "Darwin"
+    return "Linux"
 
 
 def is_verifier_autoprovision_disabled() -> bool:
@@ -357,7 +366,7 @@ def probe_docker_verifier_images(use_cache: bool = True) -> Dict[str, Any]:
 def detect_z3(cache_dir: Optional[Path] = None) -> Optional[str]:
     """Locates a standalone `z3` CLI executable across user cache and PATH."""
     resolved_cache = get_verifier_cache_dir(cache_dir)
-    ext = ".exe" if platform.system() == "Windows" else ""
+    ext = ".exe" if sys.platform == "win32" else ""
     for sub in ("z3", "verus", "fstar"):
         found = _find_binary_in_tree(resolved_cache / sub, (f"z3{ext}", "z3", f"z3-4.12.1{ext}"))
         if found is not None:
@@ -374,7 +383,7 @@ def provision_z3(cache_dir: Optional[Path] = None) -> Optional[str]:
         return existing
     if is_verifier_autoprovision_disabled():
         return None
-    sys_name = platform.system()
+    sys_name = _platform_system()
     if sys_name == "Windows":
         z_url = Z3_WIN_URL
     elif sys_name == "Linux":
@@ -399,7 +408,7 @@ def provision_z3(cache_dir: Optional[Path] = None) -> Optional[str]:
 def detect_dafny(cache_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Detects Dafny CLI (`dafny verify` + `dafny translate py`/`rs`) and its Z3 solver binary."""
     resolved_cache = get_verifier_cache_dir(cache_dir)
-    ext = ".exe" if platform.system() == "Windows" else ""
+    ext = ".exe" if sys.platform == "win32" else ""
     z3_exe = detect_z3(resolved_cache)
     candidates: List[Tuple[str, Optional[str]]] = [
         ("user_cache", str(resolved_cache / "dotnet-tools" / f"dafny{ext}")),
@@ -487,7 +496,7 @@ def detect_verus(cache_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Detects Verus (`verus`) + `VERUS_Z3_PATH` across user cache and PATH."""
     resolved_cache = get_verifier_cache_dir(cache_dir)
     verus_cache = resolved_cache / "verus"
-    ext = ".exe" if platform.system() == "Windows" else ""
+    ext = ".exe" if sys.platform == "win32" else ""
     cached_bin = _find_binary_in_tree(verus_cache, (f"verus{ext}", "verus"))
     z3_cached = _find_binary_in_tree(verus_cache, (f"z3{ext}", "z3"))
     candidates: List[Tuple[str, Optional[str]]] = []
@@ -541,14 +550,20 @@ def detect_lean_ecosystem(
     fp_root = resolve_formal_papers_root()
     cslib_dir = resolved_cache / "lean_pkgs" / "cslib"
     scilean_dir = resolved_cache / "lean_pkgs" / "scilean"
-    scilean_native = platform.system() != "Windows" and (scilean_dir / "lakefile.lean").is_file()
+    scilean_native = sys.platform != "win32" and (scilean_dir / "lakefile.lean").is_file()
     scilean_docker = bool(d_info.get("images", {}).get("rust_lean"))
+    wdac_blocked = bool(lean_info.get("wdac_blocked", False))
+    wdac_blocked_tools = list(lean_info.get("wdac_blocked_tools", []))
+    installed_ok = bool(lean_info.get("installed")) and not wdac_blocked
+    versions = lean_info.get("versions") or {}
     return {
-        "available": bool(lean_info.get("installed")),
-        "venue": "native" if lean_info.get("installed") else "missing",
+        "available": installed_ok,
+        "wdac_blocked": wdac_blocked,
+        "wdac_blocked_tools": wdac_blocked_tools,
+        "venue": "wdac_blocked" if wdac_blocked else ("native" if installed_ok else "missing"),
         "executable": lean_info.get("binaries", {}).get("lean"),
         "lake_executable": lean_info.get("binaries", {}).get("lake"),
-        "version": lean_info.get("lean_version") or "",
+        "version": lean_info.get("lean_version") or versions.get("lean", ""),
         "libraries": {
             "paperlib": fp_root is not None,
             "cslib_local": (cslib_dir / "lakefile.toml").is_file() or (cslib_dir / "lakefile.lean").is_file(),
@@ -629,7 +644,7 @@ def detect_kani(docker_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Detects Kani (`kani` / `cargo-kani`) natively on Linux/macOS or via Docker on Windows."""
     cargo_bin = Path.home() / ".cargo" / "bin"
     kani_bin = shutil.which("kani") or (str(cargo_bin / "kani") if (cargo_bin / "kani").is_file() else None)
-    if kani_bin and platform.system() != "Windows":
+    if kani_bin and sys.platform != "win32":
         rc, out = _run_probe([kani_bin, "--version"])
         if rc == 0:
             return {
@@ -781,7 +796,7 @@ def provision_fstar(cache_dir: Optional[Path] = None) -> Dict[str, Any]:
         cur["provision_action"] = "already_installed" if cur["available"] else "autoprovision_disabled"
         return cur
 
-    sys_name = platform.system()
+    sys_name = _platform_system()
     if sys_name == "Windows":
         url, suffix = FSTAR_WIN_URL, ".zip"
     elif sys_name == "Linux":
@@ -820,7 +835,7 @@ def provision_verus(cache_dir: Optional[Path] = None) -> Dict[str, Any]:
         cur["provision_action"] = "already_installed" if cur["available"] else "autoprovision_disabled"
         return cur
 
-    sys_name = platform.system()
+    sys_name = _platform_system()
     if sys_name == "Windows":
         v_url, z_url = VERUS_WIN_URL, Z3_WIN_URL
     elif sys_name == "Linux":
@@ -975,7 +990,7 @@ def provision_verifiers(
         need_rust_lean = any(
             (b == "kani" and not detect_kani()["available"])
             or (b == "aeneas" and not detect_aeneas()["available"])
-            or (b == "lean4" and platform.system() == "Windows" and install_scilean)
+            or (b == "lean4" and sys.platform == "win32" and install_scilean)
             for b in selected
         )
         if need_rust_lean:

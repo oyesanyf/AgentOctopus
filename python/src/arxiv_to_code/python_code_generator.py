@@ -23,6 +23,7 @@ import ast
 import io
 import json
 import keyword
+import os
 import re
 import secrets
 import tokenize
@@ -3461,3 +3462,150 @@ def synthesize_production_python_code(
 
 # Backwards-compatible alias
 synthesize_production_code = synthesize_production_python_code
+
+
+def synthesize_code_from_repo(
+    repo_url_or_slug: Any,
+    topic: str = "",
+    spec: Optional[PaperSpecification] = None,
+    *,
+    use_llm: bool = False,
+    allow_network: bool = True,
+    allow_local_path: bool = False,
+    output_dir: Optional[str] = None,
+    strategy: Optional["PaperPipelineStrategy"] = None,
+    llm_synth_model: Optional[str] = None,
+    llm_synth_endpoint: Optional[str] = None,
+    max_llm_synth_attempts: int = 2,
+    allow_unsandboxed: bool = False,
+    container_runner: Optional[str] = None,
+    llm_synth_router: Optional[Any] = None,
+    llm_synth_caller: Optional[Callable[[str, str, str, float], Tuple[Optional[Dict[str, Any]], str]]] = None,
+    verify_formal_provers: bool = False,
+) -> Dict[str, Any]:
+    """
+    Synthesizes a verified, `# EVOLVE-BLOCK` Python module directly from a GitHub
+    repository slug/URL, local repository (`allow_local_path=True`), or `GitHubRepoContext`.
+
+    Returns the exact `synthesize_production_python_code` schema augmented with
+    `source_type="github_repo"` and `repo_context`.
+    When `use_llm=True`, probes local Ollama via `ollama_provisioner.probe_ollama_models(..., timeout_sec=0.4)`
+    and routes via `DynaRotModelRouter`, falling back deterministically when offline.
+    """
+    from .dynarot import DynaRotModelRouter, is_model_installed, is_synthesis_chat_model, sanitize_model_tag
+    from .langextract_engine import extract_grounded_breakouts
+    from .ollama_provisioner import probe_ollama_models
+    from .repo_discovery import GitHubRepoContext, fetch_github_repo_context
+    from .spec_extractor import _is_offline, _normalize_ollama_endpoint, extract_repo_specification
+
+    if isinstance(repo_url_or_slug, GitHubRepoContext):
+        repo_ctx = repo_url_or_slug
+    else:
+        repo_ctx = fetch_github_repo_context(
+            str(repo_url_or_slug),
+            allow_network=allow_network,
+            allow_local_path=allow_local_path,
+        )
+
+    use_llm_spec = False
+    use_llm_codegen = False
+    resolved_model = llm_synth_model
+    llm_fallback_note = ""
+
+    if use_llm:
+        if llm_synth_caller is not None:
+            use_llm_codegen = True
+        elif not _is_offline():
+            eff_ep = _normalize_ollama_endpoint(
+                llm_synth_endpoint
+                or os.environ.get("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:11434")
+            )
+            if eff_ep is not None:
+                online, installed = probe_ollama_models(endpoint=eff_ep, timeout_sec=0.4)
+                if online and installed:
+                    use_llm_spec = True
+                    if resolved_model and str(resolved_model).strip():
+                        resolved_model = sanitize_model_tag(str(resolved_model).strip())
+                        use_llm_codegen = True
+                    else:
+                        eff_router = (
+                            llm_synth_router
+                            if llm_synth_router is not None
+                            else DynaRotModelRouter(endpoint=eff_ep, probe_timeout_sec=0.4)
+                        )
+                        decision = eff_router.route(
+                            prompt=f"Synthesize verified Python module from GitHub repo {repo_ctx.repo.full_name} ({topic})."
+                        )
+                        for cand in (
+                            decision.calibrated_installed_model,
+                            decision.primary_model,
+                            decision.openevolve_fast_mutation_model,
+                            *installed,
+                        ):
+                            if cand and is_model_installed(cand, installed) and is_synthesis_chat_model(cand):
+                                resolved_model = sanitize_model_tag(cand)
+                                use_llm_codegen = True
+                                break
+                        if not use_llm_codegen:
+                            llm_fallback_note = "no_installed_chat_model_deterministic_fallback"
+                else:
+                    llm_fallback_note = "ollama_offline_deterministic_fallback"
+            else:
+                llm_fallback_note = "ollama_invalid_endpoint_deterministic_fallback"
+        else:
+            llm_fallback_note = "offline_mode_deterministic_fallback"
+
+    resolved_spec = (
+        spec
+        if spec is not None
+        else extract_repo_specification(
+            repo_ctx,
+            topic=topic,
+            allow_network=allow_network,
+            allow_local_path=allow_local_path,
+            use_llm=use_llm_spec,
+            llm_endpoint=llm_synth_endpoint,
+            llm_model=resolved_model,
+            llm_router=llm_synth_router,
+        )
+    )
+
+    summary_text = (
+        repo_ctx.readme_excerpt
+        or repo_ctx.architecture_summary
+        or repo_ctx.repo.description
+        or resolved_spec.summary
+    )
+    synthetic_paper: Dict[str, Any] = {
+        "arxiv_id": resolved_spec.arxiv_id,
+        "title": resolved_spec.title,
+        "authors": list(resolved_spec.authors),
+        "summary": summary_text,
+        "has_code_repo": True,
+        "code_repo_url": repo_ctx.repo.html_url,
+        "published_year": 2026,
+    }
+    extractions, _ = extract_grounded_breakouts(synthetic_paper, strategy=strategy)
+
+    bundle = synthesize_production_python_code(
+        paper=synthetic_paper,
+        extractions=extractions,
+        output_dir=output_dir,
+        strategy=strategy,
+        spec=resolved_spec,
+        use_llm_synth=use_llm_codegen,
+        llm_synth_model=resolved_model,
+        llm_synth_endpoint=llm_synth_endpoint,
+        max_llm_synth_attempts=max_llm_synth_attempts,
+        allow_unsandboxed=allow_unsandboxed,
+        container_runner=container_runner,
+        llm_synth_router=llm_synth_router,
+        llm_synth_caller=llm_synth_caller,
+        verify_formal_provers=verify_formal_provers,
+    )
+    if llm_fallback_note and isinstance(bundle.get("llm_synthesis"), dict):
+        bundle["llm_synthesis"]["enabled"] = True
+        bundle["llm_synthesis"]["status"] = llm_fallback_note
+    bundle["source_type"] = "github_repo"
+    bundle["repo_context"] = repo_ctx.to_dict()
+    return bundle

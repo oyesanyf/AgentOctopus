@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -92,3 +92,9 @@ jobs:
 
       - name: Run full ArXiv-to-Code pytest suite
         run: python python/arixv_to_code.py --pytest
+
+      - name: Run Pure-Rust Multi-Prover Verification Engine Tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --manifest-path python/rust/arxiv-verifier-engine/Cargo.toml
+          cargo build --release --manifest-path python/rust/arxiv-verifier-engine/Cargo.toml

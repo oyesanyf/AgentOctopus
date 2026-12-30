@@ -1,6 +1,6 @@
 # ArXiv-to-Code CLI Reference Manual (`arixv_to_code.py`)
 
-The **ArXiv-to-Code All-in-One CLI** (`python arixv_to_code.py`) provides single-script flag access to every capability in the repository: arXiv search (`--search` / `--searct` / `--seach` / `--query`), Google LangExtract 3-class character-span grounding (`--extract-doc`, `--html-report`), Paper-to-Python code synthesis (`--generate`, `--output-dir`), ModelFusion DynaRot hardware sizing & provisioning (`--dynarot` / `--sys-info`, `--install-models`), combined `ShinkaEvolve` + `OpenEvolve` optimization (`--evolves` / `---evolves` / `--evolve` / `--evoves`, `--evolve-mode`), multi-target defense auditing (`--audit`), 4-Arm HMAC-SHA256 signed LangGraph swarm (`--langgraph` / `--swarm`), status reporting (`--status`), Universal MCP Server (`--mcp`, `--list-tools`), and test suites (`--test`, `--pytest`).
+The **ArXiv-to-Code All-in-One CLI** (`python arixv_to_code.py`) provides single-script flag access to every capability in the repository: arXiv search (`--search` / `--searct` / `--seach` / `--query`), Google LangExtract 3-class character-span grounding (`--extract-doc`, `--html-report`), full-text chunked spec extraction & verified LLM algorithm synthesis (`--fetch-full-text`, `--extract-spec-llm`, `--synth-llm`), ModelFusion DynaRot hardware sizing & provisioning (`--dynarot` / `--sys-info`, `--install-models`), combined `ShinkaEvolve` + `OpenEvolve` optimization (`--evolves` / `---evolves` / `--evolve` / `--evoves`), Dream-RSI & Next-Gen RL/DAPO (`--rl`, `--rl-nextgen`, `--export-rlvr-dapo`), local autonomous paper ratchet (`--autoresearch`), 8-ecosystem multi-prover formal verification & pure-Rust engine (`--verify-formal`, `--use-rust-verifier`, `--formal-papers`), 4-Arm HMAC-SHA256 signed swarm (`--langgraph` / `--swarm`), status reporting (`--status`), Universal 16-Tool MCP Server (`--mcp`, `--list-tools`), and test suites (`--test`, `--pytest`).
 
 ---
 
@@ -9,51 +9,72 @@ The **ArXiv-to-Code All-in-One CLI** (`python arixv_to_code.py`) provides single
 | Flag / Alias | Type | Default | Description |
 |:---|:---:|:---:|:---|
 | `--search`, `--searct`, `--seach`, `--query` | `str` | `"LLM agent sandbox escape breakout"` | Search query for discovering and ranking arXiv papers. |
-| `--arxiv-id`, `--id` | `str` | `None` | Specific arXiv paper ID to fetch, ground, and synthesize into Python (e.g., `2608.15888`, `2603.02277`, `2609.00005`). |
+| `--arxiv-id`, `--id` | `str` | `None` | Specific arXiv paper ID to fetch, ground, and synthesize into Python (e.g., `2608.15888`, `2603.02277`, `2503.00061`). |
 | `--max-results` | `int` | `3` | Maximum number of ranked novel arXiv papers to return. |
 | `--min-score` | `float` | `0.0` | Minimum composite rank score (`0.0–100.0`) threshold. |
 | `--include-implemented` | `flag` | `False` | Disable strict novelty filtering and include papers listed in `CODEBASE_IMPLEMENTED_PAPERS`. |
 | `--extract-doc`, `--extract` | `str` | `None` | Path to a local document (`.pdf`, `.txt`, `.md`, `.tex`) to extract with Google LangExtract and synthesize into Python code. |
 | `--html-report` | `str` | `None` | Output path for self-contained Google LangExtract interactive HTML visualization (`langextract.visualize()`). |
-| `--langextract-llm` | `flag` | `False` | Invoke Google's real `langextract.extract()` LLM-backed 3-class grounding (via local Ollama or `GEMINI_API_KEY`) merged with deterministic character-interval grounding. |
+| `--langextract-llm` | `flag` | `False` | Invoke Google's `langextract.extract()` LLM-backed 3-class grounding (via local Ollama or `GEMINI_API_KEY`) merged with deterministic character-interval grounding. |
 | `--langextract-model` | `str` | `None` | Optional model ID for `langextract.extract()` (e.g., `qwen2.5:7b` for local Ollama or `gemini-2.5-flash` for Gemini). |
-| `--evolve-llm` | `flag` | `False` | Enable live local Ollama LLM structural synthesis calls during `ShinkaEvolve` discovery. |
-| `--no-progress` | `flag` | `False` | Disable `tqdm` percentage progress bars and animated console spinners for quiet scripted piping. |
+| `--fetch-full-text` | `flag` | `False` | Download and cache full arXiv LaTeX/PDF source prior to `PaperSpecification` extraction (also via `ARXIV_TO_CODE_FETCH_FULL_TEXT=1`). |
+| `--extract-spec-llm` | `flag` | `False` | Opt-in chunked structured-JSON `PaperSpecification` extraction via local Ollama (falls back deterministically when offline/unavailable). |
+| `--spec-llm-model` | `str` | `None` | Optional explicit Ollama model tag for `--extract-spec-llm` (defaults to `DynaRotModelRouter` selection). |
 | `--generate` | `flag` | `False` | Synthesize runnable production Python module with `# EVOLVE-BLOCK` markers (enabled automatically on `--search`/`--arxiv-id`/`--extract-doc`). |
 | `--synth-llm` | `flag` | `False` | Opt-in verified spec-driven LLM algorithm synthesis via local Ollama for arbitrary implementable papers (also via `ARXIV_TO_CODE_SYNTH_LLM=1`). Requires `ARXIV_TO_CODE_CONTAINER_RUNNER` or `--allow-unsandboxed-exec`. |
 | `--synth-llm-model` | `str` | `None` | Optional explicit Ollama model tag for `--synth-llm` (defaults to `DynaRotModelRouter` selection). |
-| `--output-dir` | `str` | `"generated"` | Organized root output directory (`INDEX.md`, `MANIFEST.json`, and per-paper folders with `src/`, `eval/`, `evolved/`, `langextract_report.html`, `extraction_results.jsonl`, `metadata.json`, `README.md`). |
+| `--output-dir` | `str` | `"generated"` | Organized root output directory (`INDEX.md`, `MANIFEST.json`, and per-paper folders with `src/`, `eval/`, `evolved/`, `rl/`, `langextract_report.html`, `extraction_results.jsonl`, `metadata.json`, `README.md`). |
 | `--audit`, `--audit-defense` | `flag` | `False` | Run multi-target defense & invariant coverage audit across Python runtime, OshoosiClaw, KillSwitch, and AgentOctopus. |
 | `--verify-llm`, `--llm-verify`, `--verify`, `--verify-code` | `flag` | `False` | Verify generated (and evolved) Python code via Layer 1 Deterministic AST/Security/Unit-Test Gate + Layer 2 Local Open-Weight LLM-as-a-Judge (Ollama via DynaRot) and save `verification_report.json`. |
-| `--verify-model` | `str` | `None` | Optional model tag for `--verify-llm` (e.g., `glm-4.7-flash`, `glm4:9b`, `qwen2.5:7b`, `deepseek-r1:7b`, or `gemini-2.5-flash`). |
+| `--verify-model` | `str` | `None` | Optional model tag for `--verify-llm` (e.g., `glm-4.7-flash`, `glm4:9b`, `qwen2.5:7b`, `deepseek-r1:7b`). |
 | `--verify-panel`, `--panel`, `--fusion-verify` | `flag` | `False` | Run **ModelFusion Panel-of-Models** verification (GLM + Qwen + DeepSeek + Gemma in memory-safe VRAM batches) followed by minority-preserving Judge Analysis + Layer-1 deterministic gate. |
-| `--panel-size` | `int` | `auto` | Number of panelists for `--verify-panel` (auto-derived via `derive_fusion_model_count()` from live free RAM/VRAM: `2–7`). |
+| `--panel-size` | `int` | `auto` | Number of panelists for `--verify-panel` (auto-derived via `derive_fusion_model_count()` from live free RAM/VRAM). |
 | `--panel-models` | `str` | `None` | Explicit comma-separated Ollama panelist list (e.g., `glm-4.7-flash,qwen2.5:7b,deepseek-r1:7b`). |
-| `--panel-mode` | `str` | `"multi-model"` | ModelFusion panel mode: `multi-model` (distinct families + persona variations) or `multi-sample` (diverse temperatures/personas of top model). |
+| `--panel-mode` | `str` | `"multi-model"` | ModelFusion panel mode: `multi-model` or `multi-sample`. |
+| `--auto-repair`, `--repair`, `--fix-code`, `--auto-fix` | `flag` | `False` | Enable iterative Auto-Repair retry loop (verify -> feed Ruff/mypy/fuzz/pytest/panel failures to local Ollama + deterministic AST patcher -> patch -> re-verify). |
+| `--max-repairs` | `int` | `3` | Maximum auto-repair retry attempts when `--auto-repair` is enabled. |
+| `--formal-papers` | `flag` | `False` | Run `google-deepmind/formal-papers` grounding, 42-period-repo routing, companion Lean 4 spec synthesis with 1-to-1 AST coupling, and kernel verification sequentially. |
+| `--formal-papers-dir` | `str` | `None` | Optional path to local `google-deepmind/formal-papers` checkout/submodule. |
+| `--formal-papers-period-dir` | `str` | `None` | Optional path to local `formal-papers-<period>` checkout for existing paper checks. |
+| `--verify-formal` | `flag` | `False` | Run 8-ecosystem multi-prover formal verification & differential oracles (Lean 4, Rocq+MathComp, Isabelle/HOL+AFP, F*+Low*, Dafny, Verus, Kani, Charon+Aeneas->Lean 4). |
+| `--formal-profile` | `str` | `"fast"` | Formal verification profile for `--verify-formal` (`fast` = `lean4 + dafny`, `standard`, `all`, `exhaustive`). |
+| `--formal-backends` | `str` | `None` | Explicit comma-separated formal backends (`lean4,rocq,isabelle,fstar,dafny,verus,kani,aeneas`). |
+| `--require-all-verifiers` | `flag` | `False` | Fail closed if any selected formal verifier backend is unavailable/skipped. |
+| `--use-rust-verifier`, `--rust-verifier` | `flag` | `False` | Delegate `--verify-formal` execution to the compiled pure-Rust `arxiv-verifier-engine` binary. |
+| `--formal-jobs` | `int` | `4` | Parallel worker count for `--verify-formal` across formal ecosystems (Docker concurrency bounded to 2). |
+| `--rust-source` | `str` | `None` | Optional path to a real Rust source file (e.g., `verified_core.rs`) to verify directly with Verus, Kani, and Charon+Aeneas. |
 | `--dynarot`, `--sys-info` | `flag` | `False` | Probe live free RAM, free GPU VRAM, and free disk headroom, compute 4-objective Pareto front & QuorumRAG-calibrated GLM/Qwen/Gemma provision plan. |
-| `--model-family` | `str` | `"auto"` | Preferred open-weight Ollama model family calibrated to available RAM/VRAM/disk (`auto`, `glm` [`glm-4.7-flash`/`glm4:9b`], `qwen`, `gemma`). |
-| `--install-models`, `--provision`, `--install-ollama` | `flag` | `False` | Auto-install Ollama (if missing, zero registry PATH mutation), start `ollama serve` detached, dynamically select resource-fitted complementary panel models (e.g., `glm4:9b` + `deepseek-r1:7b` on 8 GB VRAM / 12+ GB RAM hosts), and stream `/api/pull` with live `tqdm` byte progress bars. |
-| `--auto-provision` | `flag` | `Auto` | Automatically installs Ollama (if missing), starts `ollama serve` detached, and pulls properly resource-sized models whenever `--verify-panel`, `--verify-llm`, `--langextract-llm`, or `--evolve-llm` is invoked interactively (skipped automatically inside `pytest`/CI). |
-| `--no-auto-provision` | `flag` | `False` | Opt out of automatic Ollama installation & on-demand model pulling during LLM verification/extraction. |
-| `--evolves`, `--evolve`, `--evoves` *(also `---evolves`)* | `flag` | `False` | Activate the combined **ShinkaEvolve + OpenEvolve** evolutionary optimization pipeline on the synthesized Python code. |
+| `--install-models`, `--provision`, `--install-ollama` | `flag` | `False` | Auto-install Ollama (if missing, zero registry PATH mutation), start `ollama serve` detached, and stream resource-fitted panel models via `/api/pull`. |
+| `--install-lean`, `--provision-lean` | `flag` | `False` | Non-interactively provision Lean 4 via `elan` into `~/.elan` without modifying Windows Registry or persistent user/system PATH. |
+| `--lean-toolchain` | `str` | `leanprover/lean4:v4.36.0` | Lean toolchain version for `--install-lean`. |
+| `--verifier-status` | `flag` | `False` | Probe and print availability, versions, libraries, and venues across all 8 formal verifiers. |
+| `--provision-verifiers` | `flag` | `False` | Non-interactively provision all 8 formal verification ecosystems (local caches + hardened Docker images, zero persistent PATH mutation). |
+| `--auto-provision` / `--no-auto-provision` | `flag` | `Auto` | Force or disable automatic Ollama installation & on-demand model pulling during LLM verification/extraction. |
+| `--model-family` | `str` | `"auto"` | Preferred open-weight Ollama model family (`auto`, `glm`, `qwen`, `gemma`). |
+| `--evolves`, `--evolve`, `--evoves` *(also `---evolves`)* | `flag` | `False` | Activate combined **ShinkaEvolve + OpenEvolve** evolutionary optimization on synthesized Python code. |
 | `--evolve-mode` | `str` | `"hybrid"` | Pairing mode for `ShinkaEvolve` + `OpenEvolve`: `sequential`, `parallel`, or `hybrid`. |
-| `--evolve-count` | `int` | `1` | Number of full evolutionary cycles/rounds to execute `OpenEvolve` + `ShinkaEvolve` (carrying forward champions & MAP-Elites grid across every round). |
-| `--generations` | `int` | `4` | Number of evolutionary generations per stage inside each round. |
-| `--islands` | `int` | `3` | Number of `OpenEvolve` MAP-Elites islands for behavioral niche exploration. |
-| `--elites-dir` | `str` | `None` | Shared filesystem directory for cross-pollinated elites between `ShinkaEvolve` and `OpenEvolve`. |
-| `--rl`, `--dream-rsi`, `--use-rl`, `--rl-evolve` | `flag` | `False` | Activate **Dream-RSI Reinforcement Learning** (`arXiv:2609.14858`): builds online `DiscoveryTree` rollouts over real code evaluations, converts them into frozen zero-cost Replay Worlds (`trace_pool.jsonl`), dreams candidate meta-exploration policies offline, promotes the winner, and verifies empirical superiority with 5-baseline 95% Student-$t$ CIs. |
-| `--rl-cycles` | `int` | `3` | Number of outer Dream-RSI recursive self-improvement cycles (`explore -> pool -> dream -> promote`). |
-| `--rl-budget` | `int` | `12` | Online candidate code evaluation budget per Dream-RSI cycle. |
-| `--rl-dream-candidates` | `int` | `24` | Number of candidate meta-exploration policies evaluated offline per dreaming phase (zero live code executions). |
-| `--rl-llm` | `flag` | `False` | Enable local Ollama LLM meta-policy rewriting (`glm4:9b` / `deepseek-r1:7b`) during Dream-RSI offline dreaming. |
-| `--rl-benchmark` | `flag` | `False` | Print the full 5-baseline matched-seed 95% Student-$t$ CI table (`Disabled`, `Random`, `Heuristic`, `NoLearning`, `DreamRSI_Learned`). |
-| `--rl-seeds` | `int` | `7` | Number of matched episode seeds for the 95% Student-$t$ CI empirical benchmark. |
-| `--rl-trace-pool` | `str` | `None` | Optional persistent directory for `trace_pool.jsonl` so Replay Worlds accumulate across papers and sessions. |
-| `--langgraph`, `--swarm` | `flag` | `False` | Execute the 4-Arm HMAC-SHA256 signed StateGraph Research & Evolution Swarm. |
-| `--status` | `flag` | `False` | Print full JSON status report of ArXiv-to-Code, LangExtract, DynaRot, and ShinkaEvolve/OpenEvolve. |
-| `--list-tools`, `--mcp-tools` | `flag` | `False` | Print JSON catalog of all 9 registered Universal MCP Server tools and exit. |
-| `--mcp` | `flag` | `False` | Start the ArXiv-to-Code stdio JSON-RPC 2.0 Universal MCP Server. |
-| `--test` | `flag` | `False` | Run the 9-step automated end-to-end functional self-test suite. |
+| `--evolve-count` | `int` | `1` | Number of full evolutionary cycles/rounds carrying forward champions & MAP-Elites grid. |
+| `--generations` | `int` | `4` | Evolutionary generations per stage inside each round. |
+| `--islands` | `int` | `3` | Number of `OpenEvolve` MAP-Elites islands. |
+| `--elites-dir` | `str` | `None` | Shared filesystem directory for cross-pollinated elites. |
+| `--evolve-llm` | `flag` | `False` | Enable live local Ollama LLM structural synthesis calls during `ShinkaEvolve` discovery. |
+| `--no-progress` | `flag` | `False` | Disable `tqdm` percentage progress bars and animated console spinners. |
+| `--allow-unsandboxed-exec` | `flag` | `False` | Explicit opt-in acknowledging subprocess-only execution (without OS container isolation) for untrusted LLM-generated code flags (`--evolve-llm`, `--rl-llm`, `--auto-repair`, `--synth-llm`). |
+| `--allow-unverified-baseline` | `flag` | `False` | Allow `--evolves`/`--rl` to proceed even if baseline deterministic verification fails (never promotes to verified). |
+| `--eval-heldout` | `flag` | `False` | Run aggregate-only evaluation against `ARXIV_TO_CODE_HELDOUT_DIR` after optimization (never fed back into search). |
+| `--rl`, `--dream-rsi`, `--use-rl`, `--rl-evolve` | `flag` | `False` | Activate **Dream-RSI Reinforcement Learning** (`arXiv:2609.14858`): online `DiscoveryTree` rollouts, frozen Replay Worlds (`trace_pool.jsonl`), offline dreaming, and 5-baseline 95% Student-$t$ CI benchmark. |
+| `--rl-cycles` / `--rl-budget` / `--rl-dream-candidates` | `int` | `3` / `12` / `24` | Outer Dream-RSI cycles, online evaluation budget per cycle, and offline dreamed candidate policies. |
+| `--rl-llm` / `--rl-benchmark` / `--rl-seeds` / `--rl-trace-pool` | various | `False` / `False` / `7` / `None` | Enable Ollama meta-policy rewriting, print matched-seed 95% CI table, set seed count, or persist `trace_pool.jsonl`. |
+| `--rl-nextgen` / `--rl-handoff` / `--rl-skills` | `flag` | `False` | Enable full Next-Gen RL/RSI layer: Experience-Handoff RL (ACE-RL) playbooks + R²-Flow/RSIPO Empirical Bayes skill library + 6-policy 95% CI benchmark. |
+| `--export-rlvr-dapo` | `str` | `None` | Export DAPO / Dr. GRPO RLVR dynamic-sampled trajectory groups to this UTF-8 `.jsonl` path. |
+| `--dapo-algorithm` / `--dapo-eps-low` / `--dapo-eps-high` | `str` / `float` | `dapo` / `0.20` / `0.28` | RLVR algorithm (`dapo`, `dr_grpo`, `grpo`) and Clip-Higher asymmetric epsilon bounds. |
+| `--autoresearch`, `--auto-research` | `flag` | `False` | Run the local autonomous paper grounding, multi-factor ranking & synthesis policy ratchet (`autoresearch_strategy.json`). |
+| `--autoresearch-iters` / `--autoresearch-budget-secs` / `--autoresearch-llm` / `--autoresearch-out` / `--autoresearch-seed` | various | `6` / `60.0` / `False` / `None` / `42` | Configure autoresearch iteration cap, wall-clock budget, optional Ollama proposer, output directory, and deterministic PRNG seed. |
+| `--langgraph`, `--swarm` | `flag` | `False` | Execute the 4-Arm HMAC-SHA256 signed Research & Evolution Swarm. |
+| `--status` | `flag` | `False` | Print full JSON status report. |
+| `--list-tools`, `--mcp-tools` | `flag` | `False` | Print JSON catalog of all 16 registered Universal MCP Server tools and exit. |
+| `--mcp` | `flag` | `False` | Start the ArXiv-to-Code stdio JSON-RPC 2.0 Universal MCP Server (16 Tools). |
+| `--test` | `flag` | `False` | Run the 10-step automated end-to-end functional self-test suite. |
 | `--pytest` | `flag` | `False` | Run the full Pytest unit and integration suite (`tests/`). |
 | `-V`, `--version` | `flag` | `—` | Show program version (`arixv_to_code.py 1.0.0`) and exit. |
 
@@ -65,45 +86,40 @@ The **ArXiv-to-Code All-in-One CLI** (`python arixv_to_code.py`) provides single
 |:---|:---|
 | **Show all flags, DynaRot tiers, pairing modes & examples** | `python arixv_to_code.py --help` |
 | **Search arXiv + Hybrid Evolution (3 rounds) + Local LLM Code Verification** | `python arixv_to_code.py --search "LLM container sandbox escape" --max-results 2 --evolves --evolve-mode hybrid --evolve-count 3 --generations 4 --islands 3 --verify-llm` |
-| **Search arXiv + Local Open-Weight Ollama Google LangExtract + LLM Verify** | `python arixv_to_code.py --search "multi-agent delegation security" --langextract-llm --langextract-model gemma2:2b --evolves --evolve-count 2 --verify-llm --verify-model qwen2.5:7b` |
+| **Full-Text Chunked Spec Extraction + Verified LLM Algorithm Synthesis** | `python arixv_to_code.py --arxiv-id 2608.15888 --fetch-full-text --extract-spec-llm --synth-llm --verify-llm` |
 | **Specific arXiv ID + Sequential Two-Stage (`ShinkaEvolve` $\to$ `OpenEvolve`)** | `python arixv_to_code.py --arxiv-id 2608.15888 --evolves --evolve-mode sequential --generations 4 --islands 3 --output-dir .\out_seq` |
 | **Specific arXiv ID + Parallel Cross-Pollinating Ensemble** | `python arixv_to_code.py --arxiv-id 2603.02277 --evolves --evolve-mode parallel --elites-dir .\shared_elites --output-dir .\out_par` |
-| **Specific arXiv ID + LLM-as-a-Judge Verification** | `python arixv_to_code.py --arxiv-id 2608.15888 --verify-llm` |
-| **Search arXiv with score threshold & include implemented papers** | `python arixv_to_code.py --search "conformal jailbreak detection" --min-score 60 --max-results 3 --include-implemented` |
+| **Next-Gen RL/RSI (ACE-RL + RSIPO + 6-Policy 95% CI) + DAPO Export** | `python arixv_to_code.py --arxiv-id 2608.15888 --rl --rl-nextgen --rl-cycles 3 --rl-budget 12 --rl-benchmark --export-rlvr-dapo .\generated\dapo.jsonl` |
+| **Autonomous Paper Pipeline Ratchet (`--autoresearch`)** | `python arixv_to_code.py --autoresearch --autoresearch-iters 6 --autoresearch-budget-secs 60 --autoresearch-out .\generated\autoresearch` |
+| **8-Ecosystem Multi-Prover Verification (Python or Pure-Rust Engine)** | `python arixv_to_code.py --arxiv-id 2608.15888 --verify-formal --formal-profile all --use-rust-verifier` |
+| **Probe / Provision All 8 Formal Verification Ecosystems** | `python arixv_to_code.py --verifier-status` / `python arixv_to_code.py --provision-verifiers` |
+| **Lean 4 + `google-deepmind/formal-papers` Companion Verification** | `python arixv_to_code.py --arxiv-id 2608.15888 --formal-papers` |
 | **Extract local PDF / Markdown / Text + Interactive LangExtract HTML + Evolve** | `python arixv_to_code.py --extract-doc .\paper.pdf --html-report .\langextract_audit.html --evolves --output-dir .\out_doc` |
-| **Specific arXiv ID + Interactive LangExtract HTML Report** | `python arixv_to_code.py --arxiv-id 2603.02277 --html-report .\audit_2603_02277.html --generate --output-dir .\out_html` |
-| **ModelFusion DynaRot Hardware Sizing & Compute Split** | `python arixv_to_code.py --dynarot` |
-| **Auto-Install Ollama & Dynamically Pull Resource-Fitted Models (`glm4:9b` + `deepseek-r1:7b`)** | `python arixv_to_code.py --install-models` |
-| **Auto-Provision Missing Models On-Demand + Hybrid Evolve + ModelFusion Panel Verify** | `python arixv_to_code.py --arxiv-id 2608.15888 --auto-provision --langextract-llm --evolves --evolve-count 2 --verify-panel` |
-| **Multi-Target Defense Coverage Audit** | `python arixv_to_code.py --arxiv-id 2603.02277 --audit` |
-| **4-Arm HMAC-Signed LangGraph Research & Evolution Swarm** | `python arixv_to_code.py --arxiv-id 2603.02277 --langgraph --evolve-mode hybrid` |
-| **Full JSON Status Report** | `python arixv_to_code.py --status` |
-| **List All 9 Universal MCP Tools** | `python arixv_to_code.py --list-tools` |
-| **Verify + Auto-Repair Retry Loop (Ruff + `mypy --strict` + Property Fuzzing + `pytest` + Ollama)** | `python arixv_to_code.py --arxiv-id 2608.15888 --evolves --rl --verify-panel --auto-repair --max-repairs 3` |
-| **Start Universal MCP Server (stdio JSON-RPC)** | `python arixv_to_code.py --mcp` |
-| **Run Built-In 10-Step End-to-End Self-Test** | `python arixv_to_code.py --test` |
-| **Run Full Pytest Suite (All Flags + LLM Verifier + MCP + DynaRot + Evolution)** | `python arixv_to_code.py --pytest` |
+| **ModelFusion DynaRot Hardware Sizing & Auto-Provision Models** | `python arixv_to_code.py --dynarot` / `python arixv_to_code.py --install-models` |
+| **Multi-Target Defense Coverage Audit & 4-Arm Signed Swarm** | `python arixv_to_code.py --arxiv-id 2603.02277 --audit` / `python arixv_to_code.py --arxiv-id 2603.02277 --langgraph` |
+| **Verify + Auto-Repair Retry Loop (Ruff + `mypy --strict` + Fuzzing + `pytest` + Ollama)** | `python arixv_to_code.py --arxiv-id 2608.15888 --evolves --rl --verify-panel --auto-repair --max-repairs 3` |
+| **Full JSON Status / List All 16 MCP Tools / Start MCP Server** | `python arixv_to_code.py --status` / `--list-tools` / `--mcp` |
+| **Run Built-In 10-Step End-to-End Self-Test / Full Pytest Suite** | `python arixv_to_code.py --test` / `python arixv_to_code.py --pytest` |
 
 ---
 
 ## 3. Testing Every Flag & Executing Generated Champion Code
 
-### A. Run the Exhaustive CLI Flag Combination & LLM Verifier Test Suites
-Tests every single flag and alias (`--help`, `--version`, `--search` / `--searct`, `--arxiv-id`, `--max-results`, `--min-score`, `--include-implemented`, `--extract-doc`, `--html-report`, `--langextract-llm`, `--generate`, `--output-dir`, `--audit`, `--verify-llm` / `--verify-model`, `--dynarot` / `--sys-info`, `--evolves` / `---evolves`, all three `--evolve-mode` values, `--evolve-count`, `--generations`, `--islands`, `--elites-dir`, `--no-progress`, `--langgraph`, `--status`, `--list-tools`, and `--test`):
-
+### A. Run the Exhaustive CLI Flag Combination, Multi-Prover & RL Test Suites
 ```powershell
 $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
-python -m pytest -v tests/test_all_cli_flags.py tests/test_llm_code_verifier.py
+python -m pytest -v tests/test_all_cli_flags.py tests/test_llm_code_verifier.py tests/test_rl_nextgen_and_dapo.py tests/test_multi_prover_verifiers.py
 ```
 
-### B. Run the Full Pytest Suite & Built-In 9-Step Self-Test
+### B. Run the Full Pytest Suite, Built-In 10-Step Self-Test, Rust Engine & Lean 4 Checks
 ```powershell
-python arixv_to_code.py --pytest
 python arixv_to_code.py --test
+python arixv_to_code.py --pytest
+cargo test --manifest-path rust/arxiv-verifier-engine/Cargo.toml
+python scripts/check_lean_axioms.py --project-dir formal/lean4 --lib NextGenRLInvariants --modules NextGenRLInvariants
 ```
 
 ### C. Execute Synthesized & Evolved Python Modules Directly
-Every generated and evolved Python module is stored inside the organized `generated/` workspace (`INDEX.md` + `MANIFEST.json`) and includes its own deterministic benchmark (`run_deterministic_benchmark()`) and `unittest` test suite:
 ```powershell
 # 1. Generate, evolve (2 rounds), and verify Python code for arXiv:2603.02277
 python arixv_to_code.py --arxiv-id 2603.02277 --evolves --evolve-mode hybrid --evolve-count 2 --verify-llm
@@ -115,160 +131,48 @@ python .\generated\arxiv_2603_02277_quantifying_frontier_llm\evolved\champion_ar
 
 ---
 
-## 4. Verbatim `--help` Output (`python arixv_to_code.py --help` & `python mcp_server.py --help`)
+## 4. Verbatim `--help` Summary (`python mcp_server.py --help`)
 
-### `python arixv_to_code.py --help`
-```text
-usage: arixv_to_code.py [-h] [-V] [--search QUERY] [--arxiv-id ARXIV_ID]
-                        [--max-results MAX_RESULTS] [--min-score MIN_SCORE]
-                        [--include-implemented] [--extract-doc EXTRACT_DOC]
-                        [--html-report HTML_REPORT] [--langextract-llm]
-                        [--langextract-model LANGEXTRACT_MODEL] [--generate]
-                        [--output-dir OUTPUT_DIR] [--audit] [--verify-llm]
-                        [--verify-model VERIFY_MODEL] [--dynarot]
-                        [--install-models] [--evolves]
-                        [--evolve-mode {sequential,parallel,hybrid}]
-                        [--evolve-count EVOLVE_COUNT]
-                        [--generations GENERATIONS] [--islands ISLANDS]
-                        [--elites-dir ELITES_DIR] [--evolve-llm]
-                        [--no-progress] [--langgraph] [--status]
-                        [--list-tools] [--mcp] [--test] [--pytest]
-
-ArXiv-to-Code All-in-One CLI & Universal MCP Server (arixv_to_code.py v1.0.0)
---------------------------------------------------------------------------------
-Autonomous arXiv Research Discovery, Google LangExtract 3-Class Source Grounding,
-Zero-Mock Paper-to-Python Code Synthesis (# EVOLVE-BLOCK Convention), ModelFusion
-DynaRot Hardware-Aware Model Routing, Combined ShinkaEvolve + OpenEvolve
-Evolutionary Optimization, and Fail-Closed LLM Code Verification.
-
-options:
-  -h, --help            show this help message and exit
-  -V, --version         Show program's version number and exit
-
-1. arXiv Discovery & Multi-Factor Ranking (0-100 Score):
-  --search QUERY, --searct QUERY, --seach QUERY, --query QUERY
-                        Search query for discovering and ranking arXiv papers
-                        (default: 'LLM agent sandbox escape breakout')
-  --arxiv-id ARXIV_ID, --id ARXIV_ID
-                        Specific arXiv paper ID to fetch, ground, and
-                        synthesize into Python (e.g., 2603.02277, 2608.15888,
-                        2609.00005)
-  --max-results MAX_RESULTS
-                        Maximum number of ranked novel arXiv papers to
-                        retrieve (default: 3)
-  --min-score MIN_SCORE
-                        Minimum composite rank score (0.0-100.0) filter
-                        threshold (default: 0.0)
-  --include-implemented
-                        Disable strict novelty filtering and include papers
-                        already in CODEBASE_IMPLEMENTED_PAPERS
-
-2. Google LangExtract 3-Class Source Grounding & HTML Reports:
-  --extract-doc EXTRACT_DOC, --extract EXTRACT_DOC
-                        Path to a local document (.pdf, .txt, .md, .tex) to
-                        extract with Google LangExtract and generate Python
-                        code
-  --html-report HTML_REPORT
-                        Write self-contained interactive Google LangExtract
-                        HTML visualization (langextract.visualize) to this
-                        path
-  --langextract-llm     Invoke Google langextract.extract() LLM-backed 3-class
-                        grounding (via local Ollama or GEMINI_API_KEY)
-  --langextract-model LANGEXTRACT_MODEL
-                        Optional model ID for Google langextract.extract()
-                        (e.g., 'gemma2:2b', 'qwen2.5:7b', or 'gemini-2.5-flash')
-
-3. Paper-to-Python Production Code Synthesis, Verification & Defense Audit:
-  --generate            Synthesize runnable production Python module with #
-                        EVOLVE-BLOCK markers (enabled automatically on
-                        search/id/extract)
-  --output-dir OUTPUT_DIR
-                        Root output directory organized into per-paper folders
-                        with INDEX.md, MANIFEST.json, src/, eval/, evolved/,
-                        verification_report.json, and LangExtract HTML/JSONL
-                        (default: 'generated')
-  --audit, --audit-defense
-                        Run multi-target defense & invariant coverage audit
-                        across Python runtime, OshoosiClaw, KillSwitch, and
-                        AgentOctopus
-  --verify-llm, --llm-verify, --verify
-                        Verify generated (and evolved) Python code using a
-                        local open-weight LLM judge (Ollama via DynaRot)
-                        combined with fail-closed AST, security invariant, and
-                        runtime unit-test checks; saves verification_report.json
-  --verify-model VERIFY_MODEL
-                        Optional LLM model tag for --verify-llm (e.g.,
-                        'qwen2.5:7b', 'gemma2:2b', 'deepseek-r1:7b')
-
-4. ModelFusion DynaRot Hardware Sizing & Auto-Provisioning:
-  --dynarot, --sys-info
-                        Probe live free RAM & free VRAM, compute 4-objective
-                        Pareto front & knee-point, and show Shinka/OpenEvolve
-                        compute split
-  --install-models      Automatically install/pull optimal local Ollama models
-                        (ollama pull <model>) based on live available RAM and
-                        VRAM
-
-5. Combined ShinkaEvolve + OpenEvolve Evolutionary Search:
-  --evolves, --evolve, --evoves
-                        Evolve synthesized Python code by combining
-                        ShinkaEvolve (UCB1 routing, Meta-Scratchpad, AST
-                        Novelty Rejection) and OpenEvolve (Multi-Island 2D
-                        MAP-Elites grid)
-  --evolve-mode {sequential,parallel,hybrid}
-                        Pairing mode for ShinkaEvolve + OpenEvolve:
-                        'sequential', 'parallel', or 'hybrid' (default:
-                        hybrid)
-  --evolve-count EVOLVE_COUNT
-                        Number of full evolutionary rounds/cycles to run
-                        OpenEvolve + ShinkaEvolve (default: 1)
-  --generations GENERATIONS
-                        Number of evolutionary generations per stage inside
-                        each round (default: 4)
-  --islands ISLANDS     Number of OpenEvolve MAP-Elites islands for behavioral
-                        niche exploration (default: 3)
-  --elites-dir ELITES_DIR
-                        Shared filesystem directory for ShinkaEvolve &
-                        OpenEvolve cross-pollinated elites
-  --evolve-llm          Enable live local Ollama LLM structural synthesis
-                        calls during ShinkaEvolve discovery
-  --no-progress         Disable tqdm progress bars and console spinners
-
-6. Agentic Swarm, Universal MCP Server & Test Suites:
-  --langgraph, --swarm  Execute the 4-Arm HMAC-SHA256 signed ArXiv-to-Code
-                        StateGraph Research & Evolutionary Swarm
-  --status              Print full JSON status report of ArXiv-to-Code,
-                        LangExtract, DynaRot, and ShinkaEvolve/OpenEvolve
-  --list-tools, --mcp-tools
-                        Print JSON catalog of all 9 registered Universal MCP
-                        Server tools and exit
-  --mcp                 Start the ArXiv-to-Code Universal MCP Server over
-                        stdio JSON-RPC 2.0 (9 Tools)
-  --test                Run the 9-step automated end-to-end functional self-
-                        test suite
-  --pytest              Run the full Pytest unit and integration test suite
-                        (tests/)
-```
-
-### `python mcp_server.py --help`
 ```text
 usage: arxiv-to-code-mcp [-h] [--list-tools] [-V]
 
 ArXiv-to-Code Universal MCP Server (stdio JSON-RPC 2.0)
-Exposes 9 specialized tools for arXiv search, 3-class Google LangExtract character-span
+Exposes 16 specialized tools for arXiv search, 3-class Google LangExtract character-span
 grounding, Paper-to-Python code synthesis, ModelFusion DynaRot hardware-aware routing,
-combined ShinkaEvolve + OpenEvolve evolutionary search, and LLM-based code verification.
+combined ShinkaEvolve + OpenEvolve evolutionary search, Dream-RSI + Next-Gen RL/RSI
+(Experience-Handoff + R^2 Flow/RSIPO + DAPO/Dr.GRPO RLVR), LLM/Panel code verification,
+Lean 4 / google-deepmind/formal-papers validation, and autonomous paper pipeline ratchet.
 
 options:
   -h, --help     show this help message and exit
-  --list-tools   Print JSON catalog of all 9 registered MCP tools and exit
+  --list-tools   Print JSON catalog of all 16 registered MCP tools and exit
   -V, --version  Show MCP server version and exit
+
+Registered MCP Tools (16 Tools):
+  1. arxiv_to_code_status              : Health, versions, active DynaRot tier & ranking weights
+  2. dynarot_hardware_route_and_install: Live free RAM/VRAM probe, Pareto knee-point & ollama pull
+  3. search_and_rank_arxiv_papers      : Search arXiv, 3-class LangExtract grounding & Python codegen
+  4. extract_document_langextract      : Extract CharInterval spans from arXiv ID or local PDF/text + HTML
+  5. generate_python_code_from_paper   : Synthesize EVOLVE-BLOCK Python module from arXiv ID (+ evolve/RL)
+  6. evolve_python_code                : Run ShinkaEvolve + OpenEvolve (sequential | parallel | hybrid)
+  7. audit_defense_coverage            : Audit paper vectors across Python & multi-ring boundaries
+  8. run_langgraph_arxiv_to_code_swarm : Execute 4-Arm HMAC-SHA256 signed StateGraph Research Swarm
+  9. verify_generated_python_code      : Verify generated Python code via Deterministic Gate + LLM/Panel
+ 10. optimize_code_with_dream_rsi_rl   : Dream-RSI RL (Evolving Replay Worlds + Offline Dreaming + 95% CI)
+ 11. provision_lean_and_formal_papers  : Non-interactive Lean 4 (`elan`) & `formal-papers` setup/cache
+ 12. autoresearch_paper_pipeline       : Local autonomous ratchet for grounding, ranking & synthesis policy
+ 13. run_nextgen_rl_rsi_optimization   : Dream-RSI + Experience-Handoff + R^2 Flow/RSIPO + 6-policy 95% CI
+ 14. export_rlvr_dapo_trajectories     : Export DAPO / Dr. GRPO RLVR dynamic-sampled trajectory dataset
+ 15. provision_formal_verifiers        : Detect/provision all 8 formal verification & solver ecosystems
+ 16. verify_code_multi_prover          : Multi-ecosystem formal proof + Dafny/Lean differential oracle gate
 ```
 
-## Container Sandboxing, LLM Spec Extraction & External Held-Out Env Vars
+---
+
+## 5. Container Sandboxing, LLM Spec Extraction & External Held-Out Env Vars
 
 ### Docker Sandbox Preset (`ARXIV_TO_CODE_CONTAINER_RUNNER`)
-To run untrusted candidate execution (`--evolve-llm`, `--rl-llm`, `--auto-repair`, `run_candidate_benchmark_isolated`, and chain harness scenarios) inside a hardened Docker container **without** passing `--allow-unsandboxed-exec`, set `ARXIV_TO_CODE_CONTAINER_RUNNER` (or generate the string via `arxiv_to_code.build_docker_container_runner()`):
+To run untrusted candidate execution (`--evolve-llm`, `--rl-llm`, `--auto-repair`, `--synth-llm`, `run_candidate_benchmark_isolated`, and chain harness scenarios) inside a hardened Docker container **without** passing `--allow-unsandboxed-exec`, set `ARXIV_TO_CODE_CONTAINER_RUNNER` (or generate the string via `arxiv_to_code.build_docker_container_runner()`):
 
 ```powershell
 $env:ARXIV_TO_CODE_CONTAINER_RUNNER = 'docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL --security-opt=no-new-privileges --memory=256m --pids-limit=64 --cpus=1.0 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONIOENCODING=utf-8 -v "{workdir}:/work:rw" -w /work python:3.12-slim'
@@ -297,9 +201,8 @@ $env:ARXIV_TO_CODE_CONTAINER_HAS_PYTEST = '1'
 - `--synth-llm` (or `ARXIV_TO_CODE_SYNTH_LLM=1`, optional `--synth-llm-model <tag>`): opt-in, verification-gated spec-driven LLM algorithm synthesis via local Ollama for **unregistered** papers with a `PaperSpecification` having `>= 1` `algorithm_steps`, no blocking `missing_information`, and `implementability != "unsupported"`. Requires either `ARXIV_TO_CODE_CONTAINER_RUNNER` or `--allow-unsandboxed-exec` / `ARXIV_TO_CODE_ALLOW_UNSANDBOXED_EXEC=1`. Every candidate must pass AST security (`ALLOWED_GENERATED_IMPORTS` only, no dangerous calls/imports on either module or tests), `# REQ:` traceability tag grounding, lint/`ruff`, `mypy --strict` + AST strict type check, invariants/fuzzing, external shell probes, and its separate spec-grounded test suite (`tests_total > 0` and `tests_passed == tests_total`, `unittest`/zero-arg `test_*` compatible for stdlib-only containers). Verified code is placed **outside** `# EVOLVE-BLOCK` with symbols registered in `LLM_SYNTHESIZED_SYMBOLS` (preserved by `code_repair.py`), sets `DETECTOR_STATUS = "llm_spec_synthesized"` (still stamping `PROVENANCE_LABEL = "proposed_mitigation"` for `attack_only` papers), and persists `eval/test_llm_spec_<slug>.py`. Any failed gate (or offline/unreachable/404) falls back cleanly to explicit `NotImplementedError` stubs and `DETECTOR_STATUS = "no_detector_implemented"`.
 
 ### MCP Path Containment Guards
-- `ARXIV_TO_CODE_ALLOWED_DOC_ROOT`: restricts local file reads in MCP `extract_document_langextract` (defaults to current working directory when unset).
-- `ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT`: optional guard restricting `output_html_path` writes in MCP `extract_document_langextract` using lexical + resolved containment (including symlink traversal rejection). When unset, existing behavior is preserved.
+- `ARXIV_TO_CODE_ALLOWED_DOC_ROOT`: restricts local file reads in MCP `extract_document_langextract` and `export_rlvr_dapo_trajectories` (defaults to current working directory when unset).
+- `ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT`: optional guard restricting file writes in MCP `extract_document_langextract` and `export_rlvr_dapo_trajectories` using lexical + resolved containment (including symlink traversal rejection).
 
 ### External Held-Out Evaluation (`ARXIV_TO_CODE_HELDOUT_DIR`)
 Point `ARXIV_TO_CODE_HELDOUT_DIR` to a directory **outside** this git repository containing `chains.json` (and optional `test_*.py` / `metadata.json`). `run_heldout_evaluation()` and `--eval-heldout` return **aggregate-only** metrics and are never called by optimizer or repair loops.
-

@@ -42,18 +42,55 @@ def _slugify_title(title: str, max_words: int = 4) -> str:
     return "_".join(meaningful)[:42]
 
 
+def _is_repo_target(paper: Dict[str, Any], code_bundle: Optional[Dict[str, Any]] = None) -> bool:
+    if str(paper.get("source_type", "")).strip().lower() == "github_repo":
+        return True
+    if code_bundle is not None and str(code_bundle.get("source_type", "")).strip().lower() == "github_repo":
+        return True
+    raw_id = str(paper.get("arxiv_id", "")).strip().lower()
+    return raw_id.startswith("repo:")
+
+
+def _repo_owner_repo_slug(paper: Dict[str, Any], code_bundle: Optional[Dict[str, Any]] = None) -> str:
+    repo_ctx = (
+        (code_bundle or {}).get("repo_context")
+        or paper.get("repo_context")
+        or {}
+    )
+    if hasattr(repo_ctx, "to_dict"):
+        repo_ctx = repo_ctx.to_dict()
+    full_name = ""
+    if isinstance(repo_ctx, dict):
+        repo_meta = repo_ctx.get("repo")
+        if isinstance(repo_meta, dict):
+            full_name = str(repo_meta.get("full_name") or "").strip()
+    if not full_name:
+        raw_id = str(paper.get("arxiv_id", "")).strip()
+        if raw_id.lower().startswith("repo:"):
+            full_name = raw_id[5:].strip()
+        else:
+            full_name = raw_id or "custom_repo"
+    parts = [safe_slug(p).strip("_") for p in full_name.split("/") if p.strip()]
+    joined = "_".join(p for p in parts if p) or safe_slug(full_name) or "custom_repo"
+    return joined[:64]
+
+
 def prepare_paper_workspace(
     output_root: str,
     paper: Dict[str, Any],
 ) -> Dict[str, Path]:
-    """Creates the organized subfolder structure for a single paper inside `output_root`."""
+    """Creates the organized subfolder structure for a single paper or repo inside `output_root`."""
     root = Path(output_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
-    clean_id = normalize_arxiv_id(paper.get("arxiv_id", "custom")) or "custom"
-    id_slug = safe_slug(clean_id)
-    title_slug = _slugify_title(paper.get("title", "paper"))
-    folder_name = f"arxiv_{id_slug}_{title_slug}"
+    if _is_repo_target(paper):
+        repo_slug = _repo_owner_repo_slug(paper)
+        folder_name = f"repo_{repo_slug}"
+    else:
+        clean_id = normalize_arxiv_id(paper.get("arxiv_id", "custom")) or "custom"
+        id_slug = safe_slug(clean_id)
+        title_slug = _slugify_title(paper.get("title", "paper"))
+        folder_name = f"arxiv_{id_slug}_{title_slug}"
 
     paper_dir = root / folder_name
     src_dir = paper_dir / "src"
@@ -96,11 +133,12 @@ def write_organized_paper_artifacts(
     dev_scorecard: Optional[Dict[str, Any]] = None,
     heldout_scorecard: Optional[Dict[str, Any]] = None,
     multi_prover_report: Optional[Dict[str, Any]] = None,
+    repo_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
-    Writes all organized paper artifacts (`src/`, `eval/`, `evolved/`, `metadata.json`,
-    `extraction_results.jsonl`, `langextract_report.html`, `README.md`) and updates
-    `MANIFEST.json` + `INDEX.md` at `output_root`.
+    Writes all organized paper/repo artifacts (`src/`, `eval/`, `evolved/`, `metadata.json`,
+    `extraction_results.jsonl`, `langextract_report.html`, `repo_context.json`, `README.md`)
+    and updates `MANIFEST.json` + `INDEX.md` at `output_root`.
     """
     paths = prepare_paper_workspace(output_root, paper)
     root = paths["root"]
@@ -109,8 +147,20 @@ def write_organized_paper_artifacts(
     eval_dir = paths["eval_dir"]
     evolved_dir = paths["evolved_dir"]
 
+    is_repo = _is_repo_target(paper, code_bundle)
     clean_id = code_bundle.get("clean_arxiv_id") or normalize_arxiv_id(paper.get("arxiv_id", "custom"))
     id_slug = safe_slug(clean_id)
+
+    raw_repo_ctx = repo_context or code_bundle.get("repo_context") or paper.get("repo_context")
+    if raw_repo_ctx is not None and not isinstance(raw_repo_ctx, dict):
+        to_dict_fn = getattr(raw_repo_ctx, "to_dict", None)
+        if callable(to_dict_fn):
+            raw_repo_ctx = to_dict_fn()
+    repo_context_path_str = ""
+    if isinstance(raw_repo_ctx, dict) and raw_repo_ctx:
+        rc_dest = paper_dir / "repo_context.json"
+        rc_dest.write_text(json.dumps(raw_repo_ctx, indent=2), encoding="utf-8")
+        repo_context_path_str = str(rc_dest)
 
     # 1. Save synthesized Python module & deterministic evaluator
     module_path = src_dir / f"arxiv_{id_slug}_module.py"
@@ -333,7 +383,9 @@ def write_organized_paper_artifacts(
             "traceability_md": trace_path_str,
             "scorecards_json": scorecards_path_str,
             "llm_spec_test": llm_spec_test_path_str,
+            "repo_context_json": repo_context_path_str,
         },
+        "source_type": "github_repo" if is_repo else "arxiv_paper",
         "formal_papers_summary": (
             {
                 "passed": formal_papers_report.get("passed"),
@@ -474,6 +526,11 @@ def write_organized_paper_artifacts(
             if rl_report is not None
             else ""
         )
+        + (
+            "- [`repo_context.json`](repo_context.json) — Extracted GitHub repository metadata, files & symbols\n"
+            if repo_context_path_str
+            else ""
+        )
         + "\n## How to Run\n"
         f"```powershell\npython \"{module_path}\"\n```\n\n"
         + evo_section
@@ -564,8 +621,18 @@ def write_organized_paper_artifacts(
         "multi_prover_report": (
             f"{rel_folder}/multi_prover_report.json" if multi_prover_report_path_str else ""
         ),
+        "repo_context_json": (
+            f"{rel_folder}/repo_context.json" if repo_context_path_str else ""
+        ),
+        "source_type": "github_repo" if is_repo else "arxiv_paper",
         "updated_at": round(time.time(), 2),
     }
+    if is_repo:
+        repos_map = manifest.get("repositories")
+        if not isinstance(repos_map, dict):
+            repos_map = {}
+        repos_map[clean_id] = manifest["papers"][clean_id]
+        manifest["repositories"] = repos_map
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     index_lines = [
@@ -637,6 +704,84 @@ def write_organized_paper_artifacts(
         "traceability_md": trace_path_str,
         "scorecards_json": scorecards_path_str,
         "llm_spec_test": llm_spec_test_path_str,
+        "repo_context_json": repo_context_path_str,
+        "manifest_json": str(manifest_path),
+        "index_md": str(index_path),
+    }
+
+
+def write_topic_autoresearch_artifacts(
+    output_root: str | Path,
+    topic_report: Dict[str, Any],
+) -> Dict[str, str]:
+    """
+    Persists topic autoresearch ledger & strategy artifacts (`topic_autoresearch_results.tsv`,
+    `topic_autoresearch_history.jsonl`, `best_topic_autoresearch_strategy.json`) inside
+    `output_root` and registers the run in `MANIFEST.json` and `INDEX.md`.
+    """
+    from .autoresearch_engine import write_topic_autoresearch_tsv_ledger
+
+    root = Path(output_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    tsv_path = root / "topic_autoresearch_results.tsv"
+    jsonl_path = root / "topic_autoresearch_history.jsonl"
+    best_strategy_path = root / "best_topic_autoresearch_strategy.json"
+
+    ledger_rows = list(topic_report.get("ledger_rows") or [])
+    write_topic_autoresearch_tsv_ledger(ledger_rows, tsv_path)
+
+    jsonl_path.write_text(
+        "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in ledger_rows),
+        encoding="utf-8",
+    )
+    best_strategy = topic_report.get("best_strategy") or {}
+    best_strategy_path.write_text(json.dumps(best_strategy, indent=2) + "\n", encoding="utf-8")
+
+    manifest_path = root / "MANIFEST.json"
+    manifest: Dict[str, Any] = {"output_root": str(root), "papers": {}}
+    if manifest_path.exists():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            pass
+    if not isinstance(manifest.get("papers"), dict):
+        manifest["papers"] = {}
+    manifest["topic_autoresearch"] = {
+        "topic": topic_report.get("topic", ""),
+        "status": topic_report.get("status", "completed"),
+        "best_score": topic_report.get("best_score", 0.0),
+        "baseline_score": topic_report.get("baseline_score", 0.0),
+        "evolve_fitness": topic_report.get("evolve_fitness", 0.0),
+        "rl_reward": topic_report.get("rl_reward", 0.0),
+        "results_tsv": str(tsv_path),
+        "history_jsonl": str(jsonl_path),
+        "best_strategy_json": str(best_strategy_path),
+        "updated_at": round(time.time(), 2),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    index_path = root / "INDEX.md"
+    if not index_path.exists():
+        index_lines = [
+            "# Generated ArXiv-to-Code Workspace Index",
+            "",
+            "## Topic Autoresearch Run",
+            f"- **Topic**: `{topic_report.get('topic', '')}`",
+            f"- **Score**: `{topic_report.get('baseline_score', 0.0)} -> {topic_report.get('best_score', 0.0)}`",
+            "- **Ledger**: [`topic_autoresearch_results.tsv`](topic_autoresearch_results.tsv)",
+            "- **History**: [`topic_autoresearch_history.jsonl`](topic_autoresearch_history.jsonl)",
+            "- **Best Strategy**: [`best_topic_autoresearch_strategy.json`](best_topic_autoresearch_strategy.json)",
+        ]
+        index_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+
+    return {
+        "output_root": str(root),
+        "results_tsv": str(tsv_path),
+        "history_jsonl": str(jsonl_path),
+        "best_strategy_json": str(best_strategy_path),
         "manifest_json": str(manifest_path),
         "index_md": str(index_path),
     }

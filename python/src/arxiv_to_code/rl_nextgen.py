@@ -895,6 +895,35 @@ class SkillLibrary:
         return cls()
 
 
+def summarize_handoff_and_skills_for_autoresearch(
+    playbook: Optional[ExperienceHandoffPlaybook] = None,
+    skill_library: Optional[SkillLibrary] = None,
+) -> Dict[str, Any]:
+    """Produces a compact, JSON-serializable Next-Gen RL summary for autoresearch and swarm telemetry."""
+    pb = playbook if playbook is not None else ExperienceHandoffPlaybook()
+    lib = skill_library if skill_library is not None else SkillLibrary()
+    ranked = lib.get_ranked_skills()
+    return {
+        "playbook_version": int(pb.version),
+        "playbook_origin": pb.origin,
+        "playbook_val_replay_reward": float(pb.val_replay_reward),
+        "lesson_count": len(pb.lessons),
+        "operator_eb_priors": dict(pb.operator_eb_priors),
+        "total_verified_skills": len(lib),
+        "top_skills": [
+            {
+                "skill_id": sk.skill_id,
+                "version": sk.version,
+                "operator_sequence": list(sk.operator_sequence),
+                "eb_shrunk_reward": sk.eb_shrunk_reward,
+                "sample_count": sk.sample_count,
+                "formal_verified": sk.formal_verified,
+            }
+            for sk in ranked[:5]
+        ],
+    }
+
+
 __all__ = [
     "EvolvedSkill",
     "ExperienceHandoffPlaybook",
@@ -905,4 +934,5 @@ __all__ = [
     "build_default_operator_registry",
     "compute_sample_mean_var",
     "empirical_bayes_shrinkage",
+    "summarize_handoff_and_skills_for_autoresearch",
 ]

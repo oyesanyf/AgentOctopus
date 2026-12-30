@@ -10,9 +10,9 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::discovery::{
-    detect_all_verifiers, find_on_path, run_command_capture, run_in_verifier_container,
-    BackendAvailability, VerifierEnvironment, DOCKER_IMAGE_ISABELLE, DOCKER_IMAGE_ROCQ,
-    DOCKER_IMAGE_RUST_LEAN,
+    detect_all_verifiers, find_on_path, is_wdac_blocked_spawn_or_output, run_command_capture,
+    run_in_verifier_container, BackendAvailability, VerifierEnvironment, DOCKER_IMAGE_ISABELLE,
+    DOCKER_IMAGE_ROCQ, DOCKER_IMAGE_RUST_LEAN,
 };
 use super::json_util::{escape_json, json_str_array};
 use super::kernel::{run_kernel_conformance_suite, KernelConformanceReport};
@@ -714,6 +714,14 @@ fn run_single_backend(
 
     let (work_dir, should_cleanup) = make_work_dir(output_dir, backend.as_str(), &ob.ident_slug);
     let mut result = if !is_avail {
+        let excerpt = if venue == "wdac_blocked" {
+            format!(
+                "WDAC policy block (0xC0E90002 / WinError 4551): Backend {} blocked by host Application Control.",
+                backend.as_str()
+            )
+        } else {
+            format!("Backend {} unavailable; run provisioning script.", backend.as_str())
+        };
         ProverVerificationResult {
             backend,
             status: ProverStatus::SkippedUnavailable,
@@ -729,7 +737,7 @@ fn run_single_backend(
             libraries_used: Vec::new(),
             counterexamples: Vec::new(),
             duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            output_excerpt: format!("Backend {} unavailable; run provisioning script.", backend.as_str()),
+            output_excerpt: excerpt,
         }
     } else {
         match backend {
@@ -806,6 +814,25 @@ fn verify_lean4(
         run_command_capture(&exe, &[&lean_path.display().to_string()], Some(work_dir), &[])
     };
     let mut full = format!("{out}\n{err}").trim().to_string();
+    if is_wdac_blocked_spawn_or_output(rc, &full) {
+        return ProverVerificationResult {
+            backend: Backend::Lean4,
+            status: ProverStatus::SkippedUnavailable,
+            passed: false,
+            kernel_or_solver_verified: false,
+            venue: "wdac_blocked".to_string(),
+            ast_coupling_passed: coupling_ok,
+            ast_coupling_errors: coupling_errors,
+            soundness_audit_passed: escapes.is_empty(),
+            escape_hatches_found: escapes,
+            axioms_or_assumptions: Vec::new(),
+            obligations_checked: ob.obligation_ids.clone(),
+            libraries_used: Vec::new(),
+            counterexamples: Vec::new(),
+            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            output_excerpt: "WDAC policy block (0xC0E90002 / WinError 4551)".to_string(),
+        };
+    }
     let mut ok = rc == 0;
     let mut libs: Vec<String> = vec!["lean4_kernel".into(), "cslib_model".into()];
     let mut ce = coupling_errors.clone();
@@ -1641,4 +1668,34 @@ pub fn run_multi_prover_verification_with_options(
         let _ = fs::write(dir.join("multi_prover_report.json"), report.to_json());
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_lean4_wdac_blocked_returns_skipped_unavailable() {
+        let ob = extract_proof_obligations("DEFAULT_ALPHA = 0.01\n", "custom");
+        let env_info = VerifierEnvironment {
+            cache_dir: PathBuf::from("."),
+            docker_linux_ready: false,
+            has_rust_lean_image: false,
+            docker_bin: None,
+            backends: vec![BackendAvailability {
+                backend: Backend::Lean4,
+                available: false,
+                venue: "wdac_blocked".to_string(),
+                executable: None,
+                z3_executable: None,
+                version: "WDAC policy block (0xC0E90002 / WinError 4551)".to_string(),
+            }],
+        };
+        let res = run_single_backend(Backend::Lean4, &ob, &env_info, None, None, None, None);
+        assert_eq!(res.status, ProverStatus::SkippedUnavailable);
+        assert!(!res.passed);
+        assert!(!res.kernel_or_solver_verified);
+        assert_eq!(res.venue, "wdac_blocked");
+        assert!(res.output_excerpt.contains("WDAC policy block (0xC0E90002 / WinError 4551)"));
+    }
 }

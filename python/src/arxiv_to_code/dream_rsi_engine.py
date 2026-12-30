@@ -52,6 +52,9 @@ from .dynarot import (
 from .evolve_engine import (
     OPENEVOLVE_MICRO_MUTATIONS,
     SHINKA_STRUCTURAL_BREAKTHROUGHS,
+    _apply_generic_micro_mutation,
+    _apply_generic_structural_transform,
+    _inspect_evolve_kernel,
     compute_ast_structural_fingerprint,
     evaluate_python_candidate,
     extract_evolve_block,
@@ -74,7 +77,7 @@ from .rl_nextgen import (
     TraceReflector,
     build_default_operator_registry,
 )
-from .rlvr_dapo_grpo import DAPOConfig, export_rlvr_dapo_dataset
+from .rlvr_dapo_grpo import DAPOConfig, build_autoresearch_feedback_bundle, export_rlvr_dapo_dataset
 
 
 # =============================================================================
@@ -360,16 +363,29 @@ class TraceEnv:
 
             attempts.sort(key=_attempt_priority, reverse=True)
 
+        kernel_info = _inspect_evolve_kernel(parent.evolve_block_code)
         for fam, idx in attempts:
             if len(proposals) >= batch_width:
                 break
             if fam == "structural":
-                op_name, rationale, new_block = SHINKA_STRUCTURAL_BREAKTHROUGHS[idx]
+                if kernel_info["is_scan_and_score_payload"]:
+                    op_name, rationale, new_block = SHINKA_STRUCTURAL_BREAKTHROUGHS[idx]
+                else:
+                    op_name, rationale, new_block = _apply_generic_structural_transform(
+                        parent.evolve_block_code, idx + 1, kernel_info
+                    )
+                    if new_block == parent.evolve_block_code:
+                        continue
             else:
                 op_name, rationale, mut_fn = ALL_MICRO_MUTATIONS[idx]
                 new_block = mut_fn(parent.evolve_block_code)
                 if new_block == parent.evolve_block_code:
-                    continue
+                    if not kernel_info["is_scan_and_score_payload"]:
+                        op_name, rationale, new_block = _apply_generic_micro_mutation(
+                            parent.evolve_block_code, idx + 1, 0, kernel_info
+                        )
+                    if new_block == parent.evolve_block_code:
+                        continue
 
             fp = compute_ast_structural_fingerprint(new_block)
             if fp in seen_fingerprints or fp in local_fps:
@@ -1230,6 +1246,8 @@ def run_dream_rsi_rl_optimization(
     dapo_config: Optional[DAPOConfig] = None,
     verify_formal_gate: bool = True,
     run_formal_provers: bool = False,
+    strategy_dict: Optional[Dict[str, Any]] = None,
+    budget_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Executes the full Dream-RSI recursive self-improvement loop over generated Python code,
@@ -1239,6 +1257,8 @@ def run_dream_rsi_rl_optimization(
       - DAPO / Dr. GRPO RLVR trajectory export (`export_dapo_jsonl_path`)
     """
     t0 = time.perf_counter()
+    t_mono = time.monotonic()
+    deadline_mono = (t_mono + max(0.5, float(budget_seconds))) if budget_seconds is not None else None
     cycles = max(1, int(rl_cycles))
     budget = max(2, int(rl_budget))
     nextgen_active = bool(enable_experience_handoff or enable_skill_coevolution)
@@ -1314,6 +1334,8 @@ def run_dream_rsi_rl_optimization(
         active_seed_code = seed_python_code
         active_seed_metrics: Optional[CandidateScoreMetrics] = None
         for c_idx in range(1, cycles + 1):
+            if c_idx > 1 and deadline_mono is not None and time.monotonic() >= deadline_mono:
+                break
             tree, rollout_stats = TraceEnv.run_online_rollout(
                 seed_python_code=active_seed_code,
                 arxiv_id=arxiv_id,
@@ -1561,6 +1583,15 @@ def run_dream_rsi_rl_optimization(
         parent_ids=[best_overall_node.parent_id] if best_overall_node.parent_id else [],
     )
 
+    autoresearch_feedback = build_autoresearch_feedback_bundle(
+        code_source=best_overall_node.source_code,
+        strategy_dict=strategy_dict or {},
+        formal_gate=formal_champion_gate,
+        world_traces=pool.worlds,
+        seed=42,
+        arxiv_id=arxiv_id,
+    )
+
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     result_payload: Dict[str, Any] = {
         "arxiv_id": arxiv_id,
@@ -1596,6 +1627,7 @@ def run_dream_rsi_rl_optimization(
         "champion_candidate": champion_candidate.to_dict(),
         "formal_champion_gate": formal_champion_gate,
         "rejected_formal_champions": rejected_formal_champions,
+        "autoresearch_feedback": autoresearch_feedback,
         "replay_worlds_serialized": [w.to_dict() for w in pool.worlds],
         "duration_ms": duration_ms,
     }
@@ -1623,6 +1655,10 @@ def run_nextgen_rl_rsi_optimization(
     ollama_endpoint: Optional[str] = None,
     dynarot_decision: Optional[DynaRotRoutingDecision] = None,
     show_progress: bool = False,
+    verify_formal_gate: bool = True,
+    run_formal_provers: bool = False,
+    strategy_dict: Optional[Dict[str, Any]] = None,
+    budget_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Convenience entrypoint executing Dream-RSI upgraded with Experience-Handoff RL
@@ -1645,4 +1681,8 @@ def run_nextgen_rl_rsi_optimization(
         enable_skill_coevolution=True,
         export_dapo_jsonl_path=export_dapo_jsonl_path,
         dapo_config=dapo_config,
+        verify_formal_gate=verify_formal_gate,
+        run_formal_provers=run_formal_provers,
+        strategy_dict=strategy_dict,
+        budget_seconds=budget_seconds,
     )

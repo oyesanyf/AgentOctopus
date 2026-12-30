@@ -24,6 +24,7 @@ Features:
 
 from __future__ import annotations
 
+import concurrent.futures
 import html
 import json
 import os
@@ -148,6 +149,8 @@ def normalize_arxiv_id(raw_id: str) -> str:
     if not raw_id:
         return ""
     clean = raw_id.strip()
+    if clean.lower().startswith("repo:"):
+        return clean
     if clean.lower().startswith("arxiv:"):
         clean = clean[6:].strip()
     m_url = re.search(r"arxiv\.org/(?:abs|pdf|e-print)/(.+)$", clean, flags=re.IGNORECASE)
@@ -746,7 +749,7 @@ def extract_code_repo_url(text: str, arxiv_id: str = "") -> Tuple[bool, str]:
     return False, ""
 
 
-_ARXIV_SEARCH_CACHE: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+_ARXIV_SEARCH_CACHE: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
 
 
 def _query_arxiv_atom_api(url: str, timeout_sec: float = 2.0) -> List[Dict[str, Any]]:
@@ -802,13 +805,20 @@ def _query_arxiv_atom_api(url: str, timeout_sec: float = 2.0) -> List[Dict[str, 
     return results
 
 
-def search_breakout_papers(query: str = "container sandbox escape", max_results: int = 5) -> List[Dict[str, Any]]:
+def search_breakout_papers(
+    query: str = "container sandbox escape",
+    max_results: int = 5,
+    allow_network: bool = True,
+) -> List[Dict[str, Any]]:
     """Search arXiv for papers matching the query, with a strict 2.0s socket timeout and instant fallback."""
-    cache_key = (query.strip().lower(), int(max_results))
+    offline = (not allow_network) or (
+        os.environ.get("ARXIV_TO_CODE_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    cache_key = (query.strip().lower(), int(max_results), not offline)
     if cache_key in _ARXIV_SEARCH_CACHE:
         return [dict(p) for p in _ARXIV_SEARCH_CACHE[cache_key]]
 
-    if not os.environ.get("ARXIV_TO_CODE_OFFLINE"):
+    if not offline:
         try:
             encoded_q = urllib.parse.quote_plus(query)
             api_url = (
@@ -1425,10 +1435,15 @@ def search_and_rank_articles(
     use_llm_extract: bool = False,
     llm_model_id: Optional[str] = None,
     strategy: Optional["PaperPipelineStrategy"] = None,
+    allow_network: bool = True,
 ) -> Any:
     """Searches arXiv, runs 3-class Google LangExtract source grounding (deterministic + optional open-weight Ollama LLM), and ranks highest-first."""
     fetch_k = max_results * 2 if only_novel_enhancements else max_results
-    papers = search_breakout_papers(query=query, max_results=max(fetch_k, 5))
+    papers = search_breakout_papers(
+        query=query,
+        max_results=max(fetch_k, 5),
+        allow_network=allow_network,
+    )
     ranked_list: List[Dict[str, Any]] = []
     filtered_out: List[Dict[str, Any]] = []
 
@@ -1496,6 +1511,88 @@ def search_and_rank_articles(
     if return_filtered:
         return ranked_list, filtered_out
     return ranked_list
+
+
+def search_and_rank_papers_and_repos(
+    query: str = "LLM agent sandbox escape breakout",
+    max_papers: int = 8,
+    max_repos: int = 8,
+    allow_network: bool = True,
+    min_score: float = 0.0,
+    only_novel_enhancements: bool = True,
+    use_llm_extract: bool = False,
+    llm_model_id: Optional[str] = None,
+    strategy: Optional["PaperPipelineStrategy"] = None,
+    timeout_sec: float = 8.0,
+) -> Dict[str, Any]:
+    """
+    Concurrently searches and ranks arXiv papers and GitHub repositories for `query`
+    using a bounded `ThreadPoolExecutor(max_workers=2)`.
+    """
+    from .repo_discovery import search_github_repositories
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_papers = pool.submit(
+            search_and_rank_articles,
+            query=query,
+            max_results=max_papers,
+            min_score=min_score,
+            only_novel_enhancements=only_novel_enhancements,
+            use_llm_extract=use_llm_extract,
+            llm_model_id=llm_model_id,
+            strategy=strategy,
+            allow_network=allow_network,
+        )
+        f_repos = pool.submit(
+            search_github_repositories,
+            topic=query,
+            max_results=max_repos,
+            allow_network=allow_network,
+            timeout_sec=timeout_sec,
+        )
+        papers_res = f_papers.result()
+        repos_res = f_repos.result()
+
+    papers_list = list(papers_res) if isinstance(papers_res, list) else []
+    repos_list = list(repos_res.get("repositories") or []) if isinstance(repos_res, dict) else []
+
+    combined_items: List[Dict[str, Any]] = []
+    for p in papers_list:
+        combined_items.append(
+            {
+                "item_type": "arxiv_paper",
+                "id": p.get("arxiv_id", ""),
+                "title": p.get("title", ""),
+                "url": p.get("url", ""),
+                "score": float(p.get("rank_score", 0.0)),
+                "code_repo_url": p.get("code_repo_url", ""),
+            }
+        )
+    for r in repos_list:
+        combined_items.append(
+            {
+                "item_type": "github_repo",
+                "id": r.get("full_name", ""),
+                "title": r.get("description", "") or r.get("full_name", ""),
+                "url": r.get("html_url", ""),
+                "score": float(r.get("relevance_score", 0.0)),
+                "incompatible_license": bool(r.get("incompatible_license", False)),
+                "discovery_mode": r.get("discovery_mode", "offline_fixture"),
+            }
+        )
+    combined_items.sort(key=lambda item: item["score"], reverse=True)
+
+    return {
+        "query": query,
+        "allow_network": bool(allow_network),
+        "papers": papers_list,
+        "repositories": repos_list,
+        "repo_discovery_mode": repos_res.get("discovery_mode", "offline_fixture") if isinstance(repos_res, dict) else "offline_fixture",
+        "repo_rate_limited": bool(repos_res.get("rate_limited", False)) if isinstance(repos_res, dict) else False,
+        "paper_count": len(papers_list),
+        "repo_count": len(repos_list),
+        "combined_items": combined_items,
+    }
 
 
 def generate_interactive_html(annotated_doc: AnnotatedDocument, output_file: str) -> str:

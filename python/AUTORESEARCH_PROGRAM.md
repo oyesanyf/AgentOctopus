@@ -2,11 +2,32 @@
 
 ## 1. Scope & Non-Redundancy Principle
 
-This autonomous research loop optimizes the **upstream Paper Grounding, Multi-Factor Ranking & Synthesis Policy** in `arxiv-to-code` (`langextract_engine.py` + `python_code_generator.py`), governed by the scoped mutable configuration artifact:
+This autonomous research loop optimizes both:
+1. The **upstream Paper Grounding, Multi-Factor Ranking & Synthesis Policy** in `arxiv-to-code` (`langextract_engine.py` + `python_code_generator.py`), governed by `src/arxiv_to_code/autoresearch_strategy.json` (parsed into validated `PaperPipelineStrategy`) over the immutable 7-paper offline benchmark corpus (6 `BENCHMARK_FALLBACK_PAPERS` + curated edge-case paper `2611.00404`).
+2. The **end-to-end Topic & Repository Autoresearch Loop** (`run_topic_autoresearch_pipeline`) connecting topic-based arXiv + GitHub repository discovery (`repo_discovery.py`), specification extraction (`spec_extractor.py`), Python synthesis (`python_code_generator.py`), downstream `# EVOLVE-BLOCK` evolution (`ShinkaEvolve` + `OpenEvolve` in `evolve_engine.py`), Dream-RSI + Next-Gen RL + RLVR-DAPO (`dream_rsi_engine.py`, `rl_nextgen.py`, `rlvr_dapo_grpo.py`), and non-limiting formal verification (`multi_prover_orchestrator.py`).
 
-- **Mutable Target**: `src/arxiv_to_code/autoresearch_strategy.json` (parsed into validated `PaperPipelineStrategy`)
+---
 
-This loop is strictly non-redundant with `evolve_engine.py` (`--evolves`: ShinkaEvolve + OpenEvolve) and `dream_rsi_engine.py` (`--rl`: Dream-RSI RL), which optimize the downstream `# EVOLVE-BLOCK` (`scan_and_score_payload`) kernel of a single synthesized module. Here, the experiment loop ratchets upstream extraction recall, ranking discrimination, and multi-paper synthesis quality across an immutable 8-paper corpus.
+## 1b. Machine-Parseable Program Directives (`AutoresearchProgramSpec`)
+
+The directives below are parsed fail-closed by `load_autoresearch_program()`. Any directive attempting to disable `FORBIDDEN_SINGLE_TOKEN_MOCKS`, weaken `CharInterval` exactness, clear `CODEBASE_IMPLEMENTED_PAPERS` (including `2610.09167`), or bypass `sandbox_runner.ensure_exec_allowed` is rejected fail-closed.
+
+```yaml
+program_version: 1
+default_max_iterations: 4
+default_budget_seconds: 60.0
+evolve_mode: hybrid
+evolve_generations: 2
+enable_dream_rsi: true
+enable_nextgen_rl: true
+enable_rlvr_dapo: true
+run_provers: true
+mutation_priorities: grounding_patterns, ranking_weights, synthesis_priors, evolve_kernels, rl_policy
+enforce_mock_filter: true
+enforce_char_interval: true
+enforce_novelty_gate: true
+enforce_sandbox_guards: true
+```
 
 ---
 
@@ -61,9 +82,9 @@ Every candidate experiment MUST satisfy all of the following invariants or it is
 
 ## 4. Objective Metric & Keep/Discard Ratchet
 
-- **`grounding_recall_f1`** (`0.0..1.0`): Concept recall and balanced 3-class span precision across the immutable 8-paper corpus (7 `BENCHMARK_FALLBACK_PAPERS` + curated edge-case paper `2611.00404`).
-- **`ranking_ndcg`** (`0.0..1.0`): Normalized Discounted Cumulative Gain (`nDCG@8`) against ground-truth relevance grades while keeping implemented paper `2610.09167` gated at `novelty_delta_score == 0.0`.
-- **`synthesis_layer1_score`** (`0.0..1.0`): Layer-1 deterministic pass rate and domain-grounded multi-token indicator specificity across the 7 non-implemented papers.
+- **`grounding_recall_f1`** (`0.0..1.0`): Concept recall and balanced 3-class span precision across the immutable 7-paper corpus (6 `BENCHMARK_FALLBACK_PAPERS` + curated edge-case paper `2611.00404`).
+- **`ranking_ndcg`** (`0.0..1.0`): Normalized Discounted Cumulative Gain (`nDCG@7`) against ground-truth relevance grades while keeping implemented paper `2610.09167` gated at `novelty_delta_score == 0.0`.
+- **`synthesis_layer1_score`** (`0.0..1.0`): Layer-1 deterministic pass rate and domain-grounded multi-token indicator specificity across the 6 non-implemented papers.
 - **Composite Objective**:
   ```
   pipeline_score = 100.0 * (0.35 * grounding_recall_f1 + 0.30 * ranking_ndcg + 0.35 * synthesis_layer1_score)
@@ -71,4 +92,4 @@ Every candidate experiment MUST satisfy all of the following invariants or it is
 - **Keep/Discard Rule**:
   - Iteration `0` records the baseline strategy (`status = "baseline"`).
   - Iterations `1..N` promote (`status = "keep"`) iff `pipeline_score > best_score + 0.05` and all immutable invariants hold; otherwise they are logged as `status = "discard"` (or `status = "crash"` on validation/runtime failure) and rolled back to `best_strategy`.
-  - Every iteration appends to `autoresearch_results.tsv` and `autoresearch_history.jsonl`.
+  - Paper-ratchet iterations append to `autoresearch_results.tsv` and `autoresearch_history.jsonl`; topic-research runs append to `topic_autoresearch_results.tsv`, `topic_autoresearch_history.jsonl`, and `best_topic_autoresearch_strategy.json`.

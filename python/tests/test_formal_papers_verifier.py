@@ -154,7 +154,7 @@ def test_live_lean_companion_build_cli_and_mcp(tmp_path: Path) -> None:
     lean_info = get_lean_versions(cwd=spec_dir if spec_dir.is_dir() else None)
     hw = detect_live_hardware()
     lean_ready = bool(lean_info["installed"] and hw.free_ram_gb >= 1.5)
-    if lean_ready:
+    if lean_ready and not rep.get("wdac_blocked"):
         assert rep["status"] == "verified"
         assert rep["passed"] is True
         assert rep["lean_build"]["executed"] is True
@@ -175,13 +175,16 @@ def test_live_lean_companion_build_cli_and_mcp(tmp_path: Path) -> None:
         )
     )
     mcp_data = json.loads(mcp_raw)
-    if lean_ready:
+    fp_ver = mcp_data["deterministic_checks"]["formal_papers_verification"]
+    if lean_ready and not rep.get("wdac_blocked"):
         assert mcp_data["verdict"] == "PASS"
         assert mcp_data["deterministic_checks"]["formal_papers_passed"] is True
     else:
         assert mcp_data["verdict"] == "FAIL"
         assert mcp_data["deterministic_checks"]["formal_papers_passed"] is False
-        assert mcp_data["deterministic_checks"]["formal_papers_verification"]["status"] == "skipped_unverified"
+        assert fp_ver["status"] == "skipped_unverified"
+        if rep.get("wdac_blocked"):
+            assert fp_ver["wdac_blocked"] is True
 
     prov_raw = asyncio.run(provision_lean_and_formal_papers(auto_install_lean=False))
     prov_data = json.loads(prov_raw)

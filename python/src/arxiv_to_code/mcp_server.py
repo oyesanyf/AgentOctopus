@@ -21,7 +21,11 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
-from .autoresearch_engine import run_autoresearch_paper_pipeline as _run_autoresearch_paper_pipeline_impl
+from .autoresearch_engine import (
+    PaperPipelineStrategy as _PaperPipelineStrategy,
+    run_autoresearch_paper_pipeline as _run_autoresearch_paper_pipeline_impl,
+    run_topic_autoresearch_pipeline as _run_topic_autoresearch_pipeline_impl,
+)
 from .code_repair import auto_repair_generated_code as _auto_repair_generated_code_impl
 from .dream_rsi_engine import (
     ReplayWorldPool as _ReplayWorldPool,
@@ -51,6 +55,7 @@ from .langextract_engine import (
     lx,
     normalize_arxiv_id,
     search_and_rank_articles,
+    search_and_rank_papers_and_repos,
 )
 from .lean_provisioner import (
     DEFAULT_LEAN_TOOLCHAIN,
@@ -70,9 +75,13 @@ from .ollama_provisioner import (
 )
 from .panel_verifier import run_model_panel_verification as _run_model_panel_verification_impl
 from .multi_prover_orchestrator import run_multi_ecosystem_verification as _run_multi_ecosystem_verification_impl
-from .python_code_generator import synthesize_production_python_code
+from .python_code_generator import synthesize_code_from_repo, synthesize_production_python_code
+from .repo_discovery import (
+    fetch_github_repo_context,
+    parse_github_repo_slug,
+)
 from .sandbox_runner import ensure_exec_allowed
-from .spec_extractor import extract_paper_specification
+from .spec_extractor import extract_paper_specification, extract_repo_specification
 from .swarm import run_langgraph_research_swarm
 from .verifier_provisioner import (
     detect_all_verifiers as _detect_all_verifiers_impl,
@@ -145,6 +154,19 @@ async def arxiv_to_code_status() -> str:
     """
     router = DynaRotModelRouter()
     routing = router.route()
+    lean_cwd = (
+        Path(__file__).resolve().parents[2] / "formal" / "lean4"
+        if (Path(__file__).resolve().parents[2] / "formal" / "lean4").is_dir()
+        else None
+    )
+    lean_info = get_lean_versions(cwd=lean_cwd)
+    lean_wdac_blocked = bool(lean_info.get("wdac_blocked", False))
+    lean_bins = lean_info.get("binaries") or {}
+    lean_rcs = lean_info.get("exit_codes") or {}
+    lake_available = bool((not lean_wdac_blocked) and lean_bins.get("lake") and lean_rcs.get("lake") == 0)
+    lean_available = bool((not lean_wdac_blocked) and lean_bins.get("lean") and lean_rcs.get("lean") == 0)
+    ollama_available = routing.routed_by == "modelfusion_dynarot_quorum_calibrated"
+    gpu_or_cpu_mode = "gpu" if routing.hardware.get("has_usable_gpu") else "cpu"
     return json.dumps(
         {
             "server": "arxiv-to-code",
@@ -157,6 +179,11 @@ async def arxiv_to_code_status() -> str:
             "langextract_installed": getattr(lx, "__version__", "not_installed") != "not_installed",
             "arxiv_client": "stdlib_urllib_atom",
             "arxiv_version": getattr(arxiv, "__version__", "2.1.3-atom-stdlib"),
+            "lean_wdac_blocked": lean_wdac_blocked,
+            "lake_available": lake_available,
+            "lean_available": lean_available,
+            "ollama_available": ollama_available,
+            "gpu_or_cpu_mode": gpu_or_cpu_mode,
             "modelfusion_dynarot": routing.to_dict(),
             "ranking_factors": {
                 "grounded_vector_density_max": 35.0,
@@ -173,13 +200,7 @@ async def arxiv_to_code_status() -> str:
                 "defense_countermeasure",
             ],
             "codebase_implemented_papers": CODEBASE_IMPLEMENTED_PAPERS,
-            "lean_toolchain": get_lean_versions(
-                cwd=(
-                    Path(__file__).resolve().parents[2] / "formal" / "lean4"
-                    if (Path(__file__).resolve().parents[2] / "formal" / "lean4").is_dir()
-                    else None
-                )
-            ),
+            "lean_toolchain": lean_info,
             "formal_papers_hub": FormalPapersHubIndex().inventory_summary(),
             "formal_verifiers": _detect_all_verifiers_impl(),
         },
@@ -248,13 +269,42 @@ async def search_and_rank_arxiv_papers(
     only_novel_enhancements: bool = True,
     evolve: bool = False,
     evolve_mode: str = "hybrid",
+    generations: int = 3,
+    num_islands: int = 3,
+    evolve_count: int = 1,
+    use_ollama_llm: bool = False,
+    allow_unsandboxed: bool = False,
+    verify_formal_gate: bool = True,
+    run_formal_provers: bool = False,
+    include_github_repos: bool = False,
+    max_repos: int = 5,
 ) -> str:
     """
-    Search arXiv for research papers, extract 3-class source-grounded spans using Google
-    LangExtract, rank papers from highest to lowest (0-100 score), synthesize runnable
-    production Python code for each paper, and optionally evolve the code with ShinkaEvolve + OpenEvolve.
+    Search arXiv for research papers (and optionally GitHub repositories), extract 3-class
+    source-grounded spans using Google LangExtract, rank papers from highest to lowest (0-100 score),
+    synthesize runnable production Python code for each paper, and optionally evolve the code with
+    ShinkaEvolve + OpenEvolve.
     """
     try:
+        if evolve and use_ollama_llm:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                allow_unsandboxed=bool(allow_unsandboxed),
+                operation="MCP search_and_rank_arxiv_papers(evolve=True, use_ollama_llm=True)",
+            )
+        github_repositories: List[Dict[str, Any]] = []
+        repo_discovery_mode: Optional[str] = None
+        if include_github_repos:
+            combined = search_and_rank_papers_and_repos(
+                query=query,
+                max_papers=max(1, min(int(max_results), 25)),
+                max_repos=max(1, min(int(max_repos), 25)),
+                allow_network=True,
+                min_score=float(min_score),
+                only_novel_enhancements=bool(only_novel_enhancements),
+            )
+            github_repositories = list(combined.get("repositories") or [])
+            repo_discovery_mode = str(combined.get("repo_discovery_mode") or "offline_fixture")
         ranked, filtered_out = search_and_rank_articles(
             query=query,
             max_results=max(1, min(int(max_results), 25)),
@@ -269,6 +319,9 @@ async def search_and_rank_arxiv_papers(
             "| Rank | arXiv ID | Score | Priority Tier | Title | Code Repo | Language |",
             "|:---:|:---:|:---:|:---:|:---|:---|:---:|",
         ]
+        eff_gens = max(1, int(generations))
+        eff_islands = max(1, int(num_islands))
+        eff_evolve_count = max(1, int(evolve_count))
         for item in ranked:
             paper_spec = extract_paper_specification(item, fetch_full_text=False)
             py_bundle = synthesize_production_python_code(item, item.get("extractions", []), spec=paper_spec)
@@ -294,9 +347,14 @@ async def search_and_rank_arxiv_papers(
                         seed_python_code=py_bundle["production_python_code"],
                         arxiv_id=py_bundle["clean_arxiv_id"],
                         mode=evolve_mode,
-                        generations=3,
-                        num_islands=3,
+                        generations=eff_gens,
+                        num_islands=eff_islands,
+                        evolve_count=eff_evolve_count,
                         dynarot_decision=dynarot_decision,
+                        use_ollama_llm=bool(use_ollama_llm),
+                        allow_unsandboxed=bool(allow_unsandboxed),
+                        verify_formal_gate=bool(verify_formal_gate),
+                        run_formal_provers=bool(run_formal_provers),
                     )
                 else:
                     reason = (
@@ -312,19 +370,30 @@ async def search_and_rank_arxiv_papers(
                 f"`{item['priority_tier']}` | {title_trunc} | {repo_str} | `Python` |"
             )
 
-        return json.dumps(
-            {
-                "query": query,
-                "total_ranked": len(ranked),
-                "only_novel_enhancements": only_novel_enhancements,
-                "evolve_enabled": evolve,
-                "dynarot_model_routing": dynarot_decision.to_dict(),
-                "ranked_markdown_table": "\n".join(lines),
-                "ranked_articles": ranked,
-                "filtered_out_already_implemented": filtered_out,
+        payload: Dict[str, Any] = {
+            "query": query,
+            "total_ranked": len(ranked),
+            "only_novel_enhancements": only_novel_enhancements,
+            "evolve_enabled": evolve,
+            "evolve_config": {
+                "evolve_mode": evolve_mode,
+                "generations": eff_gens,
+                "num_islands": eff_islands,
+                "evolve_count": eff_evolve_count,
+                "use_ollama_llm": bool(use_ollama_llm),
+                "verify_formal_gate": bool(verify_formal_gate),
+                "run_formal_provers": bool(run_formal_provers),
             },
-            indent=2,
-        )
+            "dynarot_model_routing": dynarot_decision.to_dict(),
+            "ranked_markdown_table": "\n".join(lines),
+            "ranked_articles": ranked,
+            "filtered_out_already_implemented": filtered_out,
+        }
+        if include_github_repos:
+            payload["include_github_repos"] = True
+            payload["repo_discovery_mode"] = repo_discovery_mode
+            payload["github_repositories"] = github_repositories
+        return json.dumps(payload, indent=2)
     except Exception as exc:
         return json.dumps({"error": str(exc), "query": query}, indent=2)
 
@@ -379,6 +448,51 @@ def _validate_mcp_path_root(
     if not _is_path_within_any(os.path.normcase(str(resolved)), resolved_roots_nc):
         return None, denied
     return resolved, None
+
+
+def _validate_mcp_repo_url(raw_repo_url: str) -> Tuple[Optional[str], bool, Optional[str]]:
+    """
+    Validates `repo_url` passed to MCP tools:
+      - Allows strict GitHub HTTPS URLs (`https://github.com/<owner>/<repo>`) or `<owner>/<repo>` slugs
+        without ever touching the local filesystem (`allow_local_path=False`).
+      - Rejects non-GitHub URLs, non-HTTPS schemes, SSRF hosts, and traversal/control characters.
+      - Allows local repository directories ONLY when strictly inside `ARXIV_TO_CODE_ALLOWED_DOC_ROOT`
+        (or `cwd` if unset) via lexical + resolved containment before disk stat (`allow_local_path=True`).
+    """
+    cleaned = (raw_repo_url or "").strip()
+    if not cleaned or any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
+        return None, False, f"Access denied: invalid repo_url {raw_repo_url!r}."
+
+    # Reject any non-GitHub / non-HTTPS scheme URLs immediately (no filesystem fallback)
+    if "://" in cleaned:
+        try:
+            owner, repo = parse_github_repo_slug(cleaned)
+            return f"{owner}/{repo}", False, None
+        except ValueError as exc:
+            return None, False, f"Access denied: disallowed repo_url '{raw_repo_url}' ({exc})."
+
+    # Reject obvious local-path syntax before slug parsing unless validated against allowed doc root
+    looks_local = (
+        cleaned.startswith(("/", "\\", "./", "../", ".\\", "..\\", "~/"))
+        or "\\" in cleaned
+        or (len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":")
+    )
+    if not looks_local:
+        try:
+            owner, repo = parse_github_repo_slug(cleaned)
+            return f"{owner}/{repo}", False, None
+        except ValueError:
+            pass
+
+    resolved, err = _validate_mcp_path_root(
+        cleaned,
+        "ARXIV_TO_CODE_ALLOWED_DOC_ROOT",
+        "repo_url",
+        default_cwd=True,
+    )
+    if err is not None or resolved is None:
+        return None, False, err or f"Access denied: disallowed repo_url '{raw_repo_url}'."
+    return str(resolved), True, None
 
 
 @server.tool()
@@ -512,6 +626,14 @@ async def generate_python_code_from_paper(
     evolve: bool = False,
     evolve_mode: str = "hybrid",
     generations: int = 4,
+    num_islands: int = 3,
+    evolve_count: int = 1,
+    use_ollama_llm: bool = False,
+    verify_formal_gate: bool = True,
+    run_formal_provers: bool = False,
+    repo_url: Optional[str] = None,
+    apply_autoresearch_strategy: bool = False,
+    optimize_with_rl: bool = False,
     use_rl: bool = False,
     rl_cycles: int = 3,
     verify_llm: bool = False,
@@ -527,54 +649,124 @@ async def generate_python_code_from_paper(
     allow_unsandboxed: bool = False,
 ) -> str:
     """
-    Fetch an arXiv paper by ID (e.g. '2608.15888' or '2603.02277'), run Google LangExtract
-    3-class character-interval source grounding, synthesize complete production Python code
-    with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` markers and unit tests, optionally
-    evolve it with ShinkaEvolve + OpenEvolve, optionally optimize with Dream-RSI RL (`use_rl=True`),
-    optionally verify it with Ruff + mypy --strict + property-based fuzzing + pytest + LLM judge,
-    and optionally auto-repair any failing gate (`auto_repair=True`).
+    Fetch an arXiv paper by ID (e.g. '2608.15888' or '2603.02277') or GitHub repository
+    (`repo_url`), run Google LangExtract 3-class character-interval source grounding, synthesize
+    complete production Python code with `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` markers
+    and unit tests, optionally apply the autoresearch strategy, evolve it with ShinkaEvolve +
+    OpenEvolve, optionally optimize with Dream-RSI RL (`use_rl=True` / `optimize_with_rl=True`),
+    verify with Ruff + mypy + fuzzing + pytest + LLM judge, and auto-repair failing gates.
     """
     try:
-        clean_id = normalize_arxiv_id(arxiv_id)
-        paper = fetch_paper_by_id(clean_id)
-        if not paper:
-            return json.dumps({"error": f"Paper not found for arXiv ID: {clean_id}"}, indent=2)
+        clean_repo_ref: Optional[str] = None
+        allow_local_repo = False
+        if repo_url is not None and repo_url.strip():
+            clean_repo_ref, allow_local_repo, repo_err = _validate_mcp_repo_url(repo_url)
+            if repo_err is not None or clean_repo_ref is None:
+                return json.dumps({"error": repo_err, "repo_url": repo_url}, indent=2)
 
-        extractions, _ = extract_grounded_breakouts(paper)
-        rank_info = compute_article_rank(paper, extractions)
-        paper["code_repo_url"] = rank_info.get("code_repo_url", paper.get("code_repo_url", ""))
-
-        if auto_repair or synth_llm:
+        if auto_repair or synth_llm or (evolve and use_ollama_llm):
             ensure_exec_allowed(
                 untrusted_llm=True,
                 allow_unsandboxed=bool(allow_unsandboxed),
-                operation="MCP generate_python_code_from_paper(auto_repair=True / synth_llm=True)",
+                operation="MCP generate_python_code_from_paper(auto_repair / synth_llm / use_ollama_llm)",
             )
-        paper_spec = extract_paper_specification(
-            paper,
-            fetch_full_text=bool(fetch_full_text or extract_spec_llm),
-            use_llm=bool(extract_spec_llm),
-        )
-        code_bundle = synthesize_production_python_code(
-            paper,
-            extractions,
-            output_dir=output_dir.strip() or None,
-            spec=paper_spec,
-            use_llm_synth=bool(synth_llm),
-            llm_synth_model=synth_llm_model.strip() or None,
-            max_llm_synth_attempts=max(1, int(max_llm_synth_attempts)),
-            allow_unsandboxed=bool(allow_unsandboxed),
-        )
+
+        active_strategy: Optional[_PaperPipelineStrategy] = None
+        autoresearch_summary: Optional[Dict[str, Any]] = None
+        if apply_autoresearch_strategy:
+            ar_res = _run_autoresearch_paper_pipeline_impl(
+                max_iterations=1,
+                budget_seconds=10.0,
+                use_llm=False,
+                out_dir=output_dir.strip() or None,
+                benchmark_iterations=4,
+            )
+            active_strategy = _PaperPipelineStrategy.from_dict(ar_res["best_strategy"])
+            autoresearch_summary = {
+                "status": ar_res.get("status"),
+                "baseline_score": ar_res.get("baseline_score"),
+                "best_score": ar_res.get("best_score"),
+                "invariants_all_satisfied": ar_res.get("invariants_all_satisfied"),
+            }
 
         router = DynaRotModelRouter()
-        dynarot_decision = router.route(prompt=f"Generate and evolve Python code for arXiv:{clean_id}")
+        eff_gens = max(1, int(generations))
+        eff_islands = max(1, int(num_islands))
+        eff_evolve_count = max(1, int(evolve_count))
+        eff_use_rl = bool(use_rl or optimize_with_rl)
+
+        if clean_repo_ref is not None:
+            repo_ctx = fetch_github_repo_context(
+                clean_repo_ref,
+                allow_network=True,
+                allow_local_path=allow_local_repo,
+            )
+            paper_spec = extract_repo_specification(
+                repo_ctx,
+                allow_network=True,
+                allow_local_path=allow_local_repo,
+                use_llm=bool(extract_spec_llm),
+            )
+            clean_id = paper_spec.arxiv_id
+            paper = {
+                "arxiv_id": clean_id,
+                "title": paper_spec.title,
+                "summary": repo_ctx.readme_excerpt or repo_ctx.architecture_summary or repo_ctx.repo.description,
+                "authors": list(paper_spec.authors),
+                "code_repo_url": repo_ctx.repo.html_url,
+                "has_code_repo": True,
+                "published_year": 2026,
+            }
+            extractions, _ = extract_grounded_breakouts(paper, strategy=active_strategy)
+            rank_info = compute_article_rank(paper, extractions, strategy=active_strategy)
+            code_bundle = synthesize_code_from_repo(
+                repo_ctx,
+                spec=paper_spec,
+                use_llm=bool(synth_llm),
+                allow_network=True,
+                allow_local_path=allow_local_repo,
+                output_dir=output_dir.strip() or None,
+                strategy=active_strategy,
+                llm_synth_model=synth_llm_model.strip() or None,
+                max_llm_synth_attempts=max(1, int(max_llm_synth_attempts)),
+                allow_unsandboxed=bool(allow_unsandboxed),
+                verify_formal_provers=bool(run_formal_provers),
+            )
+            dynarot_decision = router.route(prompt=f"Generate and evolve Python code for {clean_id}")
+        else:
+            clean_id = normalize_arxiv_id(arxiv_id)
+            fetched_paper = fetch_paper_by_id(clean_id)
+            if not fetched_paper:
+                return json.dumps({"error": f"Paper not found for arXiv ID: {clean_id}"}, indent=2)
+            paper = fetched_paper
+            extractions, _ = extract_grounded_breakouts(paper, strategy=active_strategy)
+            rank_info = compute_article_rank(paper, extractions, strategy=active_strategy)
+            paper["code_repo_url"] = rank_info.get("code_repo_url", paper.get("code_repo_url", ""))
+            paper_spec = extract_paper_specification(
+                paper,
+                fetch_full_text=bool(fetch_full_text or extract_spec_llm),
+                use_llm=bool(extract_spec_llm),
+            )
+            code_bundle = synthesize_production_python_code(
+                paper,
+                extractions,
+                output_dir=output_dir.strip() or None,
+                strategy=active_strategy,
+                spec=paper_spec,
+                use_llm_synth=bool(synth_llm),
+                llm_synth_model=synth_llm_model.strip() or None,
+                max_llm_synth_attempts=max(1, int(max_llm_synth_attempts)),
+                allow_unsandboxed=bool(allow_unsandboxed),
+                verify_formal_provers=bool(run_formal_provers),
+            )
+            dynarot_decision = router.route(prompt=f"Generate and evolve Python code for arXiv:{clean_id}")
 
         baseline_verified: Optional[bool] = None
         can_optimize = True
-        if evolve or use_rl:
+        if evolve or eff_use_rl:
             base_det = _run_deterministic_code_verification(
                 code_bundle["production_python_code"],
-                arxiv_id=clean_id,
+                arxiv_id=code_bundle["clean_arxiv_id"],
             )
             baseline_verified = not _evaluate_deterministic_hard_fail(base_det)
             det_status = str(code_bundle.get("detector_status", "unknown"))
@@ -588,13 +780,18 @@ async def generate_python_code_from_paper(
         if evolve and can_optimize:
             evolution_report = run_combined_shinka_openevolve(
                 seed_python_code=code_bundle["production_python_code"],
-                arxiv_id=clean_id,
+                arxiv_id=code_bundle["clean_arxiv_id"],
                 mode=evolve_mode,
-                generations=generations,
-                num_islands=3,
+                generations=eff_gens,
+                num_islands=eff_islands,
+                evolve_count=eff_evolve_count,
                 elites_dir=output_dir.strip() or None,
                 dynarot_decision=dynarot_decision,
+                use_ollama_llm=bool(use_ollama_llm),
                 allow_unsandboxed=bool(allow_unsandboxed),
+                verify_formal_gate=bool(verify_formal_gate),
+                run_formal_provers=bool(run_formal_provers),
+                strategy=active_strategy,
             )
         elif evolve:
             evolution_report = {
@@ -603,7 +800,7 @@ async def generate_python_code_from_paper(
             }
 
         rl_report = None
-        if use_rl and can_optimize:
+        if eff_use_rl and can_optimize:
             rl_seed = (
                 evolution_report["champion_candidate"]["source_code"]
                 if (evolution_report is not None and "champion_candidate" in evolution_report)
@@ -611,7 +808,7 @@ async def generate_python_code_from_paper(
             )
             rl_raw = _run_dream_rsi_rl_impl(
                 seed_python_code=rl_seed,
-                arxiv_id=clean_id,
+                arxiv_id=code_bundle["clean_arxiv_id"],
                 rl_cycles=max(1, int(rl_cycles)),
                 rl_budget=10,
                 dream_candidates=18,
@@ -619,9 +816,14 @@ async def generate_python_code_from_paper(
                 benchmark_seeds=5,
                 dynarot_decision=dynarot_decision,
                 show_progress=False,
+                enable_experience_handoff=bool(optimize_with_rl),
+                enable_skill_coevolution=bool(optimize_with_rl),
+                verify_formal_gate=bool(verify_formal_gate),
+                run_formal_provers=bool(run_formal_provers),
+                strategy_dict=active_strategy.to_dict() if active_strategy is not None else None,
             )
             rl_report = {k: v for k, v in rl_raw.items() if k != "replay_worlds_serialized"}
-        elif use_rl:
+        elif eff_use_rl:
             rl_report = {
                 "skipped": True,
                 "reason": "baseline_verification_failed" if baseline_verified is False else "unsupported_or_no_detector",
@@ -631,7 +833,7 @@ async def generate_python_code_from_paper(
         if verify_llm or auto_repair:
             base_m = evaluate_python_candidate(
                 code_bundle["production_python_code"],
-                candidate_id=f"mcp-synth-{clean_id}",
+                candidate_id=f"mcp-synth-{code_bundle['clean_arxiv_id']}",
             )
             cands = [
                 (
@@ -681,30 +883,30 @@ async def generate_python_code_from_paper(
         if verify_lean and verification_report is None:
             formal_papers_verification = verify_generated_code_with_formal_papers(
                 source_code=code_bundle["production_python_code"],
-                arxiv_id=clean_id,
+                arxiv_id=code_bundle["clean_arxiv_id"],
                 extractions=extractions,
             )
 
-        return json.dumps(
-            {
-                "arxiv_id": paper["arxiv_id"],
-                "title": paper["title"],
-                "rank_score": rank_info["total_score"],
-                "priority_tier": rank_info["priority_tier"],
-                "baseline_verified": baseline_verified,
-                "dynarot_model_routing": dynarot_decision.to_dict(),
-                "grounded_extractions": extractions,
-                "generated_python_code": code_bundle,
-                "evolution_report": evolution_report,
-                "rl_report": rl_report,
-                "verification_report": verification_report,
-                "formal_papers_verification": formal_papers_verification,
-                "printable_code_bundle_markdown": code_bundle["printable_code_bundle_markdown"],
-            },
-            indent=2,
-        )
+        out_payload: Dict[str, Any] = {
+            "arxiv_id": paper["arxiv_id"],
+            "title": paper["title"],
+            "rank_score": rank_info["total_score"],
+            "priority_tier": rank_info["priority_tier"],
+            "baseline_verified": baseline_verified,
+            "dynarot_model_routing": dynarot_decision.to_dict(),
+            "grounded_extractions": extractions,
+            "generated_python_code": code_bundle,
+            "evolution_report": evolution_report,
+            "rl_report": rl_report,
+            "verification_report": verification_report,
+            "formal_papers_verification": formal_papers_verification,
+            "printable_code_bundle_markdown": code_bundle["printable_code_bundle_markdown"],
+        }
+        if autoresearch_summary is not None:
+            out_payload["autoresearch_strategy_summary"] = autoresearch_summary
+        return json.dumps(out_payload, indent=2)
     except Exception as exc:
-        return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
+        return json.dumps({"error": str(exc), "arxiv_id": arxiv_id, "repo_url": repo_url}, indent=2)
 
 
 # =============================================================================
@@ -720,14 +922,24 @@ async def evolve_python_code(
     num_islands: int = 3,
     evolve_count: int = 1,
     elites_dir: str = "",
+    use_ollama_llm: bool = False,
+    allow_unsandboxed: bool = False,
+    verify_formal_gate: bool = True,
+    run_formal_provers: bool = False,
 ) -> str:
     """
     Runs `evolve_count` cycles of the combined ShinkaEvolve + OpenEvolve evolutionary search pipeline
     on a standalone Python file (or synthesizes one from `arxiv_id` first if `python_source_code` is omitted).
     Supports `sequential` (Stage 1 ShinkaEvolve -> Stage 2 OpenEvolve MAP-Elites),
-    `parallel` (cross-pollinating ensemble sharing `elites_dir`), and `hybrid` modes.
+    `parallel` (cross-pollinating ensemble sharing `elites_dir`), `hybrid`, `shinka`, and `openevolve` modes.
     """
     try:
+        if use_ollama_llm:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                allow_unsandboxed=bool(allow_unsandboxed),
+                operation="MCP evolve_python_code(use_ollama_llm=True)",
+            )
         clean_id = normalize_arxiv_id(arxiv_id) or "2603.02277"
         if not python_source_code.strip():
             paper = fetch_paper_by_id(clean_id)
@@ -751,6 +963,10 @@ async def evolve_python_code(
             evolve_count=max(1, int(evolve_count)),
             elites_dir=elites_dir.strip() or None,
             dynarot_decision=dynarot_decision,
+            use_ollama_llm=bool(use_ollama_llm),
+            allow_unsandboxed=bool(allow_unsandboxed),
+            verify_formal_gate=bool(verify_formal_gate),
+            run_formal_provers=bool(run_formal_provers),
         )
         return json.dumps(report, indent=2)
     except Exception as exc:
@@ -797,6 +1013,15 @@ async def run_langgraph_arxiv_to_code_swarm(
     min_score: float = 0.0,
     only_novel_enhancements: bool = True,
     evolve_mode: str = "hybrid",
+    generations: int = 3,
+    num_islands: int = 3,
+    evolve_count: int = 1,
+    use_ollama_llm: bool = False,
+    allow_unsandboxed: bool = False,
+    repo_url: Optional[str] = None,
+    enable_autoresearch: bool = False,
+    enable_dream_rsi: bool = True,
+    enable_nextgen_rl: bool = True,
 ) -> str:
     """
     Executes the 4-Arm HMAC-SHA256 signed ArXiv-to-Code Swarm (linear Python pipeline;
@@ -808,17 +1033,42 @@ async def run_langgraph_arxiv_to_code_swarm(
     4. `arm_4_shinka_openevolve_optimizer`
     """
     try:
+        clean_repo_ref: Optional[str] = None
+        if repo_url is not None and repo_url.strip():
+            clean_repo_ref, allow_local_repo, repo_err = _validate_mcp_repo_url(repo_url)
+            if repo_err is not None or clean_repo_ref is None:
+                return json.dumps({"error": repo_err, "repo_url": repo_url}, indent=2)
+            if allow_local_repo:
+                return json.dumps(
+                    {
+                        "error": (
+                            "Access denied: swarm repo_url must be a GitHub repository slug or HTTPS URL "
+                            f"(got local path '{repo_url}')."
+                        ),
+                        "repo_url": repo_url,
+                    },
+                    indent=2,
+                )
         res = run_langgraph_research_swarm(
             query=query,
-            arxiv_id=arxiv_id or None,
+            arxiv_id=(arxiv_id or None) if clean_repo_ref is None else None,
             max_results=max_results,
             min_score=min_score,
             only_novel_enhancements=only_novel_enhancements,
             evolve_mode=evolve_mode,
+            generations=max(1, int(generations)),
+            num_islands=max(1, int(num_islands)),
+            evolve_count=max(1, int(evolve_count)),
+            use_ollama_llm=bool(use_ollama_llm),
+            allow_unsandboxed=bool(allow_unsandboxed),
+            repo_url=clean_repo_ref,
+            enable_autoresearch=bool(enable_autoresearch),
+            enable_dream_rsi=bool(enable_dream_rsi),
+            enable_nextgen_rl=bool(enable_nextgen_rl),
         )
         return json.dumps(res, indent=2)
     except Exception as exc:
-        return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
+        return json.dumps({"error": str(exc), "arxiv_id": arxiv_id, "repo_url": repo_url}, indent=2)
 
 
 # =============================================================================
@@ -963,13 +1213,16 @@ async def optimize_code_with_dream_rsi_rl(
     use_llm_dreaming: bool = False,
     benchmark_seeds: int = 7,
     trace_pool_dir: str = "",
+    include_evolve: bool = False,
+    strategy_override: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Runs Dream-RSI Reinforcement Learning Recursive Self-Improvement (arXiv:2609.14858)
-    over generated Python code: builds real online DiscoveryTree rollouts, converts them
-    into frozen zero-cost Replay Worlds, optimizes meta-exploration policies offline via
-    dreaming, and reports a standardized 5-baseline 95% Student-t CI empirical benchmark
-    (Disabled, Random, Heuristic, NoLearning, DreamRSI_Learned) with explicit backend labeling.
+    over generated Python code (optionally preceded by ShinkaEvolve + OpenEvolve when
+    `include_evolve=True` and guided by `strategy_override`): builds real online DiscoveryTree
+    rollouts, converts them into frozen zero-cost Replay Worlds, optimizes meta-exploration
+    policies offline via dreaming, and reports a standardized 5-baseline 95% Student-t CI
+    empirical benchmark with explicit backend labeling.
     """
     try:
         if use_llm_dreaming:
@@ -978,17 +1231,43 @@ async def optimize_code_with_dream_rsi_rl(
                 operation="MCP optimize_code_with_dream_rsi_rl(use_llm_dreaming=True)",
             )
         clean_id = normalize_arxiv_id(arxiv_id) or "2608.15888"
+        strategy_obj: Optional[_PaperPipelineStrategy] = (
+            _PaperPipelineStrategy.from_dict(strategy_override)
+            if strategy_override is not None
+            else None
+        )
         if not python_source_code.strip():
             paper = fetch_paper_by_id(clean_id)
             if not paper:
                 return json.dumps({"error": f"Paper not found for arXiv ID: {clean_id}"}, indent=2)
-            extractions, _ = extract_grounded_breakouts(paper)
+            extractions, _ = extract_grounded_breakouts(paper, strategy=strategy_obj)
             paper_spec = extract_paper_specification(paper, fetch_full_text=False)
-            bundle = synthesize_production_python_code(paper, extractions, spec=paper_spec)
+            bundle = synthesize_production_python_code(
+                paper,
+                extractions,
+                spec=paper_spec,
+                strategy=strategy_obj,
+            )
             python_source_code = bundle["production_python_code"]
 
+        evolve_report: Optional[Dict[str, Any]] = None
+        seed_for_rl = python_source_code
+        if include_evolve:
+            evolve_report = run_combined_shinka_openevolve(
+                seed_python_code=python_source_code,
+                arxiv_id=clean_id,
+                mode="hybrid",
+                generations=2,
+                num_islands=2,
+                evolve_count=1,
+                strategy=strategy_obj,
+            )
+            evo_champ = str((evolve_report.get("champion_candidate") or {}).get("source_code") or "")
+            if evo_champ:
+                seed_for_rl = evo_champ
+
         report = _run_dream_rsi_rl_impl(
-            seed_python_code=python_source_code,
+            seed_python_code=seed_for_rl,
             arxiv_id=clean_id,
             rl_cycles=max(1, int(rl_cycles)),
             rl_budget=max(2, int(rl_budget)),
@@ -997,8 +1276,11 @@ async def optimize_code_with_dream_rsi_rl(
             benchmark_seeds=max(3, int(benchmark_seeds)),
             trace_pool_dir=trace_pool_dir.strip() or None,
             show_progress=False,
+            strategy_dict=strategy_obj.to_dict() if strategy_obj is not None else None,
         )
         clean_report = {k: v for k, v in report.items() if k != "replay_worlds_serialized"}
+        if evolve_report is not None:
+            clean_report["evolve_report"] = evolve_report
         return json.dumps(clean_report, indent=2)
     except Exception as exc:
         return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
@@ -1076,24 +1358,89 @@ async def autoresearch_paper_pipeline(
     output_dir: str = "generated/autoresearch",
     seed: int = 42,
     model_id: str = "",
+    topic: Optional[str] = None,
+    arxiv_id: Optional[str] = None,
+    repo_url: Optional[str] = None,
+    time_budget_seconds: Optional[float] = None,
+    program_path: Optional[str] = None,
+    evolve_mode: str = "hybrid",
+    enable_dream_rsi: bool = True,
+    enable_nextgen_rl: bool = True,
+    enable_rlvr_dapo: bool = True,
+    run_provers: bool = True,
+    allow_unsandboxed: bool = False,
+    container_runner: Optional[str] = None,
 ) -> str:
     """
-    Runs the local autonomous research loop (`autoresearch`) over the upstream Paper Grounding,
-    Multi-Factor Ranking & Synthesis Policy (`autoresearch_strategy.json`) against the immutable
-    7-paper corpus, enforcing exact CharInterval grounding, strict 2610.09167 novelty gating,
-    and Layer-1 deterministic code verification, and emitting TSV/JSONL keep/discard audit logs.
+    Runs the local autonomous research loop (`autoresearch`).
+    When `topic`, `arxiv_id`, `repo_url`, `program_path`, or `time_budget_seconds` is provided,
+    executes the unified end-to-end topic/repository autoresearch pipeline (`run_topic_autoresearch_pipeline`)
+    chaining discovery, synthesis, ShinkaEvolve + OpenEvolve, Dream-RSI, NextGen RL, RLVR-DAPO, and
+    formal gates. Otherwise preserves the legacy 7-paper strategy ratchet (`run_autoresearch_paper_pipeline`).
     """
     try:
-        report = _run_autoresearch_paper_pipeline_impl(
+        clean_topic = topic.strip() if isinstance(topic, str) and topic.strip() else None
+        clean_arxiv = arxiv_id.strip() if isinstance(arxiv_id, str) and arxiv_id.strip() else None
+        clean_repo_raw = repo_url.strip() if isinstance(repo_url, str) and repo_url.strip() else None
+        clean_prog_raw = program_path.strip() if isinstance(program_path, str) and program_path.strip() else None
+
+        is_topic_mode = any(
+            x is not None
+            for x in (clean_topic, clean_arxiv, clean_repo_raw, clean_prog_raw, time_budget_seconds)
+        )
+        if not is_topic_mode:
+            report = _run_autoresearch_paper_pipeline_impl(
+                max_iterations=int(max_iterations),
+                budget_seconds=float(budget_seconds),
+                use_llm=bool(use_llm),
+                out_dir=output_dir.strip() or "generated/autoresearch",
+                seed=int(seed),
+                model_id=model_id.strip() or None,
+            )
+            summary = {k: v for k, v in report.items() if k != "history"}
+            return json.dumps(summary, indent=2)
+
+        validated_repo: Optional[str] = None
+        allow_local_repo = False
+        if clean_repo_raw is not None:
+            validated_repo, allow_local_repo, repo_err = _validate_mcp_repo_url(clean_repo_raw)
+            if repo_err is not None or validated_repo is None:
+                return json.dumps({"error": repo_err, "repo_url": repo_url}, indent=2)
+
+        validated_program: Optional[Path] = None
+        if clean_prog_raw is not None:
+            validated_program, prog_err = _validate_mcp_path_root(
+                clean_prog_raw,
+                "ARXIV_TO_CODE_ALLOWED_DOC_ROOT",
+                "program_path",
+                default_cwd=True,
+            )
+            if prog_err is not None or validated_program is None:
+                return json.dumps({"error": prog_err, "program_path": program_path}, indent=2)
+
+        topic_report = _run_topic_autoresearch_pipeline_impl(
+            topic=clean_topic,
+            arxiv_id=clean_arxiv,
+            repo_url=validated_repo,
             max_iterations=int(max_iterations),
             budget_seconds=float(budget_seconds),
+            time_budget_seconds=time_budget_seconds,
+            program_path=validated_program,
+            evolve_mode=evolve_mode,
+            enable_dream_rsi=bool(enable_dream_rsi),
+            enable_nextgen_rl=bool(enable_nextgen_rl),
+            enable_rlvr_dapo=bool(enable_rlvr_dapo),
+            run_provers=bool(run_provers),
+            allow_network=True,
+            allow_local_repo_path=allow_local_repo,
             use_llm=bool(use_llm),
-            out_dir=output_dir.strip() or "generated/autoresearch",
+            allow_unsandboxed=bool(allow_unsandboxed),
+            container_runner=container_runner,
+            output_dir=output_dir.strip() or "generated/topic_autoresearch",
             seed=int(seed),
             model_id=model_id.strip() or None,
         )
-        summary = {k: v for k, v in report.items() if k != "history"}
-        return json.dumps(summary, indent=2)
+        return json.dumps(topic_report, indent=2)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, indent=2)
 
