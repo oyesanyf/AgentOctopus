@@ -18,3 +18,4 @@ import AgentOctopusFormal.RecursiveSelfDefense
 import AgentOctopusFormal.NoBreachNoBreakout
 import AgentOctopusFormal.AeneasContainment
 import AgentOctopusFormal.NoBreakInNoBreakOutSignals
+import AgentOctopusFormal.ShirudoUpatch

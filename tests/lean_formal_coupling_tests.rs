@@ -1169,6 +1169,7 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "NoBreachNoBreakout",
         "AeneasContainment",
         "NoBreakInNoBreakOutSignals",
+        "ShirudoUpatch",
     ];
     for sub in expected_submodules {
         assert!(
@@ -1184,6 +1185,7 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
     assert!(axiom_audit.contains("import AgentOctopusFormal.RecursiveSelfDefense"));
     assert!(axiom_audit.contains("import AgentOctopusFormal.AeneasContainment"));
     assert!(axiom_audit.contains("import AgentOctopusFormal.NoBreakInNoBreakOutSignals"));
+    assert!(axiom_audit.contains("import AgentOctopusFormal.ShirudoUpatch"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breakout"));
     assert!(axiom_audit.contains("#print axioms AgentOctopusFormal.no_breach"));
     assert!(
@@ -1220,6 +1222,13 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
         "NoBreakInNoBreakOutSignals.multi_prover_disjunction_impossible_for_clean",
         "NoBreakInNoBreakOutSignals.clean_containment_step_requires_verified_signals",
         "NoBreakInNoBreakOutSignals.unverified_signals_force_aeneas_quarantine",
+        "ShirudoUpatch.unsigned_or_revoked_upatch_never_loads",
+        "ShirudoUpatch.foreign_unload_preserves_loaded_set",
+        "ShirudoUpatch.tamper_counter_monotonic_load",
+        "ShirudoUpatch.tamper_counter_monotonic_unload",
+        "ShirudoUpatch.positive_tamper_latches_tampered",
+        "ShirudoUpatch.accepted_load_advances_pcr",
+        "ShirudoUpatch.accepted_unload_advances_pcr",
     ] {
         assert!(
             axiom_audit.contains(&format!("#print axioms AgentOctopusFormal.{thm}")),
@@ -1231,8 +1240,8 @@ fn test_m1_lean_toolchain_manifest_and_zero_sorry_zero_axiom() {
     collect_lean_files(&formal_dir, &mut lean_files);
     assert_eq!(
         lean_files.len(),
-        22,
-        "Expected AgentOctopusFormal.lean + 20 submodules + AxiomAudit.lean"
+        23,
+        "Expected AgentOctopusFormal.lean + 21 submodules + AxiomAudit.lean"
     );
 
     for path in &lean_files {

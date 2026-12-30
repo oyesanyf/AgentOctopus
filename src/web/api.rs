@@ -11126,6 +11126,155 @@ pub async fn handle_stride_loop_run(state: &WebState, body: &str) -> (&'static s
     )
 }
 
+/// Maximum HTTP request body size accepted by Shirudo Shield API endpoints (1 MiB).
+pub const SHIRUDO_API_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Authenticated `GET /api/shield/status`: returns Cross-OS Shirudo Live-Micropatch status,
+/// OS enforcement tier, hardware TPM / measured enclave status, loaded upatches, and tamper/integrity counters.
+pub fn handle_shirudo_status(_state: &WebState) -> String {
+    let report = crate::security::shirudo_shield::global_shirudo_shield().status_report();
+    serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Authenticated `POST /api/shield/attest`: emits a hybrid-signed offline-verifiable
+/// `AttestationQuote` bound to the caller's challenge nonce.
+pub fn handle_shirudo_attest(state: &WebState, body: &str) -> (&'static str, String) {
+    if body.len() > 8192 {
+        return (
+            "413 Payload Too Large",
+            json_error_payload("PAYLOAD_TOO_LARGE", "Attestation request exceeds 8 KiB"),
+        );
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct AttestReq {
+        #[serde(default)]
+        nonce_hex: Option<String>,
+    }
+    let req: AttestReq = if body.trim().is_empty() {
+        AttestReq::default()
+    } else {
+        match serde_json::from_str(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload("INVALID_JSON", &format!("Invalid JSON payload: {e}")),
+                );
+            }
+        }
+    };
+    let nonce = req
+        .nonce_hex
+        .unwrap_or_else(|| "0000000000000000".to_string());
+    if nonce.is_empty() || nonce.len() > 128 || !nonce.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (
+            "400 Bad Request",
+            json_error_payload(
+                "INVALID_NONCE",
+                "nonce_hex must be 1..=128 ASCII hexadecimal characters",
+            ),
+        );
+    }
+
+    match crate::security::shirudo_shield::global_shirudo_shield().attest(&nonce) {
+        Ok(quote) => {
+            state.audit_log.record_event(
+                "SHIRUDO_ATTEST",
+                "web_operator",
+                &format!(
+                    "backend={} pcr_events={} status={}",
+                    quote.body.attestation_backend.as_str(),
+                    quote.body.pcr_event_count,
+                    quote.body.health_status.as_str()
+                ),
+                "ATTESTED",
+            );
+            (
+                "200 OK",
+                serde_json::to_string(&quote).unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        Err(e) => (
+            "500 Internal Server Error",
+            json_error_payload("SHIRUDO_ATTEST_FAILED", &e),
+        ),
+    }
+}
+
+/// Authenticated `POST /api/shield/load`: validates and loads a hybrid-signed `.upatch`
+/// binary container (hex-encoded) fail-closed against the sealed operator keyring.
+pub fn handle_shirudo_load(state: &WebState, body: &str) -> (&'static str, String) {
+    if body.len() > SHIRUDO_API_MAX_BODY_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "PAYLOAD_TOO_LARGE",
+                "Shirudo upatch payload exceeds 1 MiB HTTP limit",
+            ),
+        );
+    }
+    #[derive(serde::Deserialize)]
+    struct LoadReq {
+        upatch_raw_hex: String,
+    }
+    let req: LoadReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload("INVALID_JSON", &format!("Invalid JSON payload: {e}")),
+            );
+        }
+    };
+    let raw = match hex::decode(req.upatch_raw_hex.trim()) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => {
+            return (
+                "400 Bad Request",
+                json_error_payload("EMPTY_UPATCH", "upatch_raw_hex must be non-empty hex"),
+            );
+        }
+        Err(e) => {
+            return (
+                "400 Bad Request",
+                json_error_payload("INVALID_HEX", &format!("upatch_raw_hex decode failed: {e}")),
+            );
+        }
+    };
+
+    match crate::security::shirudo_shield::global_shirudo_shield().load_upatch_bytes(&raw) {
+        Ok(handle) => {
+            state.audit_log.record_event(
+                "SHIRUDO_UPATCH_LOAD",
+                "web_operator",
+                &format!(
+                    "id={} version={} tier={}",
+                    handle.upatch_id,
+                    handle.version,
+                    handle.enforcement_tier.as_str()
+                ),
+                "LOADED",
+            );
+            (
+                "200 OK",
+                serde_json::to_string(&handle).unwrap_or_else(|_| "{}".to_string()),
+            )
+        }
+        Err(e) => {
+            state.audit_log.record_event(
+                "SHIRUDO_UPATCH_LOAD_DENIED",
+                "web_operator",
+                &e,
+                "DENIED",
+            );
+            (
+                "403 Forbidden",
+                json_error_payload("SHIRUDO_LOAD_REJECTED", &e),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11745,5 +11894,34 @@ mod tests {
                 .expect("FormalVerifier signal emitted onto ObservationBus");
             assert_eq!(last_sig.kind, SignalKind::WatcherHeartbeat);
         }
+    }
+
+    #[test]
+    fn test_handle_shirudo_status_attest_and_load_fail_closed() {
+        let state = WebState::default();
+
+        // 1. GET /api/shield/status returns valid Cross-OS ShirudoStatusReport JSON
+        let raw_status = handle_shirudo_status(&state);
+        let parsed: crate::security::shirudo_shield::ShirudoStatusReport =
+            serde_json::from_str(&raw_status).expect("valid ShirudoStatusReport JSON");
+        assert_eq!(parsed.schema_version, 1);
+
+        // 2. POST /api/shield/attest rejects non-hex nonce fail-closed
+        let (st_bad_nonce, body_bad_nonce) =
+            handle_shirudo_attest(&state, r#"{"nonce_hex":"not-hex-!!!"}"#);
+        assert_eq!(st_bad_nonce, "400 Bad Request");
+        assert!(body_bad_nonce.contains("INVALID_NONCE"));
+
+        // 3. POST /api/shield/attest returns valid signed quote on valid hex nonce
+        let (st_ok, body_ok) = handle_shirudo_attest(&state, r#"{"nonce_hex":"deadbeef01"}"#);
+        assert_eq!(st_ok, "200 OK");
+        let quote: crate::security::shirudo_shield::AttestationQuote =
+            serde_json::from_str(&body_ok).expect("valid AttestationQuote JSON");
+        assert_eq!(quote.body.nonce_hex, "deadbeef01");
+
+        // 4. POST /api/shield/load rejects malformed/unsigned hex payload fail-closed (403)
+        let (st_deny, body_deny) = handle_shirudo_load(&state, r#"{"upatch_raw_hex":"deadbeef"}"#);
+        assert_eq!(st_deny, "403 Forbidden");
+        assert!(body_deny.contains("SHIRUDO_LOAD_REJECTED"));
     }
 }

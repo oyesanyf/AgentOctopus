@@ -3,6 +3,7 @@ pub mod latent_shield;
 pub mod policy;
 pub mod proxy;
 pub mod run;
+pub mod shirudo;
 pub mod wasm_runner;
 
 use crate::security::latent_shield::SbomIntent;
@@ -92,6 +93,7 @@ pub fn print_octopus_help() {
          \x20 siquery      Run relational EDR / process / socket audit query\n\
          \x20 sbom-guard   Run UnifiedSecurityShield Gate 1 SBOM or Gate 2 runtime step check (alias: latent-shield)\n\
          \x20 kernel-patch Scan kernel CVEs/KEVs, inspect livepatch/reboot shield, or apply OS patches\n\
+         \x20 shield       Cross-OS Shirudo live-micropatch builder, sealed keyring, status & attestation\n\
          \x20 abibo        Run 7-Law Physics ABIBO containment, Artemis DFIR forensics & NewCore Grok simulator\n\
          \x20 evolve-abibo Run adaptive multi-island ABIBO evolutionary containment optimizer\n\
          \x20 dwm          Analyze Defensive Weird Machine (DWM) graphs, blind spots, and min-cut severance\n\
@@ -141,7 +143,7 @@ pub fn parse_octopus_cli(args: &[String]) -> CliParseResult {
         "verify" | "--verify" | "--check" | "-v" | "verify-signals" | "formal-verify" | "cage"
         | "status" | "protocols" | "hook" | "harness" | "scope-check" | "mcp-proxy" | "siquery"
         | "killswitch" | "isolate" | "engage" | "restore" | "disarm" | "service" | "--service"
-        | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch" | "sbom-guard"
+        | "start" | "serve" | "ui" | "patch-kernel" | "kernel-patch" | "shield" | "sbom-guard"
         | "latent-shield" | "abibo" | "evolve-abibo" | "dwm" | "adaptive" => {
             return CliParseResult::Delegate(first.to_string())
         }
@@ -817,6 +819,10 @@ pub async fn dispatch_operational_subcommand(cli_args: &[String]) -> Option<i32>
         "sbom-guard" | "latent-shield" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);
             Some(crate::cli::latent_shield::execute_sbom_guard_cli(sub_args))
+        }
+        "shield" => {
+            let sub_args = cli_args.get(2..).unwrap_or(&[]);
+            Some(shirudo::execute_shield_cli(sub_args))
         }
         "patch-kernel" | "kernel-patch" => {
             let sub_args = cli_args.get(2..).unwrap_or(&[]);

@@ -28,7 +28,7 @@
       ],
       "kind": "lean4",
       "max_bytes": 2097152,
-      "sha256": "90DADBAD8F4D6A989A280CC3B786233D7E0826533C052642360BE400E603D5A5"
+      "sha256": "424D980F149DF775DDAD37A27E8C976EAA49C35ADC34809E95DE9C761A908A72"
     },
     {
       "path": "formal/AgentOctopusFormal/AbiboPhysicsGateway.lean",
@@ -65,7 +65,7 @@
       ],
       "kind": "lean4",
       "max_bytes": 2097152,
-      "sha256": "77951164F455963CDDEB96B278D0CDFD7D9863900877374DB4F8D111D8E420F8"
+      "sha256": "DED12D3E04374D110F81A3393E46DEDEEC24AF1083B3C56245C56A851560A813"
     },
     {
       "path": "formal/AgentOctopusFormal/CageNoDirectBind.lean",
@@ -210,6 +210,15 @@
       "kind": "lean4",
       "max_bytes": 2097152,
       "sha256": "6F9B2E16E2DDE0326E5EBE57F5AB4193E0930CE1D87D489C39F36AFA94EC642A"
+    },
+    {
+      "path": "formal/AgentOctopusFormal/ShirudoUpatch.lean",
+      "provers": [
+        "lean4"
+      ],
+      "kind": "lean4",
+      "max_bytes": 2097152,
+      "sha256": "3F00070A9D35A2D35C997635CCDF5AF2D493F403DC8CB2B4394D0457D245054E"
     },
     {
       "path": "formal/AgentOctopusFormal/WasmTier1Sandbox.lean",

@@ -56,7 +56,8 @@ use super::api::{
     handle_rl_defense_latest_cycle, handle_rl_defense_status, handle_rl_defense_train_cycle,
     handle_rl_evaluate_action, handle_rogue_bench_log, handle_rogue_bench_summary,
     handle_runtime_activity_stream, handle_sentinel_reset_lockdown,
-    handle_sentinel_simulate_breach, handle_session_bootstrap_nonce, handle_siquery_collectors,
+    handle_sentinel_simulate_breach, handle_session_bootstrap_nonce, handle_shirudo_attest,
+    handle_shirudo_load, handle_shirudo_status, handle_siquery_collectors,
     handle_siquery_edr_status, handle_siquery_events, handle_siquery_protect_sweep,
     handle_siquery_query, handle_siquery_tables, handle_status, handle_stride_loop_run,
     handle_stride_loop_status, handle_update_egress_domains, handle_validate_sisyphean,
@@ -1788,6 +1789,38 @@ async fn handle_connection(
 
         ("POST", "/api/kernel-patcher/perimeter") => {
             let (status_code, json_body) = handle_kernel_patcher_perimeter(&state, body).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("GET", "/api/shield/status") => {
+            let json_body = handle_shirudo_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/shield/attest") => {
+            let (status_code, json_body) = handle_shirudo_attest(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/shield/load") => {
+            let (status_code, json_body) = handle_shirudo_load(&state, body);
             let response = format!(
                 "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_code,

@@ -265,7 +265,7 @@ fn formal_lock_files_and_36_entry_proof_manifest_are_intact() {
         "rattle_containment/antt/ContainmentSpec.antt",
     );
 
-    // 3. formal/proof_manifest.json retains all 36 pinned entries untouched
+    // 3. formal/proof_manifest.json retains all 37 pinned entries untouched
     let proof_manifest: Value = serde_json::from_str(
         &fs::read_to_string(formal_dir().join("proof_manifest.json"))
             .expect("read formal/proof_manifest.json"),
@@ -276,8 +276,8 @@ fn formal_lock_files_and_36_entry_proof_manifest_are_intact() {
         .expect("proof_manifest entries array");
     assert_eq!(
         entries.len(),
-        36,
-        "formal/proof_manifest.json must keep all 36 pinned entries"
+        37,
+        "formal/proof_manifest.json must keep all 37 pinned entries"
     );
     for entry in entries {
         let sha = entry["sha256"].as_str().expect("entry sha256");
