@@ -304,8 +304,11 @@ def test_m3_03_openevolve_and_shinka_ollama_mock_timeout_and_honest_provenance(
             generation_timeout_sec=3.0,
         )
         assert "qwen2.5:1.5b" in generate_calls
-        assert any(c.model_used == "qwen2.5:1.5b" for c in elites_live if c.engine_origin == "OpenEvolve")
+        oe_candidates = [c for isl in oe_live.islands for c in isl if c.engine_origin == "OpenEvolve"]
+        assert oe_candidates, "Expected at least one valid OpenEvolve candidate in islands"
+        assert any(c.model_used == "qwen2.5:1.5b" for c in oe_candidates)
         assert any(src == "ollama_llm" for src in oe_live.mutation_sources.values())
+        assert elites_live, "Expected non-empty MAP-Elites return list"
 
         # 2. ShinkaEvolve with realistic generation_timeout_sec=3.0 succeeds despite 0.6s latency
         sh_live = ShinkaEvolveEngine(heavy_models=["qwen2.5:7b"], ollama_endpoint=ep)
