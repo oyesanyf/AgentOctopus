@@ -42,6 +42,14 @@ fn test_workspace_grounding_audit_passes_on_repository_root() {
         );
     }
 
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.id == "standalone_msi_parity_and_ui_cache_hygiene" && c.passed),
+        "audit_workspace_grounding must include and pass standalone_msi_parity_and_ui_cache_hygiene"
+    );
+
     let agents_meta = std::fs::metadata(repo_root.join("AGENTS.md")).expect("AGENTS.md exists");
     assert!(
         agents_meta.len() > 0 && agents_meta.len() <= MAX_AGENTS_MD_BYTES,
@@ -91,9 +99,13 @@ fn test_harness_deterministic_self_check_all_12_cases_and_merkle_proof() {
             .filter(|c| !c.passed)
             .collect::<Vec<_>>()
     );
-    assert_eq!(report.total_cases, 12);
-    assert_eq!(report.passed_cases, 12);
+    assert_eq!(report.total_cases, 13);
+    assert_eq!(report.passed_cases, 13);
     assert_eq!(report.failed_cases, 0);
+    assert!(report
+        .cases
+        .iter()
+        .any(|c| c.name == "standalone_msi_embedded_harness_benign_and_tamper_parity" && c.passed));
     assert!(report.merkle_proof_verified);
     assert_eq!(report.merkle_root.len(), 64);
     assert!(report

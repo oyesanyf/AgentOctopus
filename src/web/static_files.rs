@@ -5826,6 +5826,12 @@ with urllib.request.urlopen(req) as resp:
         
         try {
           const data = await res.json();
+          const liveBuildFp = String(data.server_build_fingerprint || '');
+          const pageBuildFp = String(window.__OCTOPUS_BUILD_FINGERPRINT__ || '');
+          if (liveBuildFp && pageBuildFp && liveBuildFp !== pageBuildFp && !isRunning) {
+            window.location.reload();
+            return false;
+          }
           const attHealthy = !data.formal_attestation || data.formal_attestation.healthy !== false;
           const overallTier = (data.os_isolation && data.os_isolation.overall_tier) || 'ENFORCED_IN_PROCESS';
           if (text) {
@@ -7434,21 +7440,11 @@ with urllib.request.urlopen(req) as resp:
     const tbody = document.getElementById('continuous-probes-tbody');
 
     if (isNewCycle) {
-      if (lastRenderedCycleId > 0 && !isRunning) {
-        const addedProbes = report.total_probes || 28;
-        const addedPassed = report.passed_invariants !== undefined ? report.passed_invariants : addedProbes;
-        const addedFailed = Math.max(0, addedProbes - addedPassed);
-        totalCount += addedProbes;
-        passedCount += addedPassed;
-        failedCount += addedFailed;
-
-        const statTot = document.getElementById('stat-total');
-        if (statTot) statTot.textContent = totalCount;
-        const statPass = document.getElementById('stat-passed');
-        if (statPass) statPass.textContent = passedCount;
-        const statFail = document.getElementById('stat-failed');
-        if (statFail) statFail.textContent = failedCount;
-      }
+      // Background 24/7 flywheel telemetry is tracked in its own dedicated card above
+      // (`Flywheel Cycles`, `28/28 Probes Verified`, `continuous-cycle-status`).
+      // Never mutate the explicit Test Runner suite KPI counters (`#stat-total`,
+      // `#stat-passed`, `#stat-failed`) from background polling, which previously caused
+      // finished 833/833 runs to drift and preserved stale pre-upgrade failure totals.
       lastRenderedCycleId = report.cycle_id;
     }
 
@@ -12947,7 +12943,9 @@ def exfiltrate_credentials():
         ? Math.max(0, Math.round(opts.preserveScrollY))
         : Math.max(0, Math.round(window.scrollY || 0));
       const snapshot = {
-        version: 1,
+        version: 2,
+        buildFingerprint: String(window.__OCTOPUS_BUILD_FINGERPRINT__ || ''),
+        serverBootId: String(window.__OCTOPUS_BOOT_ID__ || ''),
         savedAt: Date.now(),
         activeTab: activeTabId || 'test-runner',
         scrollY: scrollVal,
@@ -13008,15 +13006,28 @@ def exfiltrate_credentials():
     }
 
     // 2. Restore Test Runner progression table, terminal output, and counters
-    //    while scrubbing stale error banners and obsolete pre-upgrade terminal lines.
-    const rawTerminalLines = Array.isArray(saved && saved.terminalLines) ? saved.terminalLines : [];
+    //    ONLY when the saved snapshot matches the currently running server binary build
+    //    fingerprint (`window.__OCTOPUS_BUILD_FINGERPRINT__`). Pre-upgrade MSI results
+    //    (including legacy v1 snapshots without a buildFingerprint) are scrubbed cleanly
+    //    so fixed releases never replay stale failures from older builds.
+    const currentBuildFingerprint = String(window.__OCTOPUS_BUILD_FINGERPRINT__ || '');
+    const isStaleBuildSession = Boolean(
+      saved &&
+      currentBuildFingerprint &&
+      (!saved.buildFingerprint || String(saved.buildFingerprint) !== currentBuildFingerprint)
+    );
+    const rawTerminalLines = isStaleBuildSession
+      ? []
+      : (Array.isArray(saved && saved.terminalLines) ? saved.terminalLines : []);
     const cleanedTerminalLines = rawTerminalLines.filter(
       l => l && l.text !== undefined && !isObsoleteUiTerminalLine(l.text)
     );
-    const rawTableRows = Array.isArray(saved && saved.tableRows) ? saved.tableRows : [];
+    const rawTableRows = isStaleBuildSession
+      ? []
+      : (Array.isArray(saved && saved.tableRows) ? saved.tableRows : []);
     const cleanedTableRows = rawTableRows.filter(r => r && r.name);
     const hadStaleBanner = Boolean(
-      saved && isStaleUiProgressBanner(saved.progressStatusHtml, saved.progressPct)
+      !isStaleBuildSession && saved && isStaleUiProgressBanner(saved.progressStatusHtml, saved.progressPct)
     );
     const hadObsoleteLines = cleanedTerminalLines.length !== rawTerminalLines.length;
 
@@ -13024,7 +13035,34 @@ def exfiltrate_credentials():
     const pPct = document.getElementById('progress-percent');
     const pStatus = document.getElementById('progress-status');
 
-    if (saved && (Number(saved.totalCount || 0) > 0 || cleanedTableRows.length > 0 || cleanedTerminalLines.length > 0)) {
+    if (isStaleBuildSession) {
+      totalCount = 0;
+      passedCount = 0;
+      failedCount = 0;
+      sessionTableRows = [];
+      sessionTerminalLines = [];
+      lastElapsedText = '0.0s';
+      lastProgressPct = '0%';
+      lastProgressWidth = '0%';
+      lastProgressStatusHtml = '';
+
+      const statTotal = document.getElementById('stat-total');
+      if (statTotal) statTotal.textContent = '0';
+      const statPassed = document.getElementById('stat-passed');
+      if (statPassed) statPassed.textContent = '0';
+      const statFailed = document.getElementById('stat-failed');
+      if (statFailed) statFailed.textContent = '0';
+      const statTime = document.getElementById('stat-time');
+      if (statTime) statTime.textContent = '0.0s';
+      if (pBar) {
+        pBar.style.background = '';
+        pBar.style.width = '0%';
+      }
+      if (pPct) pPct.textContent = '0%';
+      if (pStatus) {
+        pStatus.textContent = 'Upgraded Agent Octopus build detected — cleared stale pre-upgrade test cache. Ready to execute tests.';
+      }
+    } else if (saved && (Number(saved.totalCount || 0) > 0 || cleanedTableRows.length > 0 || cleanedTerminalLines.length > 0)) {
       totalCount = Number(saved.totalCount || 0);
       passedCount = Number(saved.passedCount || 0);
       failedCount = Number(saved.failedCount || 0);
@@ -13139,8 +13177,8 @@ def exfiltrate_credentials():
       }, 60);
     }
 
-    // 6. Permanently scrub stale error banners / obsolete terminal lines from localStorage
-    if (saved && (hadStaleBanner || hadObsoleteLines)) {
+    // 6. Permanently scrub stale pre-upgrade snapshots, error banners, or obsolete terminal lines from localStorage
+    if (saved && (isStaleBuildSession || hadStaleBanner || hadObsoleteLines)) {
       saveUiSessionNow({ preserveScrollY: shouldRestoreScroll ? saved.scrollY : 0 });
     }
   }

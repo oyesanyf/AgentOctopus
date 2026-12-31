@@ -229,6 +229,17 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
         "logs/.octopus_operator_token",
         super::request_guard::dashboard_token(),
     );
+    let archived_stale_reports =
+        super::standalone_test_runner::archive_stale_test_artifacts_if_build_changed(
+            &resolve_workspace_root(),
+            super::request_guard::server_build_fingerprint(),
+        );
+    if archived_stale_reports > 0 {
+        tracing::info!(
+            "[STARTUP] Archived {} pre-upgrade test artifact(s) from older binary build",
+            archived_stale_reports
+        );
+    }
 
     for listener in &listeners {
         if let Ok(local) = listener.local_addr() {
