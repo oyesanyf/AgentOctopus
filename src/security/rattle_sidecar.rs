@@ -291,7 +291,9 @@ impl RattleSidecarClient {
         let payload = serde_json::to_string(&query)
             .map_err(|e| format!("rattle_ipc_serialize_failed: {e}"))?;
 
+        use crate::security::console_defense::CommandConsoleExt;
         let mut cmd = Command::new(binary);
+        cmd.enforce_no_window();
         cmd.args(&self.config.extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

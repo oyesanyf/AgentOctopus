@@ -1547,7 +1547,9 @@ impl BendProofGate {
         };
 
         let bin_display = bin_path.display().to_string();
+        use crate::security::console_defense::CommandConsoleExt;
         match Command::new(&bin_path)
+            .enforce_no_window()
             .arg(proof_path)
             .arg("--verdict")
             .output()

@@ -247,7 +247,9 @@ pub fn run_command_capture_with_timeout_and_cleanup<F>(
 where
     F: FnOnce(),
 {
+    use crate::security::console_defense::CommandConsoleExt;
     let mut cmd = Command::new(program);
+    cmd.enforce_no_window();
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

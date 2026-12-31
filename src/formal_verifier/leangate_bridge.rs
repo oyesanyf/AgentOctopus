@@ -435,7 +435,9 @@ enum NativeExecResult {
 }
 
 fn run_native_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> NativeExecResult {
+    use crate::security::console_defense::CommandConsoleExt;
     let mut cmd = Command::new(program);
+    cmd.enforce_no_window();
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

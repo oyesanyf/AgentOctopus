@@ -1042,9 +1042,11 @@ fn spawn_hypervisor_with_timeout(
     cmd: &mut std::process::Command,
     timeout_secs: u64,
 ) -> Result<(Option<i32>, bool, String, String), String> {
+    use crate::security::console_defense::CommandConsoleExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
+    cmd.enforce_no_window();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1508,7 +1510,9 @@ fn launch_wsl2_isolated_live(
         cmd = cmd_joined,
     );
 
+    use crate::security::console_defense::CommandConsoleExt;
     let mut cmd = std::process::Command::new(wsl_exe);
+    cmd.enforce_no_window();
     cmd.args([
         "-d",
         WSL2_ISOLATED_DISTRO_NAME,
@@ -1603,7 +1607,9 @@ impl MicroVmRunner {
                     let wsb_exe = Path::new(&sys_root)
                         .join("System32")
                         .join("WindowsSandbox.exe");
+                    use crate::security::console_defense::CommandConsoleExt;
                     let mut cmd = std::process::Command::new(wsb_exe);
+                    cmd.enforce_no_window();
                     cmd.arg(&wsb_path);
                     let (ec, to, out, err) =
                         spawn_hypervisor_with_timeout(&mut cmd, spec.timeout_secs)?;
@@ -1630,7 +1636,9 @@ impl MicroVmRunner {
                     let cfg_path = scratch.path().join("firecracker_config.json");
                     fs::write(&cfg_path, &config_text)
                         .map_err(|e| format!("Failed writing Firecracker config: {e}"))?;
+                    use crate::security::console_defense::CommandConsoleExt;
                     let mut cmd = std::process::Command::new("firecracker");
+                    cmd.enforce_no_window();
                     cmd.arg("--no-api").arg("--config-file").arg(&cfg_path);
                     let (ec, to, out, err) =
                         spawn_hypervisor_with_timeout(&mut cmd, spec.timeout_secs)?;
@@ -1663,7 +1671,9 @@ impl MicroVmRunner {
                             .map(|d| d.as_nanos())
                             .unwrap_or(0)
                     );
+                    use crate::security::console_defense::CommandConsoleExt;
                     let mut cmd = std::process::Command::new("runsc");
+                    cmd.enforce_no_window();
                     cmd.arg("--network=none")
                         .arg("--root")
                         .arg(&state_dir)
@@ -1674,6 +1684,7 @@ impl MicroVmRunner {
                     let run_res = spawn_hypervisor_with_timeout(&mut cmd, spec.timeout_secs);
                     // Always clean up container state before wiping scratch
                     let _ = std::process::Command::new("runsc")
+                        .enforce_no_window()
                         .arg("--root")
                         .arg(&state_dir)
                         .arg("delete")

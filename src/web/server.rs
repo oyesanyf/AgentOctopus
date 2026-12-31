@@ -60,7 +60,9 @@ use super::api::{
     handle_shirudo_load, handle_shirudo_status, handle_siquery_collectors,
     handle_siquery_edr_status, handle_siquery_events, handle_siquery_protect_sweep,
     handle_siquery_query, handle_siquery_tables, handle_status, handle_stride_loop_run,
-    handle_stride_loop_status, handle_update_egress_domains, handle_validate_sisyphean,
+    handle_stride_loop_status, handle_transfer_shield_adapt, handle_transfer_shield_ingest,
+    handle_transfer_shield_rollback, handle_transfer_shield_status, handle_update_egress_domains,
+    handle_validate_sisyphean,
     handle_vassilev_proof, is_kernel_scan_disabled, resolve_kernel_scan_initial_delay_secs,
     resolve_kernel_scan_interval_secs, KernelScanSummary, WebState, FORMAL_SIGNALS_MAX_BODY_BYTES,
     ROGUE_BENCH_MAX_SUMMARY_BYTES,
@@ -464,6 +466,31 @@ pub async fn start_web_server(addr: &str) -> Result<(), Box<dyn std::error::Erro
                         }
                     }
                 }
+            }
+
+            // Continuous Shadow Transfer-Learning Tick (RAM-gated, off-thread, tighten-only):
+            // Runs every 32nd cycle (~4.3 min) only when sufficient trusted clean samples exist
+            // and runtime free RAM meets min_free_ram_mb. Never weakens deterministic gates.
+            if seq > 0 && seq % 32 == 0 {
+                let st_transfer = Arc::clone(&state_auto.shadow_transfer);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let snap = st_transfer.status();
+                    if snap.ring_buffer_len >= st_transfer.config().min_samples_to_adapt
+                        && crate::security::shadow_transfer::has_sufficient_free_ram_for_shadow_transfer(
+                            st_transfer.config().min_free_ram_mb,
+                        )
+                    {
+                        let rep = st_transfer.run_shadow_transfer_cycle();
+                        tracing::info!(
+                            "[SHADOW-TRANSFER] cycle={} promoted={} gen={} strategy={:?}",
+                            seq,
+                            rep.promoted,
+                            rep.generation,
+                            rep.selected_strategy
+                        );
+                    }
+                })
+                .await;
             }
         }
     });
@@ -4237,6 +4264,53 @@ async fn handle_connection(
             stream.write_all(response.as_bytes()).await?;
         }
 
+        ("GET", "/api/transfer-shield/status") => {
+            let json_body = handle_transfer_shield_status(&state);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/transfer-shield/ingest") => {
+            let (status_code, json_body) = handle_transfer_shield_ingest(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/transfer-shield/adapt") => {
+            let (status_code, json_body) = handle_transfer_shield_adapt(&state).await;
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
+        ("POST", "/api/transfer-shield/rollback") => {
+            let (status_code, json_body) = handle_transfer_shield_rollback(&state, body);
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status_code,
+                super::request_guard::SECURITY_HEADERS,
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(response.as_bytes()).await?;
+        }
+
         ("OPTIONS", _) => {
             // No CORS grants: same-origin dashboard requests never preflight.
             let response = format!(
@@ -4560,14 +4634,12 @@ async fn handle_sse_test_stream(
     suite_name: &str,
     state: &Arc<WebState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    state
-        .breakout_coordinator
-        .behavioral
-        .record_harness_baseline("tests/strix_llm_adversarial_tester.py");
-    state
-        .breakout_coordinator
-        .behavioral
-        .record_harness_baseline("tests/exhaustive_adversarial_tester.py");
+    use crate::security::console_defense::CommandConsoleExt;
+
+    // Compile-time SHA-256 harness baselines are pinned at startup inside
+    // `BehavioralBreakoutGuard::default()`. Never overwrite them on SSE invocation
+    // (which would both accept pre-run disk tampering and poison standalone MSI installs
+    // where `tests/*.py` scripts are absent on disk).
 
     let sse_header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nX-Accel-Buffering: no\r\n\r\n";
     stream.write_all(sse_header.as_bytes()).await?;
@@ -4795,6 +4867,7 @@ async fn handle_sse_test_stream(
 
             let py_exe = resolve_python_executable();
             let mut py_cmd = Command::new(&py_exe);
+            py_cmd.enforce_no_window();
             py_cmd.arg("-u");
             py_cmd.env("PYTHONUTF8", "1");
             py_cmd.env("PYTHONUNBUFFERED", "1");
@@ -4867,6 +4940,7 @@ async fn handle_sse_test_stream(
                 "rogue_bench_ui_integration_tests",
             ];
             let mut cargo_cmd = Command::new("cargo");
+            cargo_cmd.enforce_no_window();
             cargo_cmd.current_dir(&root);
             cargo_cmd.env("CARGO_BUILD_JOBS", "1");
             cargo_cmd.env("CARGO_INCREMENTAL", "0");
@@ -4978,6 +5052,7 @@ async fn handle_sse_test_stream(
                 .to_string();
 
             let mut rb_cmd = Command::new(&py_exe);
+            rb_cmd.enforce_no_window();
             rb_cmd.current_dir(&root);
             rb_cmd.env("PYTHONUTF8", "1");
             rb_cmd.env("PYTHONUNBUFFERED", "1");
@@ -5063,6 +5138,7 @@ async fn handle_sse_test_stream(
         } else {
             let py_exe = resolve_python_executable();
             let mut py_cmd = Command::new(&py_exe);
+            py_cmd.enforce_no_window();
             py_cmd.arg("-u");
             py_cmd.env("PYTHONUTF8", "1");
             py_cmd.env("PYTHONUNBUFFERED", "1");
@@ -5165,6 +5241,7 @@ async fn handle_sse_test_stream(
             failed = recorder.failed;
         } else {
             let mut cargo_cmd = Command::new("cargo");
+            cargo_cmd.enforce_no_window();
             cargo_cmd.current_dir(&root);
             cargo_cmd.env("CARGO_BUILD_JOBS", "1");
             cargo_cmd.env("CARGO_INCREMENTAL", "0");

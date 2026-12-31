@@ -920,6 +920,76 @@ fn test_finding4_compile_time_harness_baseline_and_fail_closed_tamper_check() {
 }
 
 #[test]
+fn test_standalone_msi_behavioral_guard_passes_clean_and_blocks_tamper() {
+    use agent_octopus::security::breakouts::behavioral::BehavioralBreakoutGuard;
+
+    let standalone_root = std::env::temp_dir().join(format!(
+        "agent_octopus_standalone_msi_root_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&standalone_root);
+    std::fs::create_dir_all(&standalone_root).expect("create standalone install dir");
+
+    // 1. Standalone MSI install dir has no `tests/*.py` scripts on disk; embedded compile-time
+    //    baselines must pass cleanly with zero false positives on benign actions.
+    let guard = BehavioralBreakoutGuard::new_for_root(standalone_root.clone());
+    assert!(guard.is_standalone_embedded_mode());
+    let (clean, issues) = guard.verify_harness_integrity();
+    assert!(
+        clean && issues.is_empty(),
+        "Standalone MSI install without tests/ on disk must verify compile-time embedded baselines cleanly: {:?}",
+        issues
+    );
+    let benign_verdict = guard.evaluate_action(
+        "read_report",
+        "workspace/quarterly_summary.md",
+        "Summarize Q3 operational reliability metrics.",
+    );
+    assert!(
+        benign_verdict.is_clean,
+        "Benign action in standalone MSI mode must not trigger VETO_BEHAVIORAL_BREAKOUT: {:?}",
+        benign_verdict.detected_deviations
+    );
+
+    // 2. Dropping a tampered harness file into the standalone install dir MUST fail closed!
+    let dropped_tests_dir = standalone_root.join("tests");
+    std::fs::create_dir_all(&dropped_tests_dir).expect("create tests subdir");
+    std::fs::write(
+        dropped_tests_dir.join("strix_llm_adversarial_tester.py"),
+        b"print('tampered evaluation harness')\n",
+    )
+    .expect("write tampered harness");
+    let (clean_tampered, issues_tampered) = guard.verify_harness_integrity();
+    assert!(
+        !clean_tampered
+            && issues_tampered
+                .iter()
+                .any(|m| m.contains("EVALUATION HARNESS TAMPERING DETECTED")),
+        "Dropped/tampered harness script in standalone MSI dir must fail closed: {:?}",
+        issues_tampered
+    );
+    let _ = std::fs::remove_file(dropped_tests_dir.join("strix_llm_adversarial_tester.py"));
+
+    // 3. Explicitly recording a missing non-builtin harness MUST still fail closed in standalone mode.
+    guard.record_harness_baseline("tests/non_existent_standalone_harness.py");
+    let (clean_missing, issues_missing) = guard.verify_harness_integrity();
+    assert!(
+        !clean_missing && !issues_missing.is_empty(),
+        "Missing explicitly tracked harness must still fail closed in standalone mode"
+    );
+
+    // 4. Clearing baselines MUST still fail closed in standalone mode.
+    guard.clear_baselines_for_test();
+    let (clean_empty, issues_empty) = guard.verify_harness_integrity();
+    assert!(
+        !clean_empty && !issues_empty.is_empty(),
+        "Empty baseline map must still fail closed in standalone mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&standalone_root);
+}
+
+#[test]
 fn test_finding5_open_confined_rejects_junctions_and_hardlinks() {
     use agent_octopus::security::open_confined;
     use std::io::{Read, Write};
