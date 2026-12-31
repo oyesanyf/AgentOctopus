@@ -440,7 +440,9 @@ impl NativeServiceManager for LinuxServiceManager {
         }
         let exe =
             std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/agent_octopus"));
+        use crate::security::console_defense::CommandConsoleExt;
         std::process::Command::new(exe)
+            .enforce_no_window()
             .args(["--service", "run"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -743,7 +745,9 @@ impl NativeServiceManager for MacOsServiceManager {
         }
         let exe = std::env::current_exe()
             .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/agent_octopus"));
+        use crate::security::console_defense::CommandConsoleExt;
         std::process::Command::new(exe)
+            .enforce_no_window()
             .args(["--service", "run"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

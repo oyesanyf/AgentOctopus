@@ -1953,6 +1953,7 @@ pub fn probe_mathlib_ext_signal(
 
     let mathlib_dir = root.join("formal").join("mathlib_ext");
     let mut cmd = Command::new(lake_exe);
+    crate::security::console_defense::CommandConsoleExt::enforce_no_window(&mut cmd);
     cmd.arg("build").current_dir(&mathlib_dir);
     let out = run_command_with_timeout(&mut cmd, timeout);
     ProverSignalEntry {
@@ -1982,7 +1983,9 @@ fn kill_child_process_tree(child: &mut Child) {
     let pid = child.id();
     #[cfg(windows)]
     {
+        use crate::security::console_defense::CommandConsoleExt;
         let _ = Command::new("taskkill.exe")
+            .enforce_no_window()
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2104,6 +2107,8 @@ pub(crate) fn run_command_with_timeout_captured(
     cmd: &mut Command,
     timeout: Duration,
 ) -> BoundedCapturedOutput {
+    use crate::security::console_defense::CommandConsoleExt;
+    cmd.enforce_no_window();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2204,7 +2209,9 @@ fn docker_candidate_images(prover: ProverId) -> &'static [&'static str] {
 }
 
 fn list_docker_images(docker_exe: &Path, timeout: Duration) -> Option<BTreeSet<String>> {
+    use crate::security::console_defense::CommandConsoleExt;
     let mut cmd = Command::new(docker_exe);
+    cmd.enforce_no_window();
     cmd.args(["images", "--format", "{{.Repository}}:{{.Tag}}"]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2265,7 +2272,9 @@ fn run_live_prover(
     if let Some(ov) = overrides {
         if let Some(custom_args) = ov.arg_overrides.get(&prover) {
             if let Some(bin) = discover_tier1_binary(prover, overrides) {
+                use crate::security::console_defense::CommandConsoleExt;
                 let mut cmd = Command::new(&bin);
+                cmd.enforce_no_window();
                 cmd.args(custom_args).current_dir(root);
                 let out = run_command_with_timeout(&mut cmd, timeout);
                 return ProverSignalEntry {
@@ -2372,14 +2381,17 @@ fn run_live_prover(
 
         let out = match prover {
             ProverId::Lean4 => {
+                use crate::security::console_defense::CommandConsoleExt;
                 let formal_dir = root.join("formal");
                 let mut cmd1 = Command::new(&bin);
+                cmd1.enforce_no_window();
                 cmd1.arg("build").current_dir(&formal_dir);
                 let r1 = run_command_with_timeout(&mut cmd1, timeout);
                 if !r1.success {
                     r1
                 } else {
                     let mut cmd2 = Command::new(&bin);
+                    cmd2.enforce_no_window();
                     cmd2.args(["env", "lean", "AgentOctopusFormal/AxiomAudit.lean"])
                         .current_dir(&formal_dir);
                     let mut r2 = run_command_with_timeout(&mut cmd2, timeout);
@@ -2398,11 +2410,13 @@ fn run_live_prover(
                 }
             }
             ProverId::Dafny => {
+                use crate::security::console_defense::CommandConsoleExt;
                 let target = root
                     .join("formal")
                     .join("dafny")
                     .join("NoBreakInNoBreakOut.dfy");
                 let mut cmd = Command::new(&bin);
+                cmd.enforce_no_window();
                 cmd.arg("verify").arg(&target).current_dir(root);
                 if let Some(z3_dir) = discover_standalone_z3_dir(ProverId::Dafny, overrides) {
                     cmd.env("PATH", prepend_path_env(&z3_dir));
@@ -2410,11 +2424,13 @@ fn run_live_prover(
                 run_command_with_timeout(&mut cmd, timeout)
             }
             ProverId::Verus => {
+                use crate::security::console_defense::CommandConsoleExt;
                 let target = root
                     .join("formal")
                     .join("verus")
                     .join("no_breakin_breakout_verus.rs");
                 let mut cmd = Command::new(&bin);
+                cmd.enforce_no_window();
                 cmd.arg(&target).current_dir(root);
                 if let Some(verus_z3) = discover_verus_z3_binary(Some(&bin), overrides) {
                     cmd.env("VERUS_Z3_PATH", verus_z3);
@@ -2422,6 +2438,7 @@ fn run_live_prover(
                 run_command_with_timeout(&mut cmd, timeout)
             }
             ProverId::Fstar => {
+                use crate::security::console_defense::CommandConsoleExt;
                 let target = root
                     .join("formal")
                     .join("fstar")
@@ -2433,6 +2450,7 @@ fn run_live_prover(
                 ));
                 let _ = fs::create_dir_all(&odir);
                 let mut cmd = Command::new(&bin);
+                cmd.enforce_no_window();
                 cmd.arg("--cache_off")
                     .arg("--odir")
                     .arg(&odir)
@@ -2539,6 +2557,7 @@ fn run_live_prover(
     let docker_timeout = timeout.max(Duration::from_secs(MAX_PROVER_TIMEOUT_SECS));
 
     let mut cmd = Command::new(docker);
+    crate::security::console_defense::CommandConsoleExt::enforce_no_window(&mut cmd);
     cmd.args([
         "run",
         "--rm",

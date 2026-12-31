@@ -60,6 +60,7 @@ pub mod research_arms;
 pub mod rl_defense;
 pub mod safeagents_client;
 pub mod scope_gatekeeper;
+pub mod shadow_transfer;
 pub mod shirudo_shield;
 pub mod windows_sandbox;
 
@@ -598,6 +599,13 @@ pub use sensitive_paths::{
     classify_sensitive_system_path, is_mandatory_write_deny_path, is_sensitive_credential_store,
     scan_for_sensitive_system_path, scan_json_for_sensitive_path, MandatoryWriteDenyKind,
     SensitiveCredentialStoreKind, SensitiveSystemPathGuard, SensitiveSystemStoreKind,
+};
+pub use shadow_transfer::{
+    has_sufficient_free_ram_for_shadow_transfer, ParetoTransferCandidate, ShadowAdmissionVerdict,
+    ShadowTransferConfig, ShadowTransferEngine, ShadowTransferStatusSnapshot,
+    ShadowTransitionSample, TightenOnlyVerdict, TransferAdaptReport, TransferAuditReceipt,
+    TransferStrategy, TrustedOriginTier, VerifiedShadowCheckpoint, DEFAULT_MAX_AUDIT_RECEIPTS,
+    DEFAULT_MAX_RING_SAMPLES, DEFAULT_MIN_FREE_RAM_MB,
 };
 pub use siquery::{
     compute_stable_osquery_id, record_live_edr_threat, register_lineage_file_events_hook,

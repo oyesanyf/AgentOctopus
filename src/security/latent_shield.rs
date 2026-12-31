@@ -241,6 +241,71 @@ impl LayerNorm {
         self.beta = &self.beta - &(d_beta * lr);
         grad_in
     }
+
+    fn backward_ewc(
+        &mut self,
+        base: &Self,
+        grad_out: &Array1<f64>,
+        x_hat: &Array1<f64>,
+        inv_std: f64,
+        lr: f64,
+        ewc_lambda: f64,
+    ) -> Array1<f64> {
+        if x_hat.is_empty()
+            || grad_out.len() != x_hat.len()
+            || self.gamma.len() != x_hat.len()
+            || self.beta.len() != x_hat.len()
+            || base.gamma.len() != x_hat.len()
+            || base.beta.len() != x_hat.len()
+        {
+            return Array1::zeros(x_hat.len());
+        }
+        let n = x_hat.len() as f64;
+        let d_gamma = grad_out * x_hat + (&self.gamma - &base.gamma) * ewc_lambda;
+        let d_beta = grad_out + &((&self.beta - &base.beta) * ewc_lambda);
+        let dx_hat = grad_out * &self.gamma;
+
+        let sum_dx = dx_hat.sum();
+        let sum_dx_xhat = (&dx_hat * x_hat).sum();
+        let grad_in = (dx_hat - (sum_dx / n) - x_hat * (sum_dx_xhat / n)) * inv_std;
+
+        self.gamma = &self.gamma - &(d_gamma * lr);
+        self.beta = &self.beta - &(d_beta * lr);
+        grad_in
+    }
+
+    fn l2_sq_diff(&self, other: &Self) -> Result<f64, LatentShieldError> {
+        if self.gamma.len() != other.gamma.len() || self.beta.len() != other.beta.len() {
+            return Err(LatentShieldError::DimensionMismatch {
+                expected: other.gamma.len(),
+                actual: self.gamma.len(),
+                context: "LayerNorm.l2_sq_diff",
+            });
+        }
+        let dg = (&self.gamma - &other.gamma).mapv(|v| v * v).sum();
+        let db = (&self.beta - &other.beta).mapv(|v| v * v).sum();
+        let total = dg + db;
+        if !total.is_finite() {
+            return Err(LatentShieldError::NonFiniteInput("LayerNorm.l2_sq_diff"));
+        }
+        Ok(total)
+    }
+
+    fn bit_exact_eq(&self, other: &Self) -> bool {
+        self.eps.to_bits() == other.eps.to_bits()
+            && self.gamma.len() == other.gamma.len()
+            && self.beta.len() == other.beta.len()
+            && self
+                .gamma
+                .iter()
+                .zip(other.gamma.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .beta
+                .iter()
+                .zip(other.beta.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,6 +394,139 @@ impl Linear {
         self.weights = &self.weights - &(grad_w * lr);
         self.bias = &self.bias - &(grad_out * lr);
         grad_in
+    }
+
+    fn backward_ewc(
+        &mut self,
+        base: &Self,
+        x: &Array1<f64>,
+        grad_out: &Array1<f64>,
+        lr: f64,
+        ewc_lambda: f64,
+    ) -> Array1<f64> {
+        if x.len() != self.weights.ncols()
+            || grad_out.len() != self.weights.nrows()
+            || base.weights.dim() != self.weights.dim()
+            || base.bias.len() != self.bias.len()
+        {
+            return Array1::zeros(x.len());
+        }
+        let grad_in = self.weights.t().dot(grad_out);
+        let grad_w = grad_out
+            .view()
+            .insert_axis(Axis(1))
+            .dot(&x.view().insert_axis(Axis(0)))
+            + (&self.weights - &base.weights) * ewc_lambda;
+        let grad_b = grad_out + &((&self.bias - &base.bias) * ewc_lambda);
+        self.weights = &self.weights - &(grad_w * lr);
+        self.bias = &self.bias - &(grad_b * lr);
+        grad_in
+    }
+
+    /// Low-rank (LoRA-style) EWC-regularized head update:
+    /// projects the weight gradient matrix onto its top-`rank` singular subspace via deterministic
+    /// deflated power iteration before applying EWC anchor regularization toward `base`.
+    fn backward_lora_ewc(
+        &mut self,
+        base: &Self,
+        x: &Array1<f64>,
+        grad_out: &Array1<f64>,
+        lr: f64,
+        rank: usize,
+        ewc_lambda: f64,
+    ) -> Array1<f64> {
+        if x.len() != self.weights.ncols()
+            || grad_out.len() != self.weights.nrows()
+            || base.weights.dim() != self.weights.dim()
+            || base.bias.len() != self.bias.len()
+            || rank == 0
+        {
+            return Array1::zeros(x.len());
+        }
+        let grad_in = self.weights.t().dot(grad_out);
+        let raw_grad_w = grad_out
+            .view()
+            .insert_axis(Axis(1))
+            .dot(&x.view().insert_axis(Axis(0)));
+
+        let (rows, cols) = raw_grad_w.dim();
+        let eff_rank = rank.min(rows).min(cols).max(1);
+        let mut residual = raw_grad_w;
+        let mut low_rank_grad: Array2<f64> = Array2::zeros((rows, cols));
+
+        for _ in 0..eff_rank {
+            // Deterministic unit vector seed for power iteration
+            let mut v = Array1::from_shape_fn(cols, |j| 1.0 / ((j + 1) as f64));
+            let v_norm = v.mapv(|a| a * a).sum().sqrt();
+            if v_norm > 1e-12 {
+                v /= v_norm;
+            }
+            for _ in 0..6 {
+                let u_raw = residual.dot(&v);
+                let u_norm = u_raw.mapv(|a| a * a).sum().sqrt();
+                if !u_norm.is_finite() || u_norm <= 1e-12 {
+                    break;
+                }
+                let u = u_raw / u_norm;
+                let v_next = residual.t().dot(&u);
+                let vn = v_next.mapv(|a| a * a).sum().sqrt();
+                if !vn.is_finite() || vn <= 1e-12 {
+                    break;
+                }
+                v = v_next / vn;
+            }
+            let u_raw = residual.dot(&v);
+            let sigma = u_raw.mapv(|a| a * a).sum().sqrt();
+            if !sigma.is_finite() || sigma <= 1e-12 {
+                break;
+            }
+            let u = u_raw / sigma;
+            let comp = u
+                .view()
+                .insert_axis(Axis(1))
+                .dot(&v.view().insert_axis(Axis(0)))
+                * sigma;
+            low_rank_grad = &low_rank_grad + &comp;
+            residual = &residual - &comp;
+        }
+
+        let reg_w = (&self.weights - &base.weights) * ewc_lambda;
+        let grad_b = grad_out + &((&self.bias - &base.bias) * ewc_lambda);
+        self.weights = &self.weights - &((low_rank_grad + reg_w) * lr);
+        self.bias = &self.bias - &(grad_b * lr);
+        grad_in
+    }
+
+    fn l2_sq_diff(&self, other: &Self) -> Result<f64, LatentShieldError> {
+        if self.weights.dim() != other.weights.dim() || self.bias.len() != other.bias.len() {
+            return Err(LatentShieldError::DimensionMismatch {
+                expected: other.bias.len(),
+                actual: self.bias.len(),
+                context: "Linear.l2_sq_diff",
+            });
+        }
+        let dw = (&self.weights - &other.weights).mapv(|v| v * v).sum();
+        let db = (&self.bias - &other.bias).mapv(|v| v * v).sum();
+        let total = dw + db;
+        if !total.is_finite() {
+            return Err(LatentShieldError::NonFiniteInput("Linear.l2_sq_diff"));
+        }
+        Ok(total)
+    }
+
+    fn bit_exact_eq(&self, other: &Self) -> bool {
+        self.weights.dim() == other.weights.dim()
+            && self.bias.len() == other.bias.len()
+            && self
+                .weights
+                .iter()
+                .zip(other.weights.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+            && self
+                .bias
+                .iter()
+                .zip(other.bias.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 }
 
@@ -748,6 +946,178 @@ impl LatentWorldModel {
     ) -> f64 {
         self.try_compute_surprise(prev_obs, action, next_obs)
             .unwrap_or(f64::NAN)
+    }
+
+    /// Returns `true` iff the pretrained encoder (`enc_l1`, `enc_ln`, `enc_l2`) and decoder
+    /// (`dec_l1`, `dec_l2`) are bit-for-bit identical to `base`, proving zero representation drift.
+    pub fn encoder_and_decoder_bit_exact_eq(&self, base: &Self) -> bool {
+        self.latent_dim == base.latent_dim
+            && self.enc_l1.bit_exact_eq(&base.enc_l1)
+            && self.enc_ln.bit_exact_eq(&base.enc_ln)
+            && self.enc_l2.bit_exact_eq(&base.enc_l2)
+            && self.dec_l1.bit_exact_eq(&base.dec_l1)
+            && self.dec_l2.bit_exact_eq(&base.dec_l2)
+    }
+
+    /// Computes exact Euclidean L2 drift of the adaptable dynamics head (`pred_l1`, `pred_ln`,
+    /// `pred_l2`) relative to the immutable `base` model.
+    pub fn head_l2_drift_from(&self, base: &Self) -> Result<f64, LatentShieldError> {
+        let s1 = self.pred_l1.l2_sq_diff(&base.pred_l1)?;
+        let s2 = self.pred_ln.l2_sq_diff(&base.pred_ln)?;
+        let s3 = self.pred_l2.l2_sq_diff(&base.pred_l2)?;
+        let norm = (s1 + s2 + s3).sqrt();
+        if !norm.is_finite() {
+            return Err(LatentShieldError::NonFiniteInput("head_l2_drift_from"));
+        }
+        Ok(norm)
+    }
+
+    /// Frozen-encoder Linear Probe transfer step with Elastic Weight Consolidation (EWC):
+    /// freezes `enc_*`, `dec_*`, `pred_l1`, and `pred_ln` bit-for-bit; adapts ONLY `pred_l2`.
+    pub fn train_linear_probe_ewc_step(
+        &mut self,
+        base: &Self,
+        x_t: &Array1<f64>,
+        action_t: &Array1<f64>,
+        x_next: &Array1<f64>,
+        lr: f64,
+        ewc_lambda: f64,
+    ) -> f64 {
+        self.train_frozen_head_step_internal(
+            base, x_t, action_t, x_next, lr, ewc_lambda, false, None,
+        )
+    }
+
+    /// Frozen-encoder Partial Unfreeze transfer step with Elastic Weight Consolidation (EWC):
+    /// freezes `enc_*` and `dec_*` bit-for-bit; adapts the full dynamics head (`pred_l1`, `pred_ln`, `pred_l2`).
+    pub fn train_partial_unfreeze_ewc_step(
+        &mut self,
+        base: &Self,
+        x_t: &Array1<f64>,
+        action_t: &Array1<f64>,
+        x_next: &Array1<f64>,
+        lr: f64,
+        ewc_lambda: f64,
+    ) -> f64 {
+        self.train_frozen_head_step_internal(
+            base, x_t, action_t, x_next, lr, ewc_lambda, true, None,
+        )
+    }
+
+    /// Frozen-encoder Low-Rank (LoRA-style) head transfer step with EWC:
+    /// freezes `enc_*`, `dec_*`, `pred_l1`, and `pred_ln` bit-for-bit; applies a rank-`rank`
+    /// projected update to `pred_l2`.
+    pub fn train_lora_head_ewc_step(
+        &mut self,
+        base: &Self,
+        x_t: &Array1<f64>,
+        action_t: &Array1<f64>,
+        x_next: &Array1<f64>,
+        lr: f64,
+        rank: usize,
+        ewc_lambda: f64,
+    ) -> f64 {
+        self.train_frozen_head_step_internal(
+            base,
+            x_t,
+            action_t,
+            x_next,
+            lr,
+            ewc_lambda,
+            false,
+            Some(rank.clamp(1, 4)),
+        )
+    }
+
+    fn train_frozen_head_step_internal(
+        &mut self,
+        base: &Self,
+        x_t: &Array1<f64>,
+        action_t: &Array1<f64>,
+        x_next: &Array1<f64>,
+        lr: f64,
+        ewc_lambda: f64,
+        unfreeze_pred_l1: bool,
+        lora_rank: Option<usize>,
+    ) -> f64 {
+        if self.validate_integrity().is_err()
+            || base.validate_integrity().is_err()
+            || !lr.is_finite()
+            || lr <= 0.0
+            || !ewc_lambda.is_finite()
+            || ewc_lambda < 0.0
+            || x_t.len() != self.obs_dim()
+            || x_next.len() != self.obs_dim()
+            || action_t.len() != self.action_dim()
+            || !array1_is_finite(x_t)
+            || !array1_is_finite(x_next)
+            || !array1_is_finite(action_t)
+        {
+            return f64::NAN;
+        }
+
+        // Deterministic frozen encoding (encoder and decoder weights are never touched).
+        let Ok(z_t) = self.try_encode_deterministic(x_t) else {
+            return f64::NAN;
+        };
+        let Ok(z_next_target) = self.try_encode_deterministic(x_next) else {
+            return f64::NAN;
+        };
+
+        let mut za = Array1::zeros(self.latent_dim + action_t.len());
+        za.slice_mut(ndarray::s![0..self.latent_dim]).assign(&z_t);
+        za.slice_mut(ndarray::s![self.latent_dim..])
+            .assign(action_t);
+
+        let Ok(p_h1) = self.pred_l1.try_forward(&za) else {
+            return f64::NAN;
+        };
+        let Ok((p_ln1, p_xhat, p_inv_std)) = self.pred_ln.try_forward(&p_h1) else {
+            return f64::NAN;
+        };
+        let p_act1 = p_ln1.mapv(silu);
+        let Ok(z_next_pred) = self.pred_l2.try_forward(&p_act1) else {
+            return f64::NAN;
+        };
+
+        let dim_z = self.latent_dim as f64;
+        let diff_dyn = &z_next_pred - &z_next_target;
+        let dyn_loss = diff_dyn.mapv(|v| v * v).sum() / dim_z;
+        if !dyn_loss.is_finite() {
+            return f64::NAN;
+        }
+
+        let grad_z_pred = diff_dyn * (2.0 / dim_z);
+        let grad_p_act1 = if let Some(rank) = lora_rank {
+            self.pred_l2.backward_lora_ewc(
+                &base.pred_l2,
+                &p_act1,
+                &grad_z_pred,
+                lr,
+                rank,
+                ewc_lambda,
+            )
+        } else {
+            self.pred_l2
+                .backward_ewc(&base.pred_l2, &p_act1, &grad_z_pred, lr, ewc_lambda)
+        };
+
+        if unfreeze_pred_l1 {
+            let grad_p_ln1 = grad_p_act1 * p_ln1.mapv(silu_grad);
+            let grad_p_h1 = self.pred_ln.backward_ewc(
+                &base.pred_ln,
+                &grad_p_ln1,
+                &p_xhat,
+                p_inv_std,
+                lr,
+                ewc_lambda,
+            );
+            let _ = self
+                .pred_l1
+                .backward_ewc(&base.pred_l1, &za, &grad_p_h1, lr, ewc_lambda);
+        }
+
+        dyn_loss
     }
 }
 
@@ -1196,8 +1566,22 @@ impl SbomSupplyChainGuard {
         &self.model
     }
 
+    pub fn model_mut(&mut self) -> &mut LatentWorldModel {
+        &mut self.model
+    }
+
     pub fn threshold(&self) -> f64 {
         self.threshold
+    }
+
+    pub fn set_threshold(&mut self, threshold: f64) -> Result<(), LatentShieldError> {
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Err(LatentShieldError::NonFiniteInput(
+                "SbomSupplyChainGuard.set_threshold",
+            ));
+        }
+        self.threshold = threshold;
+        Ok(())
     }
 
     pub fn validate_integrity(&self) -> Result<(), LatentShieldError> {
@@ -1388,8 +1772,22 @@ impl AgentRuntimeGuard {
         &self.model
     }
 
+    pub fn model_mut(&mut self) -> &mut LatentWorldModel {
+        &mut self.model
+    }
+
     pub fn threshold(&self) -> f64 {
         self.threshold
+    }
+
+    pub fn set_threshold(&mut self, threshold: f64) -> Result<(), LatentShieldError> {
+        if !threshold.is_finite() || threshold <= 0.0 {
+            return Err(LatentShieldError::NonFiniteInput(
+                "AgentRuntimeGuard.set_threshold",
+            ));
+        }
+        self.threshold = threshold;
+        Ok(())
     }
 
     pub fn validate_integrity(&self) -> Result<(), LatentShieldError> {

@@ -86,6 +86,16 @@ impl CommandConsoleExt for std::process::Command {
     }
 }
 
+impl CommandConsoleExt for tokio::process::Command {
+    fn enforce_no_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            self.creation_flags(CREATE_NO_WINDOW);
+        }
+        self
+    }
+}
+
 /// Launches an `http://` or `https://` URL in the user's default web browser without
 /// spawning `cmd.exe`, `conhost.exe`, or `explorer.exe` on Windows.
 pub fn open_url_in_default_browser_no_console(url: &str) -> bool {

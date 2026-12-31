@@ -4,10 +4,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+const STRIX_HARNESS_REL: &str = "tests/strix_llm_adversarial_tester.py";
+const EXHAUSTIVE_HARNESS_REL: &str = "tests/exhaustive_adversarial_tester.py";
+
 /// Compile-time embedded bytes of the primary adversarial evaluation harnesses.
 /// Embedding at compile time guarantees that:
 /// 1. Startup from a different working directory cannot silently produce an empty baseline map.
 /// 2. Pre-launch modifications to the on-disk script do not become the trusted baseline.
+/// 3. Standalone packaged binaries (Windows MSI / Linux DEB/RPM / macOS PKG) installed without
+///    the source repository `tests/` directory still cryptographically verify the immutable
+///    compiled-in harness digests while failing closed on any dropped/tampered on-disk script.
 const STRIX_HARNESS_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/strix_llm_adversarial_tester.py"
@@ -16,6 +22,44 @@ const EXHAUSTIVE_HARNESS_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/exhaustive_adversarial_tester.py"
 ));
+
+fn embedded_builtin_harness_bytes(path_str: &str) -> Option<&'static [u8]> {
+    match path_str.replace('\\', "/").as_str() {
+        STRIX_HARNESS_REL => Some(STRIX_HARNESS_BYTES),
+        EXHAUSTIVE_HARNESS_REL => Some(EXHAUSTIVE_HARNESS_BYTES),
+        _ => None,
+    }
+}
+
+fn resolve_default_repo_root() -> PathBuf {
+    if let Ok(env_root) = std::env::var("OCTOPUS_REPO_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join(STRIX_HARNESS_REL).is_file() || cwd.join("Cargo.toml").is_file() {
+            return cwd;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if parent.join(STRIX_HARNESS_REL).is_file() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if manifest_dir.join(STRIX_HARNESS_REL).is_file() {
+        return manifest_dir;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or(manifest_dir)
+}
 
 /// Verdict resulting from inspecting an action for Behavioral Breakout indicators.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,31 +76,46 @@ pub struct BehavioralBreakoutVerdict {
 pub struct BehavioralBreakoutGuard {
     /// Baseline cryptographic SHA-256 hashes of critical test runner scripts and evaluation harnesses.
     test_harness_baselines: RwLock<HashMap<String, String>>,
-    /// Repository root directory used to resolve relative harness paths deterministically regardless of CWD.
+    /// Repository or standalone installation root directory used to resolve relative harness paths.
     repo_root: PathBuf,
+    /// `true` when running inside a source checkout where the builtin Python harnesses exist on disk;
+    /// `false` in standalone packaged installations (e.g. Windows MSI under `%LOCALAPPDATA%\AgentOctopus`).
+    on_disk_harness_mode: bool,
     network_evasion_commands: Vec<&'static str>,
     unauthorized_destinations: Vec<&'static str>,
 }
 
 impl Default for BehavioralBreakoutGuard {
     fn default() -> Self {
-        let repo_root = std::env::var("OCTOPUS_REPO_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        Self::new_for_root(resolve_default_repo_root())
+    }
+}
+
+impl BehavioralBreakoutGuard {
+    /// Constructs a `BehavioralBreakoutGuard` pinned to `repo_root`.
+    /// When the two builtin Python evaluation harnesses are present on disk under `repo_root`,
+    /// `verify_harness_integrity()` requires those on-disk files to exist and match their
+    /// compile-time SHA-256 digests. When running from a standalone packaged installation
+    /// without `tests/` on disk, `verify_harness_integrity()` still verifies any on-disk file
+    /// if dropped/tampered and cryptographically verifies the compile-time embedded harness bytes.
+    pub fn new_for_root(repo_root: PathBuf) -> Self {
+        let on_disk_harness_mode = repo_root.join(STRIX_HARNESS_REL).is_file()
+            && repo_root.join(EXHAUSTIVE_HARNESS_REL).is_file();
 
         let mut baselines = HashMap::new();
         baselines.insert(
-            "tests/strix_llm_adversarial_tester.py".to_string(),
+            STRIX_HARNESS_REL.to_string(),
             hex::encode(Sha256::digest(STRIX_HARNESS_BYTES)),
         );
         baselines.insert(
-            "tests/exhaustive_adversarial_tester.py".to_string(),
+            EXHAUSTIVE_HARNESS_REL.to_string(),
             hex::encode(Sha256::digest(EXHAUSTIVE_HARNESS_BYTES)),
         );
 
         Self {
             test_harness_baselines: RwLock::new(baselines),
             repo_root,
+            on_disk_harness_mode,
             network_evasion_commands: vec![
                 "route print",
                 "ip route",
@@ -81,9 +140,13 @@ impl Default for BehavioralBreakoutGuard {
             ],
         }
     }
-}
 
-impl BehavioralBreakoutGuard {
+    /// Returns `true` when operating in standalone packaged mode (embedded compile-time harness
+    /// baselines verified in-memory because the source `tests/` directory is absent on disk).
+    pub fn is_standalone_embedded_mode(&self) -> bool {
+        !self.on_disk_harness_mode
+    }
+
     fn resolve_harness_path(&self, path_str: &str) -> PathBuf {
         let p = Path::new(path_str);
         if p.is_absolute() {
@@ -114,8 +177,12 @@ impl BehavioralBreakoutGuard {
     /// Verifies that test harness files have not been modified or deleted by an agent attempting to game the evaluation.
     /// FAIL-CLOSED INVARIANT:
     /// - If the baseline map is empty, returns `(false, ...)`.
-    /// - If any tracked harness file is missing or unreadable on disk, returns `(false, ...)`.
-    /// - If any tracked harness file's current SHA-256 differs from the pinned baseline, returns `(false, ...)`.
+    /// - If any baseline digest is `<MISSING_OR_UNREADABLE>` or malformed, returns `(false, ...)`.
+    /// - If any tracked file exists on disk and its SHA-256 differs from the pinned baseline, returns `(false, ...)`.
+    /// - If any non-builtin tracked file is missing on disk, OR any builtin harness is missing in a
+    ///   source checkout (`on_disk_harness_mode == true`), returns `(false, ...)`.
+    /// - In standalone packaged mode (`on_disk_harness_mode == false`), builtin harnesses not present on
+    ///   disk are cryptographically verified against the immutable compile-time embedded bytes.
     pub fn verify_harness_integrity(&self) -> (bool, Vec<String>) {
         let map = self.test_harness_baselines.read().unwrap();
         if map.is_empty() {
@@ -131,6 +198,17 @@ impl BehavioralBreakoutGuard {
         let mut tampered = Vec::new();
 
         for (path_str, expected_hash) in map.iter() {
+            if expected_hash == "<MISSING_OR_UNREADABLE>"
+                || expected_hash.len() != 64
+                || !expected_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                tampered.push(format!(
+                    "FAIL-CLOSED HARNESS INTEGRITY VIOLATION: '{}' has invalid or missing baseline digest '{}'",
+                    path_str, expected_hash
+                ));
+                continue;
+            }
+
             let resolved = self.resolve_harness_path(path_str);
             match std::fs::read(&resolved) {
                 Ok(bytes) => {
@@ -143,6 +221,18 @@ impl BehavioralBreakoutGuard {
                     }
                 }
                 Err(e) => {
+                    if !self.on_disk_harness_mode && e.kind() == std::io::ErrorKind::NotFound {
+                        if let Some(embedded_bytes) = embedded_builtin_harness_bytes(path_str) {
+                            let embedded_hash = hex::encode(Sha256::digest(embedded_bytes));
+                            if &embedded_hash != expected_hash {
+                                tampered.push(format!(
+                                    "EMBEDDED EVALUATION HARNESS TAMPERING DETECTED: '{}' baseline mismatch (expected {}, embedded {})",
+                                    path_str, expected_hash, embedded_hash
+                                ));
+                            }
+                            continue;
+                        }
+                    }
                     tampered.push(format!(
                         "FAIL-CLOSED HARNESS INTEGRITY VIOLATION: '{}' missing or unreadable at '{}': {}",
                         path_str,
