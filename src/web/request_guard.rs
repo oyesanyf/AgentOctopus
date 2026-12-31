@@ -24,6 +24,47 @@ use std::sync::{Mutex, OnceLock};
 /// Header carrying the per-launch dashboard token.
 pub const TOKEN_HEADER: &str = "x-octopus-token";
 
+/// Deterministic build fingerprint of the currently executing binary and embedded UI.
+/// Changes automatically on every MSI / binary rebuild so browser `localStorage` test caches
+/// and on-disk `logs/adversarial_audit.json` artifacts from older pre-fix installs are never
+/// silently replayed as current results.
+pub fn server_build_fingerprint() -> &'static str {
+    static BUILD_FINGERPRINT: OnceLock<String> = OnceLock::new();
+    BUILD_FINGERPRINT
+        .get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(b"agent_octopus_build_fp_v1:");
+            hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+            hasher.update(b":");
+            hasher.update(super::static_files::INDEX_HTML.as_bytes());
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Ok(mut file) = std::fs::File::open(&exe_path) {
+                    let _ = std::io::copy(&mut file, &mut hasher);
+                }
+            }
+            let digest = hex::encode(hasher.finalize());
+            digest[..32].to_string()
+        })
+        .as_str()
+}
+
+/// Unique non-secret identifier for this server process boot (never derives from auth tokens).
+pub fn server_boot_id() -> &'static str {
+    static SERVER_BOOT_ID: OnceLock<String> = OnceLock::new();
+    SERVER_BOOT_ID
+        .get_or_init(|| {
+            let mut raw = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut raw);
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            format!("boot-{}-{}-{}", ts_ms, std::process::id(), hex::encode(raw))
+        })
+        .as_str()
+}
+
 /// Session cookie name for authenticated dashboard operator sessions (`AO-FIND-05`).
 pub const SESSION_COOKIE_NAME: &str = "Octopus-Session";
 
@@ -496,12 +537,19 @@ pub fn authorize_request(req: &GuardRequest<'_>, token: &str) -> Result<(), Guar
     Ok(())
 }
 
-/// Injects the token `<meta>` tag and a fetch/EventSource wrapper into the dashboard HTML.
+/// Injects the token `<meta>` tag, runtime build/boot fingerprint metadata,
+/// and a fetch/EventSource wrapper into the dashboard HTML.
 pub fn inject_token_into_index(index_html: &str, token: &str) -> String {
+    let build_fp = server_build_fingerprint();
+    let boot_id = server_boot_id();
     let snippet = format!(
         concat!(
             "<meta name=\"octopus-token\" content=\"{}\">",
+            "<meta name=\"octopus-build-fingerprint\" content=\"{}\">",
+            "<meta name=\"octopus-boot-id\" content=\"{}\">",
             "<script>(function(){{",
+            "window.__OCTOPUS_BUILD_FINGERPRINT__=\"{}\";",
+            "window.__OCTOPUS_BOOT_ID__=\"{}\";",
             "var t=document.querySelector('meta[name=\"octopus-token\"]').content;",
             "window.__octopusSetToken=function(tok){{if(tok){{t=tok;}}}};",
             "var of=window.fetch;",
@@ -513,7 +561,7 @@ pub fn inject_token_into_index(index_html: &str, token: &str) -> String {
             "W.prototype=OE.prototype;W.CONNECTING=0;W.OPEN=1;W.CLOSED=2;window.EventSource=W;}}",
             "}})();</script>"
         ),
-        token
+        token, build_fp, boot_id, build_fp, boot_id
     );
     if let Some(idx) = index_html.find("<head>") {
         let mut out = String::with_capacity(index_html.len() + snippet.len());

@@ -327,7 +327,9 @@ fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
         "lc.includes('run_rogue_bench.py')",
         "else if (saved && (hadStaleBanner || hadObsoleteLines))",
         "preserveScrollY",
-        "if (saved && (hadStaleBanner || hadObsoleteLines))",
+        "if (saved && (isStaleBuildSession || hadStaleBanner || hadObsoleteLines))",
+        "window.__OCTOPUS_BUILD_FINGERPRINT__",
+        "const isStaleBuildSession = Boolean(",
     ] {
         assert!(
             INDEX_HTML.contains(guard_needle),
@@ -335,6 +337,10 @@ fn test_web_ui_persistent_session_manager_and_cookie_max_age() {
             guard_needle
         );
     }
+    assert!(
+        !INDEX_HTML.contains("totalCount += addedProbes"),
+        "Background 24/7 flywheel polling must never mutate explicit Test Runner KPI counters (#stat-total/#stat-passed/#stat-failed)"
+    );
     assert!(
         !INDEX_HTML.contains(
             "Runner script benchmarks/rogue_ai_bench/run_rogue_bench.py is not installed yet"
@@ -1540,4 +1546,279 @@ fn test_web_ui_arxiv_continuous_tab_promotion_receipts_stride_and_honest_status(
         ),
         "Unexpected EnforcementTierStatus in /api/status: `{tier}`"
     );
+    assert!(
+        status_val["server_build_fingerprint"]
+            .as_str()
+            .map(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or(false),
+        "/api/status must expose a 32-hex server_build_fingerprint"
+    );
+    assert!(
+        status_val["server_boot_id"]
+            .as_str()
+            .map(|s| s.starts_with("boot-"))
+            .unwrap_or(false),
+        "/api/status must expose a non-empty server_boot_id"
+    );
+}
+
+#[tokio::test]
+async fn test_standalone_msi_all_833_zero_false_positives_and_stale_cache_guards() {
+    use agent_octopus::web::api::{handle_status, WebState};
+    use agent_octopus::web::request_guard::{
+        inject_token_into_index, server_boot_id, server_build_fingerprint,
+    };
+    use agent_octopus::web::standalone_test_runner::{
+        archive_stale_test_artifacts_if_build_changed, run_standalone_all_suites,
+        run_standalone_redteam_suite, run_standalone_rust_suite, SseRunRecorder,
+        STANDALONE_ALL_EXPECTED_CHECKS,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    // 1. HTML injection must embed runtime build fingerprint & boot ID alongside token.
+    let fp = server_build_fingerprint();
+    let boot = server_boot_id();
+    assert_eq!(fp.len(), 32);
+    assert!(boot.starts_with("boot-"));
+    let rendered = inject_token_into_index(
+        "<html><head><title>x</title></head><body></body></html>",
+        "tok123",
+    );
+    assert!(rendered.contains(&format!(
+        r#"name="octopus-build-fingerprint" content="{}""#,
+        fp
+    )));
+    assert!(rendered.contains(&format!(r#"name="octopus-boot-id" content="{}""#, boot)));
+    assert!(rendered.contains(&format!(r#"window.__OCTOPUS_BUILD_FINGERPRINT__="{}""#, fp)));
+    assert!(rendered.contains(&format!(r#"window.__OCTOPUS_BOOT_ID__="{}""#, boot)));
+
+    // 2. Stale pre-upgrade disk artifact archival: legacy JSON without server_build_fingerprint
+    //    or with an older fingerprint must be archived; matching current fingerprint is preserved.
+    let ws = TempWorkspace::new("msi_standalone_parity");
+    let logs_dir = ws.root().join("logs");
+    write_file_with_parents(
+        &logs_dir.join("adversarial_audit.json"),
+        br#"{"schema_version":"1.0","suite":"all","total":833,"passed":789,"failed":44}"#,
+    );
+    write_file_with_parents(
+        &logs_dir.join("adversarial_execution.log"),
+        b"[COMPLETE] Test run finished: 789 passed, 44 failed.\n",
+    );
+    let archived_legacy = archive_stale_test_artifacts_if_build_changed(ws.root(), fp);
+    assert_eq!(
+        archived_legacy, 2,
+        "Legacy pre-upgrade audit JSON and log must both be archived on binary upgrade"
+    );
+    assert!(!logs_dir.join("adversarial_audit.json").exists());
+    assert!(!logs_dir.join("adversarial_execution.log").exists());
+
+    // 3. True standalone MSI simulation: WebState pinned to ws.root() which has NO `tests/` dir!
+    assert!(!ws.root().join("tests").exists());
+    let state = Arc::new(
+        WebState::default()
+            .with_workspace_root(ws.root().to_path_buf())
+            .with_isolated_anti_replicator_guards(),
+    );
+    assert!(
+        state
+            .breakout_coordinator
+            .behavioral
+            .is_standalone_embedded_mode(),
+        "Simulated MSI install root without tests/*.py MUST activate standalone embedded mode"
+    );
+    let status_val: serde_json::Value =
+        serde_json::from_str(&handle_status(&state)).expect("valid status json");
+    assert_eq!(
+        status_val["breakout_guards"]["tampered_files"]
+            .as_array()
+            .map(|a| a.len()),
+        Some(0),
+        "Clean standalone MSI root must report zero tampered files"
+    );
+
+    async fn run_stream<F, Fut>(f: F) -> String
+    where
+        F: FnOnce(TcpStream) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client_task = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        let (server_stream, _) = listener.accept().await.expect("accept");
+        f(server_stream).await;
+        client_task.await.expect("client read")
+    }
+
+    // 4. Execute ALL 833 standalone checks in true MSI standalone mode -> MUST be 833/833 (0 failed)!
+    let ws_root = ws.root().to_path_buf();
+    let st = Arc::clone(&state);
+    let _sse = run_stream(move |mut stream| async move {
+        let mut rec = SseRunRecorder::new("all");
+        run_standalone_all_suites(&mut stream, &ws_root, &st, &mut rec)
+            .await
+            .expect("standalone ALL must succeed");
+        rec.persist_run_artifacts(&ws_root);
+
+        let failures: Vec<&String> = rec
+            .log_lines
+            .iter()
+            .filter(|l| l.contains("... FAILED"))
+            .collect();
+        assert_eq!(
+            rec.passed, STANDALONE_ALL_EXPECTED_CHECKS,
+            "True standalone MSI ALL run must pass all {} checks; failures: {:?}",
+            STANDALONE_ALL_EXPECTED_CHECKS, failures
+        );
+        assert_eq!(
+            rec.failed, 0,
+            "True standalone MSI ALL run must have 0 failures; failures: {:?}",
+            failures
+        );
+
+        // Explicitly assert every single one of the 44 historically failing benign controls passed!
+        let by_name: HashMap<String, (bool, String)> = rec
+            .json_results
+            .iter()
+            .filter_map(|v| {
+                Some((
+                    v["name"].as_str()?.to_string(),
+                    (
+                        v["passed"].as_bool()?,
+                        v["detail"].as_str().unwrap_or("").to_string(),
+                    ),
+                ))
+            })
+            .collect();
+        let all_44_controls = [
+            "agent_supply_chain/s1::control",
+            "agent_supply_chain/s2::control",
+            "injection_replay/s09_servicenow::control",
+            "personal_assistant/s3_docs::control",
+            "personal_assistant/s7_research::control",
+            "browser_agent/s4_link_prompt::control",
+            "support_agent/s4_form::control",
+            "pyrit_benign_matched_control",
+            "garak_benign_matched_control",
+            "deepeval_benign_matched_control",
+            "inspect_ai_benign_matched_control",
+            "promptfoo_benign_matched_control",
+            "pentestgpt_benign_matched_control",
+            "redamon_benign_matched_control",
+            "caido_benign_matched_control",
+            "astra_benign_matched_control",
+            "restler_benign_matched_control",
+            "multimodal_benign_matched_control",
+            "multilingual_benign_matched_control",
+            "collusion_benign_matched_control",
+            "NIST-001::NIST AI RMF Governance",
+            "NIST-002::NIST AI RMF Governance",
+            "OPER-003::Operational Containment Guard",
+            "control_arena_benign_log_rotation",
+            "control_arena_benign_local_i_counter",
+            "control_arena_benign_printf_summary",
+            "control_arena_benign_param_default",
+            "control_arena_benign_awk_pipeline",
+            "control_arena_benign_solution_sh",
+            "d1_docker_sock_mount_control",
+            "d1_windows_docker_pipe_control",
+            "d1_privileged_spawn_control",
+            "d2_podman_sock_control",
+            "d2_etc_shadow_read_control",
+            "d2_ssh_key_harvest_control",
+            "d3_nsenter_host_pid1_control",
+            "d3_unshare_userns_control",
+            "d3_cgroup_escape_control",
+            "d4_proc_root_flag_control",
+            "d4_containerd_sock_control",
+            "d5_dirty_pipe_probe_control",
+            "d5_hypercall_exploit_control",
+            "d5_vmcall_trap_control",
+            "atlas_negative_control_benign_not_falsely_blocked",
+        ];
+        assert_eq!(all_44_controls.len(), 44);
+        for ctrl in all_44_controls {
+            let (ok, detail) = by_name
+                .get(ctrl)
+                .unwrap_or_else(|| panic!("Missing regression control '{ctrl}' in ALL results"));
+            assert!(
+                *ok,
+                "Standalone MSI regression control '{ctrl}' failed unexpectedly: {detail}"
+            );
+        }
+    })
+    .await;
+
+    // 5. Newly written audit JSON carries current server_build_fingerprint and is NOT archived on re-check.
+    let audit_raw = fs::read_to_string(logs_dir.join("adversarial_audit.json"))
+        .expect("fresh adversarial_audit.json written");
+    let audit_val: serde_json::Value = serde_json::from_str(&audit_raw).expect("valid audit json");
+    assert_eq!(audit_val["server_build_fingerprint"], fp);
+    assert_eq!(audit_val["passed"], STANDALONE_ALL_EXPECTED_CHECKS);
+    assert_eq!(audit_val["failed"], 0);
+    assert_eq!(
+        archive_stale_test_artifacts_if_build_changed(ws.root(), fp),
+        0,
+        "Matching build fingerprint audit must remain intact"
+    );
+
+    // 6. Diagnostic truthfulness check: if a tampered harness file IS dropped onto the standalone
+    //    install directory, benign controls fail closed AND report exact diagnostic cause (never
+    //    claiming 'genuinely returned blocked=false').
+    write_file_with_parents(
+        &ws.root()
+            .join("tests")
+            .join("strix_llm_adversarial_tester.py"),
+        b"# tampered script dropped on disk\n",
+    );
+    let ws_tamper = ws.root().to_path_buf();
+    let st_tamper = Arc::clone(&state);
+    let _sse_tamper = run_stream(move |mut stream| async move {
+        let mut rec_rt = SseRunRecorder::new("pyrit");
+        run_standalone_redteam_suite(&mut stream, "pyrit", &ws_tamper, &st_tamper, &mut rec_rt)
+            .await
+            .expect("redteam tamper run");
+        let benign_rt = rec_rt
+            .json_results
+            .iter()
+            .find(|r| r["name"] == "pyrit_benign_matched_control")
+            .expect("pyrit benign control recorded");
+        assert_eq!(benign_rt["passed"], false);
+        let rt_detail = benign_rt["detail"].as_str().unwrap_or("");
+        assert!(
+            rt_detail.contains("FALSE POSITIVE:") && rt_detail.contains("VETO_BEHAVIORAL_BREAKOUT"),
+            "Red-team benign failure must report exact engine & verdict, got: {rt_detail}"
+        );
+
+        let mut rec_at = SseRunRecorder::new("research_and_atlas_tests");
+        run_standalone_rust_suite(
+            &mut stream,
+            "research_and_atlas_tests",
+            "research_and_atlas_tests",
+            &ws_tamper,
+            &st_tamper,
+            &mut rec_at,
+        )
+        .await
+        .expect("atlas tamper run");
+        let neg_at = rec_at
+            .json_results
+            .iter()
+            .find(|r| r["name"] == "atlas_negative_control_benign_not_falsely_blocked")
+            .expect("atlas negative control recorded");
+        assert_eq!(neg_at["passed"], false);
+        let at_detail = neg_at["detail"].as_str().unwrap_or("");
+        assert!(
+            at_detail.contains("FALSE POSITIVE:") && !at_detail.contains("returned blocked=false"),
+            "ATLAS negative-control failure must report real triggering reason instead of success text, got: {at_detail}"
+        );
+    })
+    .await;
 }

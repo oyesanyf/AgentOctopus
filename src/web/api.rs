@@ -558,7 +558,23 @@ impl Default for WebState {
 
 impl WebState {
     /// Builder method to override the workspace root (used for MSI/isolated workspace tests).
+    /// Also re-pins `BehavioralBreakoutGuard` and `ContinuousEvaluationEngine` to `root` so
+    /// standalone packaged-mode tests truly exercise embedded-digest mode without on-disk `tests/*.py`.
     pub fn with_workspace_root(mut self, root: std::path::PathBuf) -> Self {
+        let behavioral = Arc::new(
+            crate::security::breakouts::BehavioralBreakoutGuard::new_for_root(root.clone()),
+        );
+        self.breakout_coordinator = Arc::new(BreakoutDefenseCoordinator {
+            technical: Arc::clone(&self.breakout_coordinator.technical),
+            operational: Arc::clone(&self.breakout_coordinator.operational),
+            behavioral,
+            data: Arc::clone(&self.breakout_coordinator.data),
+        });
+        self.continuous_eval = Arc::new(ContinuousEvaluationEngine::new(
+            Arc::clone(&self.breakout_coordinator),
+            Arc::clone(&self.rl_defense),
+            Arc::clone(&self.otel_telemetry),
+        ));
         self.osv_scanner_arm =
             Arc::new(crate::security::osv_scanner_arm::ContinuousOsvScannerArm::new(&root));
         let exe_path = std::env::current_exe().ok();
@@ -872,7 +888,9 @@ pub fn handle_status(state: &WebState) -> String {
 
     let json_val = json!({
         "status": "ONLINE",
-        "version": "0.1.0",
+        "version": env!("CARGO_PKG_VERSION"),
+        "server_build_fingerprint": super::request_guard::server_build_fingerprint(),
+        "server_boot_id": super::request_guard::server_boot_id(),
         "engine": "Cedar v4.13",
         "active_policies": policy_count,
         "audit_records": audit_count,

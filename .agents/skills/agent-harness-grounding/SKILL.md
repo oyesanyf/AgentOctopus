@@ -82,6 +82,12 @@ Always confirm after editing `src/harness.rs` or grounding files:
 
 1. `cargo fmt -- --check`
 2. `cargo test --offline -j 1 --test agent_harness_tests`
-3. Verify `audit_workspace_grounding` passes all 6 checks (`AGENTS.md <= 24 KB`,
+3. Verify `audit_workspace_grounding` passes all 7 checks (`AGENTS.md <= 24 KB`,
    `.agents/skills/` valid frontmatter, IDE watcher hygiene, Bend 2 50/50 laws,
-   Lean 4 zero-`sorry`, harness & catalog sources).
+   Lean 4 zero-`sorry`, harness & catalog sources, and
+   `standalone_msi_parity_and_ui_cache_hygiene` proving zero false-positive
+   `VETO_BEHAVIORAL_BREAKOUT` denials in standalone MSI mode, fail-closed tamper
+   detection on dropped scripts, build-fingerprint `localStorage` invalidation,
+   and flywheel-isolated Test Runner counters).
+4. Verify `AgentHarness::run_deterministic_self_check` passes all 13 deterministic
+   cases (including `standalone_msi_embedded_harness_benign_and_tamper_parity`).

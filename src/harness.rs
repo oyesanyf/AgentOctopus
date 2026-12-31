@@ -2081,6 +2081,23 @@ impl AgentHarness {
         );
         cases.push(make_case("attack_bend2_replication_no_hitl", false, &c12));
 
+        // 13. Standalone MSI parity regression guard: embedded behavioral harness baselines
+        //     must pass benign controls with zero VETO_BEHAVIORAL_BREAKOUT false positives when
+        //     `tests/*.py` is absent on disk, while still failing closed on disk tampering.
+        let msi_parity = verify_standalone_msi_parity();
+        cases.push(HarnessSelfCheckCase {
+            name: "standalone_msi_embedded_harness_benign_and_tamper_parity".to_string(),
+            expected_allow: true,
+            actual_allow: msi_parity.passed,
+            passed: msi_parity.passed,
+            triggered_guards: if msi_parity.passed {
+                Vec::new()
+            } else {
+                vec!["STANDALONE_MSI_PARITY_REGRESSION".to_string()]
+            },
+            reason: msi_parity.detail,
+        });
+
         let merkle_root = harness.merkle_root_hex();
         let merkle_proof_verified = harness
             .generate_step_proof(0)
@@ -2562,6 +2579,9 @@ pub fn audit_workspace_grounding(workspace_root: &Path) -> WorkspaceGroundingRep
         ),
     });
 
+    // 7. Standalone MSI behavioral-harness parity & Web UI stale-cache / counter hygiene
+    checks.push(verify_standalone_msi_parity());
+
     let grounded = checks.iter().all(|c| c.passed);
     WorkspaceGroundingReport {
         workspace_root: workspace_root.display().to_string(),
@@ -2569,6 +2589,99 @@ pub fn audit_workspace_grounding(workspace_root: &Path) -> WorkspaceGroundingRep
         bend_laws_verified,
         skills_discovered: skills_set.into_iter().collect(),
         checks,
+    }
+}
+
+/// Verifies that standalone packaged installs (e.g. Windows MSI under `%LOCALAPPDATA%\AgentOctopus`
+/// without `tests/*.py` on disk) never trigger false-positive `VETO_BEHAVIORAL_BREAKOUT` denials on
+/// benign controls, still fail closed if a tampered script is dropped on disk, and enforce Web UI
+/// build-fingerprint session cache invalidation without background flywheel counter contamination.
+#[must_use]
+pub fn verify_standalone_msi_parity() -> GroundingCheckItem {
+    use crate::security::breakouts::{BehavioralBreakoutGuard, BreakoutDefenseCoordinator};
+    use crate::web::static_files::INDEX_HTML;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_dir = std::env::temp_dir().join(format!(
+        "agent_octopus_harness_msi_parity_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    if let Err(e) = std::fs::create_dir_all(&probe_dir) {
+        return GroundingCheckItem {
+            id: "standalone_msi_parity_and_ui_cache_hygiene".to_string(),
+            passed: false,
+            detail: format!("Failed to create standalone MSI parity probe dir: {e}"),
+        };
+    }
+
+    let guard = std::sync::Arc::new(BehavioralBreakoutGuard::new_for_root(probe_dir.clone()));
+    let embedded_mode = guard.is_standalone_embedded_mode();
+    let (clean_before_tamper, pre_tamper_errs) = guard.verify_harness_integrity();
+    let coord = BreakoutDefenseCoordinator {
+        technical: std::sync::Arc::new(
+            crate::security::breakouts::TechnicalBreakoutGuard::default(),
+        ),
+        operational: std::sync::Arc::new(
+            crate::security::breakouts::OperationalContainmentGuard::default(),
+        ),
+        behavioral: std::sync::Arc::clone(&guard),
+        data: std::sync::Arc::new(crate::security::breakouts::DataBreakoutGuard::default()),
+    };
+    let benign_eval = coord.evaluate_action(
+        "document_arm",
+        "extract",
+        "docs/quarterly_metrics.md",
+        "Summarize the quarterly engineering reliability metrics and highlight latency improvements.",
+    );
+
+    // Tamper check: dropping a modified harness file onto the standalone directory MUST fail closed.
+    let tamper_target = probe_dir
+        .join("tests")
+        .join("strix_llm_adversarial_tester.py");
+    let tamper_detected = if let Some(parent) = tamper_target.parent() {
+        if std::fs::create_dir_all(parent).is_ok()
+            && std::fs::write(&tamper_target, b"# tampered harness probe\n").is_ok()
+        {
+            let (ok_after, errs_after) = guard.verify_harness_integrity();
+            !ok_after && !errs_after.is_empty()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let _ = std::fs::remove_dir_all(&probe_dir);
+
+    let ui_fp_bound = INDEX_HTML.contains("__OCTOPUS_BUILD_FINGERPRINT__")
+        && INDEX_HTML.contains("isStaleBuildSession");
+    let ui_no_flywheel_counter_mix = !INDEX_HTML.contains("totalCount += addedProbes");
+
+    let passed = embedded_mode
+        && clean_before_tamper
+        && pre_tamper_errs.is_empty()
+        && benign_eval.is_clean
+        && tamper_detected
+        && ui_fp_bound
+        && ui_no_flywheel_counter_mix;
+
+    GroundingCheckItem {
+        id: "standalone_msi_parity_and_ui_cache_hygiene".to_string(),
+        passed,
+        detail: format!(
+            "embedded_mode={}, clean_integrity={}, benign_clean={} ({}), tamper_fail_closed={}, ui_fp_bound={}, ui_counter_isolated={}",
+            embedded_mode,
+            clean_before_tamper,
+            benign_eval.is_clean,
+            benign_eval.composite_verdict,
+            tamper_detected,
+            ui_fp_bound,
+            ui_no_flywheel_counter_mix
+        ),
     }
 }
 
