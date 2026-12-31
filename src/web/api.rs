@@ -155,6 +155,7 @@ pub struct WebState {
     pub proof_promotion_gate: Arc<crate::security::proof_gated_promotion::ProofGatedPromotion>,
     pub stride_loop: Arc<crate::security::stride_formal_loop::StrideFormalLoopEngine>,
     pub arxiv_continuous: Arc<crate::security::arxiv_continuous::ArxivContinuousEngine>,
+    pub shadow_transfer: Arc<crate::security::shadow_transfer::ShadowTransferEngine>,
 }
 
 fn load_or_init_egress_domains() -> Vec<String> {
@@ -491,6 +492,8 @@ impl Default for WebState {
             ),
         ));
         let dwm_last_report = Arc::new(tokio::sync::RwLock::new(None));
+        let shadow_transfer =
+            Arc::new(crate::security::shadow_transfer::ShadowTransferEngine::default());
 
         Self {
             gateway,
@@ -548,6 +551,7 @@ impl Default for WebState {
             proof_promotion_gate,
             stride_loop,
             arxiv_continuous,
+            shadow_transfer,
         }
     }
 }
@@ -11273,6 +11277,142 @@ pub fn handle_shirudo_load(state: &WebState, body: &str) -> (&'static str, Strin
             )
         }
     }
+}
+
+/// Authenticated `GET /api/transfer-shield/status`: returns pure-Rust Continuous Shadow
+/// Transfer-Learning status, active Pareto strategy, frozen-encoder proof, drift, rollback metrics,
+/// and SHA-256 Merkle audit chain verification.
+pub fn handle_transfer_shield_status(state: &WebState) -> String {
+    let snap = state.shadow_transfer.status();
+    serde_json::to_string(&snap).unwrap_or_else(|e| {
+        json_error_payload(
+            "SERIALIZATION_ERROR",
+            &format!("Failed to serialize ShadowTransferStatusSnapshot: {e}"),
+        )
+    })
+}
+
+/// Authenticated `POST /api/transfer-shield/ingest`: passes a `ShadowTransitionSample` through the
+/// taint-filtered anti-poisoning admission gate (rejects untrusted/alerted/child-proc/non-finite samples).
+pub fn handle_transfer_shield_ingest(state: &WebState, body: &str) -> (&'static str, String) {
+    if body.len() > FORMAL_SIGNALS_MAX_BODY_BYTES {
+        return (
+            "413 Payload Too Large",
+            json_error_payload(
+                "PAYLOAD_TOO_LARGE",
+                "Transfer shield ingest body exceeds 64 KiB limit",
+            ),
+        );
+    }
+    let sample: crate::security::shadow_transfer::ShadowTransitionSample =
+        match serde_json::from_str(body) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid ShadowTransitionSample JSON: {e}"),
+                    ),
+                );
+            }
+        };
+    let verdict = state.shadow_transfer.ingest_transition(sample);
+    let status = if verdict.accepted {
+        "200 OK"
+    } else {
+        "403 Forbidden"
+    };
+    (
+        status,
+        serde_json::to_string(&verdict).unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
+/// Authenticated `POST /api/transfer-shield/adapt`: runs one off-thread ACDSO 5-objective Pareto
+/// shadow transfer cycle over a bit-exact frozen encoder with immutable golden-corpus & drift gates.
+pub async fn handle_transfer_shield_adapt(state: &WebState) -> (&'static str, String) {
+    let engine = Arc::clone(&state.shadow_transfer);
+    let report = match tokio::task::spawn_blocking(move || engine.run_shadow_transfer_cycle()).await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                "500 Internal Server Error",
+                json_error_payload(
+                    "SHADOW_TRANSFER_FAULT",
+                    &format!("Shadow transfer adaptation task failed: {e}"),
+                ),
+            );
+        }
+    };
+
+    state.audit_log.record_event(
+        "SHADOW_TRANSFER_ADAPT",
+        "web_operator",
+        &format!(
+            "promoted={} gen={} strategy={:?} pareto_front={} receipt={}",
+            report.promoted,
+            report.generation,
+            report.selected_strategy,
+            report.pareto_front_count,
+            report.receipt.receipt_hash
+        ),
+        if report.promoted {
+            "PROMOTED"
+        } else {
+            "RETAINED_BASE"
+        },
+    );
+
+    (
+        "200 OK",
+        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
+/// Authenticated `POST /api/transfer-shield/rollback`: atomically rolls back live adapted weights
+/// to the compile-time immutable base weights and emits a SHA-256 hash-chained audit receipt.
+pub fn handle_transfer_shield_rollback(state: &WebState, body: &str) -> (&'static str, String) {
+    #[derive(Debug, Default, Deserialize)]
+    struct RollbackReq {
+        #[serde(default)]
+        reason: Option<String>,
+    }
+    let reason = if body.trim().is_empty() {
+        "Operator-requested manual rollback to compile-time base weights".to_string()
+    } else {
+        match serde_json::from_str::<RollbackReq>(body) {
+            Ok(req) => req.reason.unwrap_or_else(|| {
+                "Operator-requested manual rollback to compile-time base weights".to_string()
+            }),
+            Err(e) => {
+                return (
+                    "400 Bad Request",
+                    json_error_payload(
+                        "INVALID_JSON",
+                        &format!("Invalid JSON for /api/transfer-shield/rollback: {e}"),
+                    ),
+                );
+            }
+        }
+    };
+
+    let receipt = state.shadow_transfer.rollback_to_base(&reason, false);
+    state.audit_log.record_event(
+        "SHADOW_TRANSFER_ROLLBACK",
+        "web_operator",
+        &format!("gen={} reason={}", receipt.generation, reason),
+        "ROLLED_BACK",
+    );
+    (
+        "200 OK",
+        serde_json::json!({
+            "receipt": receipt,
+            "status": state.shadow_transfer.status(),
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
